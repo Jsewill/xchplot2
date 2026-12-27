@@ -1,5 +1,6 @@
 // Retained member storage for the experimental ordinary-group grow path.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupFormat.hpp"
 #include "host/GroupPacked.hpp"
 #include "pos2_keygen.h"
@@ -96,8 +97,8 @@ private:
 class FragmentRegion
 {
 public:
-    static_assert(18 + PlotGroupFile::PROOFS_PER_CHUNK_BITS >= 13 &&
-                  28 + PlotGroupFile::PROOFS_PER_CHUNK_BITS < 64);
+    static_assert(pos2gpu::plot_format::smallest_k + PlotGroupFile::PROOFS_PER_CHUNK_BITS >= 13 &&
+                  pos2gpu::plot_format::largest_k + PlotGroupFile::PROOFS_PER_CHUNK_BITS < 64);
     FragmentRegion() = default;
     FragmentRegion(std::span<uint64_t const> values) : data_(values.data()), count_(values.size()) {}
     size_t size() const { return count_; }
@@ -199,7 +200,7 @@ inline FragmentRegion FragmentRegion::packed(std::span<uint64_t const> words, ui
                                              unsigned shift, size_t count, bool validated)
 {
     unsigned const width = k + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
-    group_tools::require(k >= 18 && k <= 28 && !(k & 1) && shift < 64 &&
+    group_tools::require(pos2gpu::supported_plot_k(k) && shift < 64 &&
         chunk < PlotGroupFile::getChunkCountForK(k) && count <= (SIZE_MAX - shift) / width &&
         (shift + count * width) / 64 + ((shift + count * width) % 64 != 0) <= words.size(),
         "invalid packed scratch region");
@@ -670,7 +671,7 @@ private:
     }
     static size_t packed_words(uint8_t k, size_t count)
     {
-        group_tools::require(k >= 18 && k <= 28 && !(k & 1), "invalid packed member k");
+        group_tools::require(pos2gpu::supported_plot_k(k), "invalid packed member k");
         size_t const width = k + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
         group_tools::require(count <= SIZE_MAX / width, "packed member bit length overflow");
         size_t const bits = count * width;

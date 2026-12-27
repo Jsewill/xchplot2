@@ -356,6 +356,9 @@ class Lab:
             label, 1, cat=cat, wallet=wallet, buyer_args=("--max-fee", "0.0008"))
         before = len(self.chain.submitted)
         if use_cat:
+            reconnect = not wallet and not undo
+            if reconnect:
+                await self.pause_provider(seller)
             # Keep the CAT genesis coin separate from the TXCH allowance.
             await self.chain.sim.farm_block(ORIGIN)
             parent = next(c for c in await self.chain.coins(ORIGIN) if c != origin and c.amount > cap)
@@ -363,9 +366,16 @@ class Lab:
             note, = await self.chain.coins(invoice)
             if not allowance_only:
                 await self.chain.farm(6)
+                if reconnect:
+                    paused = await self.finish(buyer, expect=1)
+                    assert "Could not confirm the saved reservation" in paused and "Send to" not in paused, paused
+                    seller = await self.start(label, "earn", "--price", "0.123", "--payout", address(SELLER),
+                                              "--asset", tail.get_tree_hash().hex())
+                    link = await self.read(seller, "Provider link")
+                    buyer = await self.start(label, "resume", order, "--link", link)
                 invoice = decode_puzzle_hash(await self.read(buyer, "Send to"))
                 assert invoice != note.puzzle_hash
-                if not wallet and not undo:
+                if reconnect:
                     await self.interrupt(buyer)
                     buyer = await self.start(label, "resume", order)
                     resumed = decode_puzzle_hash(await self.read(buyer, "Send to"))
@@ -543,7 +553,7 @@ class Lab:
         assert report["status"] == "verified" and report["min_full_proofs_per_member"] > 0, report
         return report
 
-    async def remote_hired(self, label="remote-only", *options, volunteer=False, relay=None):
+    async def remote_hired(self, label="remote-only", *options, volunteer=False, relay=None, pause_receiver=False):
         """A queued job takes the first available worker, without paying twice."""
         full = self.network == "testnet11"
         n = 1 if full else 2
@@ -588,7 +598,23 @@ class Lab:
             if worker.returncode is None:
                 worker.send_signal(signal.SIGINT)
             await self.finish(worker)
+        if pause_receiver:
+            # A resource wait drops the generation receiver while the same
+            # live controller still owns the destination. Hide its registration
+            # without releasing the farm lock or assigning any member.
+            active, = (self.folder / "xchplot2/market").glob(f"fill-*-{farm.pid}/active")
+            paused = active.rename(active.with_name("paused"))
         deposit = await self.chain.fund(invoice, 123 * n + (500_000_000 if full else 0))
+        if pause_receiver:
+            await self.read(buyer, "Waiting for it to accept hired workers again")
+            order = await self.order_id(label)
+            await self.interrupt(buyer)
+            preview = await self.run(label, "hire", link, "--fill", dest, "--budget", "1", "--preview", expect=1)
+            assert "not accepting hired workers" in preview, preview
+            buyer = await self.start(label, "resume", order)
+            await self.read(buyer, "Waiting for it to accept hired workers again")
+            assert not list(active.parent.glob("slot-*")) and len(self.chain.submitted) == before
+            paused.rename(active)
         if not volunteer:
             activity = await self.finish(farm)
         result = await self.finish(buyer)
@@ -611,9 +637,11 @@ class Lab:
         print(f"PASS {label} · {paid} paid, {n - paid} free · {path.stat().st_size} bytes · "
               f"{report['min_full_proofs_per_member']}+ proofs per member · one settlement", flush=True)
 
-    async def finish_before_delivery(self, disconnect=False):
-        """Close unused deposits even if a farm finishes before the first assignment."""
-        label = "offline-seller" if disconnect else "early-farm"
+    async def finish_before_delivery(self, disconnect=False, pause_fill=False, missing_drive=False):
+        """Close unused deposits on early completion, reassignment or a stopped fill."""
+        label = "paused-farm" if pause_fill else "offline-seller" if disconnect else "early-farm"
+        if missing_drive:
+            label = "missing-drive"
         terms = ("earn", "--price", "0.000000000123", "--payout", address(SELLER),
                  "--max-members", 2, "--listen", "127.0.0.1:0", "--continuous")
         seller = await self.start(label, *terms)
@@ -624,29 +652,83 @@ class Lab:
         invoice = decode_puzzle_hash(await self.read(buyer, "Send to"))
         if not disconnect:
             activity = await self.finish(farm)
+        if missing_drive:
+            # No receiver and no mount is not evidence that the original job
+            # finished. The buyer must retain the option to resume.
+            detached = dest.rename(dest.with_name("disconnected"))
         before = len(self.chain.submitted)
         deposit = await self.chain.fund(invoice, 246)
-        if disconnect:
+        if missing_drive:
+            paused = await self.finish(buyer, expect=1)
+            order = await self.order_id(label)
+            assert "mount changed" in paused and f"resume {order}" in paused, paused
+            assert "fill ended" not in paused and len(self.chain.submitted) == before, paused
+            detached.rename(dest)
+            stopped = await self.run(label, "resume", order, expect=1)
+            assert "The fill stopped" in stopped and str(dest) in stopped, stopped
+            await self.run(label, "cancel", order)
+        elif disconnect:
             await self.read(buyer, "Waiting for fill")
             await self.pause_provider(seller)
-            activity = await self.finish(farm)
-            assert "Returning member" in activity and "compute pool" in activity, activity
+            if pause_fill:
+                farm.send_signal(signal.SIGINT)
+                activity = await self.finish(farm, expect=4)
+                assert "--resume" in activity, activity
+            else:
+                activity = await self.finish(farm)
+                assert "Returning member" in activity and "compute pool" in activity, activity
             failed = await self.finish(buyer, expect=1)
             assert "paused" in failed and "accepted member" not in failed, failed
+            order = await self.order_id(label)
+            assert f"cancel {order}" in failed and f"resume {order}" not in failed, failed
+            if pause_fill:
+                assert "fill ended" in failed, failed
+            else:
+                assert "can reassign member" in failed, failed
+                status = await self.run(label, "status", order)
+                assert "if the same fill still needs this member, run" in status.lower(), status
+                assert f"resume {order}" in status and f"cancel {order}" in status, status
             assert len(self.chain.submitted) == before
             seller = await self.start(label, *terms)
             link = await self.read(seller, "Provider link")
-            await self.run(label, "cancel", await self.order_id(label), "--link", link)
+            await self.run(label, "cancel", order, "--link", link)
         else:
             closed = await self.finish(buyer)
             assert "stopped because the fill ended" in closed and "0 accepted members" in closed, closed
-        assert "Accepted hired" not in activity and len(list(dest.glob("*.gplot"))) == 2, activity
+        if not pause_fill:
+            assert "Accepted hired" not in activity and len(list(dest.glob("*.gplot"))) == 2, activity
         await self.read(seller, "Ready for the next prepaid order")
         await self.pause_provider(seller)
         rows = await self.chain.client.get_coin_records_by_parent_ids([deposit.name()])
         assert [(r.coin.puzzle_hash, r.coin.amount) for r in rows] == [(BUYER, 246)], rows
         assert len(self.chain.submitted) == before + 1
-        print(f"PASS {label} · farm completed, no paid members, full unused deposit returned", flush=True)
+        print(f"PASS {label} · no paid members, full unused deposit returned", flush=True)
+
+    async def fill_ends_before_cat(self):
+        label = "ended-cat"
+        asset = "ab" * 32
+        seller = await self.start(label, "earn", "--asset", asset, "--price", "0.123", "--payout", address(SELLER))
+        link = await self.read(seller, "Provider link")
+        dest, farm, _ = await self.start_farm(label, groups=2, pace="1/s")
+        buyer = await self.start(label, "hire", link, "--fill", dest, "--asset", asset,
+                                 "--budget", "0.123", "--max-fee", "0.0008", "--refund", address(BUYER))
+        allowance = decode_puzzle_hash(await self.read(buyer, "Send to"))
+        order = await self.order_id(label)
+        before = len(self.chain.submitted)
+        activity = await self.finish(farm)
+        assert "Accepted hired" not in activity, activity
+        await self.chain.fund(allowance, 800_000_000)
+        paused = await self.finish(buyer, expect=1)
+        retry = await self.run(label, "resume", order, expect=1)
+        for result in (paused, retry):
+            assert "Send to" not in result and "Do not send the CAT" in result, result
+            for step in (f"status {order} --chain", f"cancel {order}", f"refund {order}"):
+                assert step in result, result
+        assert "stopped" in await self.run(label, "cancel", order)
+        assert "Refund available from" in await self.run(label, "refund", order)
+        assert len(self.chain.submitted) == before
+        await self.pause_provider(seller)
+        print("PASS fill ended after allowance · no CAT invoice, allowance still reviewable", flush=True)
 
     async def continuous(self):
         """The seller may keep working, but every buyer pays a separate bounded deposit."""
@@ -742,6 +824,10 @@ class Lab:
 
     async def community(self):
         label = "community"
+        empty = await self.run(label, "find", "--saved-only")
+        assert "No saved names" in empty and "save NAME -" in empty, empty
+        invalid = await self.run(label, "find", "--interface", "eth0", expect=1)
+        assert "loopback interface" in invalid and "No pools found" not in invalid, invalid
         second = await self.start("second", "pool", "--public", "--discovery", "on",
                                   "--name", "Orchard", "--interface", "lo")
         other = await self.read(second, "Pool link")
@@ -752,8 +838,11 @@ class Lab:
         nearby = await self.run(label, "find", "--interface", "lo")
         assert "Orchard" in nearby and other in nearby and seed not in nearby and invitation not in nearby, nearby
         await self.run(label, "save", "friends", invitation)
+        await self.run(label, "save", "orchard-backup", invitation)
         saved = await self.run(label, "find", "--saved-only")
-        assert "friends" in saved and invitation.split("#")[-1] not in saved, saved
+        assert "friends" in saved and "orchard-backup" in saved and invitation.split("#")[-1] not in saved, saved
+        assert "Orchard" not in saved and other not in saved, saved
+        await self.run(label, "forget", "orchard-backup")
         check = await self.run(label, "check", "friends")
         assert "64 KiB verified" in check and invitation.split("#")[-1] not in check, check
         await self.run(label, "save", "friends", other, expect=1)
@@ -769,6 +858,9 @@ class Lab:
         check = await self.run(label, "check", "--public")
         assert "64 KiB verified" in check and "ID " in check, check
         file.unlink()
+        saved = await self.run(label, "find", "--saved-only")
+        assert "cluster · Community directory" in saved and "No saved names" not in saved, saved
+        assert "unavailable" not in saved and "Orchard" not in saved, saved
         first.terminate()
         await first.communicate()
         cached = await self.run(label, "find", "--public")
@@ -1109,13 +1201,19 @@ class Lab:
         error = await self.run("resume", "resume", order, expect=1)
         assert "signed delivery" in error and "Send to" not in error and plot.read_bytes() == changed, error
         plot.write_bytes(original)
+        duplicate = dest / "duplicate.gplot"
+        duplicate.write_bytes(original)
+        error = await self.run("resume", "resume", order, expect=1)
+        assert "Multiple copies" in error and "Send to" not in error, error
+        assert str(plot) in error and str(duplicate) in error, error
+        assert plot.read_bytes() == duplicate.read_bytes() == original
+        duplicate.unlink()
         partial = plot.rename(dest / "unfinished.part")
         error = await self.run("resume", "resume", order, expect=1)
         assert "needs a .gplot extension" in error and "Send to" not in error, error
         moved = partial.rename(dest / "renamed.gplot")
         # A neighboring file, even one at the old name, must never be replaced.
         plot.write_bytes(b"unrelated data")
-        duplicate = dest / "duplicate.gplot"
         duplicate.write_bytes(original)
         error = await self.run("resume", "resume", order, expect=1)
         assert "Multiple copies" in error and "Send to" not in error, error
@@ -1166,10 +1264,24 @@ class Lab:
         assert status.count("Settled") == 4, status  # both profiles on the same computer
         print("PASS wallet order · separate payments matched by invoice in one lookup, no double settlement", flush=True)
 
-    async def lost_final_reply(self, wallet=False):
-        label = "lost-wallet" if wallet else "lost"
+    async def lost_final_reply(self, wallet=False, fill=False, partial=False):
         self.chain.rates = [9, 6, 5]
-        buyer, seller, order, invoice, dest = await self.begin(label, 1, wallet=wallet, seller_args=("--auto-settle",))
+        if fill:
+            label = "lost-fill"
+            staging = self.folder / "temporary members"
+            staging.mkdir()
+            seller = await self.start(label, "earn", "--price", "0.000000000123",
+                                      "--payout", address(SELLER), "--auto-settle")
+            link = await self.read(seller, "Provider link")
+            dest, farm, _ = await self.start_farm(label, groups=1, members=1, pace="unlimited", remote=True)
+            buyer = await self.start(label, "hire", link, "--fill", dest, "--temp-dir", staging,
+                                     "--budget", "0.000000000123", "--refund", address(BUYER))
+            invoice = decode_puzzle_hash(await self.read(buyer, "Send to"))
+            order = await self.order_id(label)
+        else:
+            label = "lost-partial" if partial else "lost-wallet" if wallet else "lost"
+            buyer, seller, order, invoice, dest = await self.begin(
+                label, 2 if partial else 1, wallet=wallet, seller_args=("--auto-settle",))
         journal, = (self.folder / f"xchplot2/market/Simulator-buyer-{label}").glob(f"{order}*.json")
         allowance = json.loads(journal.read_text())["request"]["body"]["fee_allowance"]
         assert allowance == 288_000_000
@@ -1184,17 +1296,31 @@ class Lab:
                 await buyer.wait()
 
         self.chain.before_coin_read = disconnect
-        coin = await self.chain.fund(invoice, 123 + allowance)
+        unused = 123 if partial else 0
+        coin = await self.chain.fund(invoice, 123 + unused + allowance)
         await self.finish(buyer, expect=-signal.SIGKILL)
-        closing = await self.finish(seller)
+        if partial:
+            await self.read(seller, "files authorized  1/2")
+            await self.pause_provider(seller)
+            await self.run(label, "cancel", order, "--provider")
+            closing = await self.run(label, "settle", order, "--submit")
+        else:
+            closing = await self.finish(seller)
         assert "Submitted" in closing and "standard ·" in closing, closing
         outputs = await self.chain.client.get_coin_records_by_parent_ids([coin.name()])
         amounts = {r.coin.puzzle_hash: r.coin.amount for r in outputs}
-        assert amounts[SELLER] == 123 and 0 < amounts[BUYER] < allowance
+        assert amounts[SELLER] == 123 and unused < amounts[BUYER] < unused + allowance
+        if fill:
+            assert "Accepted hired member" in await self.finish(farm)
+            staging.rename(self.folder / "disconnected staging drive")
         result = await self.run(label, "resume", order)
-        assert "full payout is confirmed" in result and "Send to" not in result, result
+        expected = "confirmed settlement" if partial else "full payout is confirmed"
+        assert expected in result and "Send to" not in result, result
         assert len(list(dest.glob("*.gplot"))) == 1
-        assert "receipts acknowledged  1" in await self.run(label, "status")
+        status = await self.run(label, "status")
+        assert "receipts acknowledged  1" in status, status
+        if partial:
+            assert "buyer · stopped" in status and "Continue with" not in status, status
         self.chain.rates = [0, 0, 0]
         print(f"PASS {label} final reply · buyer recovered from a confirmed payout with provider offline", flush=True)
 
@@ -1205,6 +1331,121 @@ class Lab:
         assert "unacknowledged" in await self.finish(seller)
         assert len(list(dest.glob("*.gplot"))) == 1
         print("PASS provider stopped automatically after one unacknowledged delivery", flush=True)
+
+    async def cancel_before_fetch(self):
+        for label, mode in [("stop-before-fetch", "--auto-settle"), ("stop-confirming", "--continuous"),
+                            ("stop-manual", None)]:
+            buyer, seller, order, invoice, dest = await self.begin(label, 1, seller_args=(mode,) if mode else ())
+            if mode == "--auto-settle":
+                review = await self.finish(await self.start(label, answers=["5", "1", "4", "no"]))
+                assert "Ctrl+C" in review and "automatically settle" in review, review
+                review = await self.finish(await self.start(label, answers=["5", "2", "4", "no"]))
+                assert "Pause earn" in review, review
+            await self.interrupt(buyer)
+            # Neither party has seen this payment yet. Cancelling must still
+            # let an automatic seller return it after confirmation.
+            before = len(self.chain.submitted)
+            continuous = mode == "--continuous"
+            deposit = await self.chain.fund(invoice, 123, confirm=mode == "--auto-settle")
+            if not mode:
+                buyer = await self.start(label, "resume", order)
+                await self.read(buyer, "payment detected")
+                await self.interrupt(buyer)
+                await self.chain.farm(6)
+            # A failed lookup isn't evidence of an empty invoice. Only a
+            # manual seller can stop now and check the deposit later.
+            self.chain.synced = False
+            try:
+                result = await self.run(label, "cancel", order, expect=1 if mode else 0)
+                if mode:
+                    assert "cancellation unconfirmed" in result and f"cancel {order}" in result, result
+                    await self.read(seller, "cancellation pending")
+                    status = await self.run(label, "status", order)
+                    assert "buyer · awaiting deposit" in status and "provider · awaiting deposit" in status, status
+                    resume = next(line.split("Continue with ")[1] for line in status.splitlines() if "Continue with " in line)
+                    assert shlex.split(resume) == [str(self.exe), "market", "--network", self.network, "--profile", label,
+                                                   "--chia-executable", str(self.shim), "--chia-root", str(self.folder),
+                                                   "resume", order], resume
+                    assert f"Use {resume.rsplit(' resume ', 1)[0]} status {order} --chain" in status, status
+                else:
+                    assert "stopped" in result, result
+                assert len(self.chain.submitted) == before
+                if continuous:
+                    await self.pause_provider(seller)
+            finally:
+                self.chain.synced = True
+            route = ()
+            if continuous:
+                seller = await self.start(label, "earn", "--price", "0.000000000123", "--payout", address(SELLER),
+                                          mode, "--max-members", 1, "--listen", "127.0.0.1:0")
+                await self.read(seller, "Resuming order")
+                route = ("--link", await self.read(seller, "Provider link"))
+            if mode:
+                stop = await self.start(label, "cancel", order, *route)
+                if continuous:
+                    await self.read(stop, "waiting for the provider's node")
+                    assert len(self.chain.submitted) == before
+                    await self.chain.farm(6)
+                assert "stopped" in await self.finish(stop)
+                await self.read(seller, "Ready for the next prepaid order" if continuous else "Submitted")
+            await self.pause_provider(seller)
+            if not mode:
+                assert "Submitted" in await self.run(label, "settle", order, "--submit")
+            rows = await self.chain.client.get_coin_records_by_parent_ids([deposit.name()])
+            assert [(r.coin.puzzle_hash, r.coin.amount) for r in rows] == [(BUYER, 123)]
+            assert len(self.chain.submitted) == before + 1 and not list(dest.glob("*.gplot"))
+        print("PASS cancelled before fetch · unsynced seller retry and manual stop returned payment once", flush=True)
+
+    async def cancel_during_confirmation(self, returned=False, duplicate=False):
+        label = "stop-duplicate" if duplicate else "stop-returned" if returned else "stop-delayed"
+        buyer, seller, order, invoice, dest = await self.begin(label, 1, seller_args=("--continuous",))
+        await self.interrupt(buyer)
+        before = len(self.chain.submitted)
+        deposit = await self.chain.fund(invoice, 123, confirm=False)
+        payments = [deposit.name()]
+        buyer = await self.start(label, "resume", order)
+        await self.read(buyer, "payment detected")
+        await self.interrupt(buyer)
+        if returned or duplicate:
+            # Undo in another terminal leaves the original buyer journal
+            # pointing at the now spent payment.
+            assert "Submitted" in await self.run(label, "undo", order, "--submit")
+            if duplicate:
+                # Another transfer arrives while the buyer still remembers
+                # the returned coin. Neither side may switch to the new one.
+                extra = await self.chain.fund(invoice, 123, confirm=False)
+                payments.append(extra.name())
+                result = await self.run(label, "cancel", order, expect=1)
+                assert "cancellation unconfirmed" in result and f"status {order} --chain" in result, result
+                status = await self.run(label, "status", order, "--chain")
+                assert "Several deposits" in status and f"undo {order} --coin {extra.name().hex()}" in status, status
+                assert "provider · awaiting deposit" in status, status
+                result = await self.run(label, "resume", order, expect=1)
+                assert "Several deposits" in result and "Send to" not in result, result
+                assert len(self.chain.submitted) == before + 1
+                assert "Submitted" in await self.run(label, "undo", order, "--coin", extra.name().hex(), "--submit")
+            stop = await self.start(label, "cancel", order)
+        else:
+            # Only the buyer has seen this payment. A lagging provider
+            # must keep the reservation until its own node catches up.
+            self.chain.hide_coin = deposit
+            try:
+                stop = await self.start(label, "cancel", order)
+                await self.read(stop, "waiting for the provider's node")
+                assert len(self.chain.submitted) == before
+                status = await self.run(label, "status", order)
+                assert "buyer · payment detected" in status and "provider · awaiting deposit" in status, status
+            finally:
+                self.chain.hide_coin = None
+            await self.chain.farm(6)
+        assert "stopped" in await self.finish(stop)
+        await self.read(seller, "Ready for the next prepaid order")
+        await self.pause_provider(seller)
+        rows = await self.chain.client.get_coin_records_by_parent_ids(payments)
+        assert {r.coin.parent_coin_info: (r.coin.puzzle_hash, r.coin.amount) for r in rows} == {
+            payment: (BUYER, 123) for payment in payments}
+        assert len(self.chain.submitted) == before + len(payments) and not list(dest.glob("*.gplot"))
+        print(f"PASS {label} · cancelled after detecting payment, deposits returned and no plotting", flush=True)
 
     async def pause_during_fetch(self, cancel=False):
         label = "pause-cancel" if cancel else "pause"
@@ -1334,6 +1575,8 @@ class Lab:
         buyer, seller, order, invoice, dest = await self.begin("move", 1, wallet=True)
         await self.interrupt(buyer)
         await self.pause_provider(seller)
+        paused = await self.run("move", "resume", order, expect=1)
+        assert "Could not confirm the saved reservation" in paused and "Send to" not in paused, paused
         args = ["earn", "--allow-wallet", "--price", "0.000000000123", "--payout", address(SELLER)]
         other = await self.start("other", *args)
         wrong = await self.read(other, "Provider link")
@@ -1353,7 +1596,14 @@ class Lab:
     async def release(self):
         buyer, seller, order, invoice, dest = await self.begin("release", 1)
         await self.interrupt(buyer)
+        resumed = await self.start("release", "resume", order)
+        assert decode_puzzle_hash(await self.read(resumed, "Send to")) == invoice
+        await self.interrupt(resumed)
         await self.pause_provider(seller)
+        paused = await self.run("release", "resume", order, expect=1)
+        assert "Could not confirm the saved reservation" in paused and "Send to" not in paused, paused
+        # A payment sent from the original invoice can still arrive.
+        # The provider must be able to return it without plotting.
         coin = await self.chain.fund(invoice, 123)
         assert "Provider stopped" in await self.run("release", "cancel", order, "--provider")
         assert "Submitted" in await self.run("release", "settle", order, "--submit")
@@ -1410,16 +1660,31 @@ class Lab:
         print("PASS terminal menus · declined preview reserved nothing, confirmed order paid provider", flush=True)
 
     async def incorrect(self):
-        buyer, seller, order, invoice, dest = await self.begin("refund", 1)
+        buyer, seller, order, invoice, dest = await self.begin("refund", 1, seller_args=("--continuous",))
         coin = await self.chain.fund(invoice, 122)
         assert "does not match" in await self.finish(buyer, expect=1)
         assert not list(dest.glob("*.gplot"))
-        result = await self.finish(await self.start("refund", answers=["5", "1", "2", "yes"]))
+        before = len(self.chain.submitted)
+        assert "cancellation unconfirmed" in await self.run("refund", "cancel", order, expect=1)
+        self.chain.wait_for_block = True
+        try:
+            result = await self.finish(await self.start("refund", answers=["5", "1", "2", "yes"]))
+        finally:
+            self.chain.wait_for_block = False
         assert "Submitted" in result, result
+        await self.chain.farm()
+        assert "cancellation unconfirmed" in await self.run("refund", "cancel", order, expect=1)
+        await self.chain.farm(6)
         outputs = await self.chain.client.get_coin_records_by_parent_ids([coin.name()])
         assert [(r.coin.puzzle_hash, r.coin.amount) for r in outputs] == [(BUYER, 122)]
-        seller.terminate()
-        await seller.wait()
+        # The returned transfer still prevents the buyer from being invoiced
+        # again. The provider can release the reservation without another spend.
+        retry = await self.run("refund", "resume", order, expect=1)
+        assert "does not match" in retry and "Send to" not in retry, retry
+        assert "stopped" in await self.run("refund", "cancel", order)
+        await self.read(seller, "Ready for the next prepaid order")
+        await self.pause_provider(seller)
+        assert len(self.chain.submitted) == before + 1 and not list(dest.glob("*.gplot"))
         print("PASS mistaken deposit returned before expiry without starting work", flush=True)
 
     async def order(self, label, board=None, wallet=False, use_cat=False, public=False, relay_only=False, relays=None):
@@ -1455,6 +1720,10 @@ class Lab:
             purchase.append("--relay-only")
         preview = await self.run(label, *purchase, "--budget", cap, "--preview")
         assert "Preview only" in preview, preview
+        if wallet:
+            assert "Pay each file separately" in preview and "Total to deposit" not in preview, preview
+        elif use_cat:
+            assert re.search(r"Total to deposit +0\.246 CAT ", preview), preview
         rejected = await self.run(label, *purchase, "--budget", unit, "--preview", expect=1)
         assert "budget" in rejected, rejected
         before = len(self.chain.submitted)
@@ -1478,7 +1747,7 @@ class Lab:
         assert "provider acknowledged file" in result, result
         delivered = result
         if relay_only:
-            assert "direct encrypted connection" not in delivered
+            assert "direct encrypted connection" not in delivered and "directly from the provider" not in delivered, delivered
         await self.finish(seller)
         path, = dest.glob("*.gplot")
         data = path.read_bytes()
@@ -1486,6 +1755,7 @@ class Lab:
         assert data[51:83] == decode_puzzle_hash(POOL) and data[83:131] == bytes.fromhex(FARMER)
         assert not list(dest.glob("*.part"))
         status = await self.run(label, "status")
+        assert f"2 members per file · {unit} " in status, status
         match = re.search(r"([a-f0-9]{12}) · provider", status)
         assert match, status
         order_id = match.group(1)
@@ -1556,8 +1826,12 @@ async def main(exe, full_size):
         test_pool = await lab.start("remote-relay", "pool", "--public")
         await lab.remote_hired(relay=await lab.read(test_pool, "Pool link"))
         await lab.remote_hired("volunteer-first", volunteer=True)
+        await lab.remote_hired("waiting-receiver", pause_receiver=True)
         await lab.finish_before_delivery()
+        await lab.finish_before_delivery(missing_drive=True)
         await lab.finish_before_delivery(disconnect=True)
+        await lab.finish_before_delivery(disconnect=True, pause_fill=True)
+        await lab.fill_ends_before_cat()
         pool = await lab.start("board", "pool")
         board = await lab.read(pool, "Pool link")
         await lab.order("cat", board, use_cat=True)
@@ -1573,7 +1847,13 @@ async def main(exe, full_size):
         await lab.wallet_invoices()
         await lab.lost_final_reply()
         await lab.lost_final_reply(wallet=True)
+        await lab.lost_final_reply(fill=True)
+        await lab.lost_final_reply(partial=True)
         await lab.unacknowledged()
+        await lab.cancel_before_fetch()
+        await lab.cancel_during_confirmation()
+        await lab.cancel_during_confirmation(returned=True)
+        await lab.cancel_during_confirmation(duplicate=True)
         await lab.pause_during_fetch()
         await lab.pause_during_fetch(cancel=True)
         await lab.delayed_confirmation()

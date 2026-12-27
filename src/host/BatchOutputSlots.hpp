@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -77,5 +78,19 @@ private:
     std::size_t consumed_ = 0;
     bool stopped_ = false;
 };
+
+// After a failed writer has joined, the closed channel can still hold
+// claimed plots. The producer can also have one blocked on a slot or push.
+// Only count these when continuing with the unclaimed suffix. A stop on
+// first error, like cancellation, leaves unattempted publications unfinished.
+template<class Item, class Channel, class Fail>
+void fail_abandoned_batch_outputs(Channel& channel, std::optional<std::size_t> unqueued,
+                                  bool continue_on_error, bool cancelled, Fail fail)
+{
+    if (!continue_on_error || cancelled) return;
+    Item item;
+    while (channel.pop(item)) fail(item.index);
+    if (unqueued) fail(*unqueued);
+}
 
 } // namespace pos2gpu

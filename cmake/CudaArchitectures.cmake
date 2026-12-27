@@ -8,95 +8,74 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "na
         else()
             set(CMAKE_CUDA_ARCHITECTURES "${X2_CUDA_ARCHITECTURES}")
         endif()
-    elseif(_x2_skipped_cuda)
-        message(FATAL_ERROR "xchplot2: no detected NVIDIA card meets this build's CUDA architecture floor. Use CUDA 12.9 for sm_50–72, disable CUDA, or set CMAKE_CUDA_ARCHITECTURES for a cross-build.")
     elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 89)
-    endif()
-endif()
-
-# Preflight nvcc-vs-arch compatibility BEFORE enable_language(CUDA),
-# which is what triggers the cryptic "Unsupported gpu architecture
-# 'compute_61'" TryCompile failure when Pascal/Volta meets CUDA 13.x.
-# CUDA 13.0 dropped codegen for sm_50/52/53/60/61/62/70/72 entirely.
-# Skip the check if nvcc isn't findable yet — enable_language(CUDA)
-# below will surface its own missing-toolchain message in that case.
-if(CMAKE_CUDA_COMPILER)
-    set(_xchplot2_nvcc "${CMAKE_CUDA_COMPILER}")
-else()
-    find_program(_xchplot2_nvcc nvcc
-        HINTS "${CUDAToolkit_ROOT}/bin" "$ENV{CUDAToolkit_ROOT}/bin"
-              "$ENV{CUDA_PATH}/bin" "$ENV{CUDA_HOME}/bin" /opt/cuda/bin /usr/local/cuda/bin)
-endif()
-if(_xchplot2_nvcc)
-    execute_process(
-        COMMAND "${_xchplot2_nvcc}" --version
-        OUTPUT_VARIABLE _nvcc_version_out
-        RESULT_VARIABLE _nvcc_version_rc
-        ERROR_QUIET
-        OUTPUT_STRIP_TRAILING_WHITESPACE)
-    # Parse "Cuda compilation tools, release 13.0, V13.0.48" → 13
-    if(_nvcc_version_rc EQUAL 0 AND _nvcc_version_out MATCHES "release ([0-9]+)")
-        set(_nvcc_major "${CMAKE_MATCH_1}")
-        set(_min_arch 9999)
-        foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-            # Strip sm_ / compute_ prefixes some users pass through
-            string(REGEX REPLACE "^(sm_|compute_)" "" _a "${_a}")
-            string(REGEX REPLACE "-(real|virtual)$" "" _a "${_a}")
-            if(_a MATCHES "^[0-9]+$" AND _a LESS _min_arch)
-                set(_min_arch ${_a})
-            endif()
-        endforeach()
-        if(_nvcc_major GREATER_EQUAL 13 AND _min_arch LESS 75)
-            # Container detection: Docker writes /.dockerenv, Podman writes
-            # /run/.containerenv. Either presence means the host-side fixes
-            # don't apply — the user needs to rebuild the image with a
-            # different BASE_DEVEL.
-            if(EXISTS "/.dockerenv" OR EXISTS "/run/.containerenv")
-                set(_fix_block
-                    "You're building inside a container — the toolkit comes from\n"
-                    "the base image, not the host. Rebuild with a CUDA 12.x base:\n"
-                    "  - Recommended: rerun scripts/build-container.sh on the host;\n"
-                    "    it auto-pins nvidia/cuda:12.9.1 when CUDA_ARCH < 75.\n"
-                    "  - Or pass --build-arg explicitly:\n"
-                    "      podman build -t xchplot2:cuda \\\n"
-                    "        --build-arg BASE_DEVEL=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04 \\\n"
-                    "        --build-arg BASE_RUNTIME=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04 \\\n"
-                    "        --build-arg CUDA_ARCH=${_min_arch} \\\n"
-                    "        .\n")
-            else()
-                set(_fix_block
-                    "Fix one of:\n"
-                    "  - Install CUDA 12.9 (last toolkit with Pascal/Volta support) and re-run cmake:\n"
-                    "      sudo apt install cuda-toolkit-12-9     (Ubuntu/Debian)\n"
-                    "    Then point cmake at it:\n"
-                    "      cmake -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc -B build -S . [...]\n"
-                    "  - Or override the target arch (only valid if you actually have a Turing+ card):\n"
-                    "      cmake -DCMAKE_CUDA_ARCHITECTURES=75 -B build -S . [...]\n"
-                    "  - Or use the container path — scripts/build-container.sh auto-pins\n"
-                    "    the 12.9 base image when it detects a pre-Turing GPU.\n")
-            endif()
-            string(APPEND _fix_block
-                "Cargo equivalents (use the same install source/options as before):\n"
-                "  CUDA_PATH=/usr/local/cuda-12.9 cargo install --path . --locked\n"
-                "  CUDA_ARCHITECTURES=75 cargo install --path . --locked\n"
-                "For a Git install, replace --path . with --git https://github.com/Jsewill/xchplot2 xchplot2.\n")
-            message(FATAL_ERROR
-                "xchplot2: CUDA Toolkit ${_nvcc_major}.x dropped codegen for "
-                "sm_${_min_arch} (Pascal / Volta / pre-Turing).\n"
-                "\n"
-                "Detected:\n"
-                "  nvcc ${_nvcc_major}.x at ${_xchplot2_nvcc}\n"
-                "  target arch: sm_${_min_arch} (from CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})\n"
-                "\n"
-                ${_fix_block})
+        if(XCHPLOT2_BACKEND STREQUAL "cuda" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            set(CMAKE_CUDA_ARCHITECTURES 87)
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES 89)
         endif()
     endif()
 endif()
+
+# Reject unsupported explicit targets before enable_language(CUDA) reports
+# an opaque compiler identification failure. A retry must keep the backend
+# and all requested GPU generations, including mixed Pascal/Turing systems.
+include("${CMAKE_CURRENT_LIST_DIR}/CudaHostCompiler.cmake")
+if(DEFINED X2_NVCC_MAJOR AND X2_NVCC_MAJOR LESS 12)
+    message(FATAL_ERROR "xchplot2 requires CUDA Toolkit 12 or newer for C++20. The selected nvcc (${_xchplot2_nvcc}) reports CUDA ${X2_NVCC_MAJOR}.x. Set CUDACXX or CMAKE_CUDA_COMPILER to a newer nvcc and use a fresh build directory.")
+endif()
+set(_numeric_arches)
+set(_requested_arches)
+foreach(_entry IN LISTS CMAKE_CUDA_ARCHITECTURES)
+    string(REGEX REPLACE "^(sm_|compute_)" "" _entry "${_entry}")
+    if(_entry MATCHES "^([0-9]+)(-(real|virtual))?$")
+        list(APPEND _numeric_arches "${CMAKE_MATCH_1}")
+        list(APPEND _requested_arches "${_entry}")
+    endif()
+endforeach()
+if(_numeric_arches)
+    list(REMOVE_DUPLICATES _numeric_arches)
+    list(SORT _numeric_arches COMPARE NATURAL)
+    list(GET _numeric_arches 0 _min_arch)
+    if(_min_arch LESS 50)
+        message(FATAL_ERROR "xchplot2: sm_${_min_arch} is below the sm_50 minimum. Choose a supported architecture or use the SYCL build without CUDA.")
+    endif()
+    if(X2_NVCC_MAJOR GREATER_EQUAL 13 AND _min_arch LESS 75)
+        if(XCHPLOT2_BACKEND STREQUAL "cuda")
+            set(_package xchplot2-cuda)
+            set(_package_dir backends/cuda)
+            set(_backend cuda)
+        else()
+            set(_package xchplot2)
+            set(_package_dir .)
+            set(_backend sycl)
+        endif()
+        if(_x2_windows_arm64)
+            message(FATAL_ERROR "xchplot2: Windows ARM64 requires sm_75 or newer. Remove sm_${_min_arch} from CMAKE_CUDA_ARCHITECTURES or use a machine that supports this GPU.")
+        elseif(WIN32)
+            message(FATAL_ERROR "xchplot2: CUDA Toolkit ${X2_NVCC_MAJOR}.x dropped codegen for sm_${_min_arch}. Install CUDA Toolkit 12.9 and rerun your CMake command with Ninja, a new build directory and these PowerShell arguments:\n"
+                "  '-DCMAKE_CUDA_COMPILER=C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.9/bin/nvcc.exe' "
+                "'-DCMAKE_CUDA_ARCHITECTURES=${_requested_arches}'")
+        endif()
+        message(FATAL_ERROR
+            "xchplot2: CUDA Toolkit ${X2_NVCC_MAJOR}.x dropped codegen for sm_${_min_arch}.\n"
+            "Selected compiler: ${_xchplot2_nvcc}\n"
+            "Use CUDA 12.9 to include every requested GPU. From the checkout root,\n"
+            "choose the command for your build and adjust the nvcc path as needed.\n"
+            "  cmake -S . -B build-${_backend}-12 -DXCHPLOT2_BACKEND=${_backend} "
+            "-DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc "
+            "-DCMAKE_CUDA_ARCHITECTURES='${_requested_arches}'\n"
+            "  CUDA_ARCHITECTURES='${_requested_arches}' CUDACXX=/usr/local/cuda-12.9/bin/nvcc cargo install --path ${_package_dir} --locked\n"
+            "  ./scripts/build-container.sh --gpu nvidia --backend ${_backend} --cuda-arch '${_numeric_arches}'\n"
+            "For a Git install, set both variables above and retry the original ${_package} command.\n"
+            "For a container, run the build script on the host to select the CUDA 12.9 image.")
+    endif()
+endif()
+
 # Keep every native target nvcc supports. For a newer GPU, its driver can
 # JIT PTX from the highest compute capability at or below the GPU's own.
 if(_xchplot2_nvcc)
-    execute_process(COMMAND "${_xchplot2_nvcc}" --list-gpu-arch
+    execute_process(COMMAND "${_xchplot2_nvcc}" ${_xchplot2_nvcc_args} --list-gpu-arch
         OUTPUT_VARIABLE _nvcc_arch_out RESULT_VARIABLE _nvcc_arch_rc ERROR_QUIET)
     set(_supported)
     if(_nvcc_arch_rc EQUAL 0)
@@ -142,7 +121,7 @@ endif()
 # login-shell-only hook). Without this, configure dies with "Failed to find
 # nvcc. Please set the CUDAToolkit_ROOT variable" on a host whose toolkit we
 # found, ran, and version-checked seconds earlier.
-if(_xchplot2_nvcc AND NOT DEFINED CMAKE_CUDA_COMPILER)
+if(_xchplot2_nvcc AND NOT DEFINED CMAKE_CUDA_COMPILER AND "$ENV{CUDACXX}" STREQUAL "")
     get_filename_component(_xchplot2_nvcc_bin  "${_xchplot2_nvcc}" DIRECTORY)
     get_filename_component(_xchplot2_nvcc_root "${_xchplot2_nvcc_bin}" DIRECTORY)
     set(CMAKE_CUDA_COMPILER "${_xchplot2_nvcc}"
@@ -154,4 +133,3 @@ if(_xchplot2_nvcc AND NOT DEFINED CMAKE_CUDA_COMPILER)
     message(STATUS "xchplot2: nvcc ${_xchplot2_nvcc} "
                    "(CUDAToolkit_ROOT=${_xchplot2_nvcc_root})")
 endif()
-unset(_xchplot2_nvcc CACHE)

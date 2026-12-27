@@ -2,6 +2,7 @@
 // controller holds DirectoryLock for every save/retirement; observations are
 // last-known status, never authority to extend a grant or report live health.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupFarmUpdate.hpp"
 
 namespace group_grow
@@ -16,7 +17,7 @@ struct FarmingProgressSummary
 struct FarmingProgressAssignment
 {
     uint64_t first_file = 0, identity_resources = 1, identity_resource = 0, identity_epoch = 0;
-    uint8_t k = 28, strength = 2;
+    uint8_t k = pos2gpu::plot_format::farming_k, strength = 2;
     FarmingDrivePlan layout;
     bool operator==(FarmingProgressAssignment const&) const = default;
 };

@@ -163,7 +163,7 @@ volume, resume needs write access to an ordinary plot to confirm a replacement
 was flushed.
 If a previous build reported a GPU error while writing
 a file, use `xchplot2 verify FILE --full` to check a sample of its proofs.
-If a saved job stops, `plot` and `batch` print a command to resume from its
+If a saved job can resume, `plot` and `batch` print a command to resume from its
 original manifest, even in quiet mode. For grouped jobs, they show how many
 requested files they confirmed complete in each collection. The resume
 command keeps the selected devices, memory limits and construction options.
@@ -176,6 +176,13 @@ that loses its GPU stops claiming plots. Other selected workers can finish
 the remaining queue. Manifest paths may
 be double-quoted to include spaces, quotes, or backslashes; line breaks in
 paths are unsupported.
+
+Some small test groups can exceed the format's chunk index limit. If an
+intermediate batch hits the limit, the suggested retry can raise
+`--batch-members` while keeping your RAM limit. If the **final size** is
+the problem, keep the completed files and use a different group size in a
+new output directory. An ordinary capacity fill can close the group early
+and continue in another file.
 
 ### File publication and interruptions
 
@@ -309,9 +316,13 @@ Prefer the automatically saved manifest for recovery; see
 
 An earlier GPU batch implementation could write fragments using a previous
 row's k-size or strength while recording the requested values in the header.
-If you used a mixed grouped GPU manifest with that version, run
-`xchplot2 verify FILE --full` on every completed output and check for a
-positive full-proof count. Affected files can pass the ordinary quality
+If you used a mixed grouped GPU manifest with that version, use a
+[current source build](../INSTALL.md#build-from-source) to run
+`xchplot2 verify FILE --full` on every completed output. The 0.17.0
+archive doesn't check coverage per member. Look for
+`OK (full proof validation)` and confirm that the sample covered every
+member. If the result is [inconclusive](check-a-plot.md#sample-full-proofs),
+retry with more trials. Affected files can pass the ordinary quality
 check. Resume can also accept their headers or publish an already assembled
 checkpoint. To recover a failed, interrupted, or uncertain row, copy it
 into a manifest and change only its output directory to a fresh, empty

@@ -5,6 +5,7 @@
 #include "host/GroupFarmState.hpp"
 #include "host/GroupStorage.hpp"
 #include "host/GroupFarmResources.hpp"
+#include "host/PlotParameters.hpp"
 #include "pos2_keygen.h"
 #include <functional>
 #ifndef _WIN32
@@ -394,7 +395,7 @@ inline void header(InventoryPlot& p, std::span<uint8_t const> data)
     {
         require(data.size() >= sizeof(PlotGroupFile::Header), "truncated ordinary group header");
         PlotGroupFile::Header h{}; std::memcpy(&h, data.data(), sizeof(h));
-        require(h.version == PlotGroupFile::FORMAT_VERSION && h.k >= 18 && h.k <= 32 && h.strength <= 32 &&
+        require(h.version == PlotGroupFile::FORMAT_VERSION && pos2gpu::supported_plot_parameters(h.k, h.strength) &&
             h.group_size && h.chunk_index_offset >= sizeof(h) + h.memo_length &&
             h.chunk_index_offset < p.identity.stamp.bytes && h.memo_length <= data.size() - sizeof(h), "invalid ordinary group header");
         p.algorithm = PlotAlgorithm::pos2; p.container = PlotContainer::pos2_group;
@@ -488,6 +489,26 @@ inline uint64_t plot_memory(InventoryPlot const& p)
         &p.host, &p.harvester, &p.solver, &p.workload_id, &p.status, &p.reason})
         bytes += 2 * s->capacity();
     return bytes;
+}
+inline void append_plot(FarmInventory& inventory, InventoryPlot&& plot, InventoryLimits const& limits,
+    uint64_t& retained, uint64_t workspace = 0)
+{
+    auto& plots = inventory.plots;
+    auto const maximum = std::min(limits.max_files, limits.memory_bytes / (4 * sizeof(InventoryPlot)));
+    require(plots.size() < maximum, "farm inventory count exceeds its bound");
+    retained = grow_add(retained, plot_memory(plot) - sizeof(plot));
+    auto const used = grow_add(retained, workspace);
+    require(used < limits.memory_bytes / 2, "farm inventory exceeds its memory budget. Increase --max-host-ram for a complete scan");
+    if (plots.size() == plots.capacity())
+    {
+        // Account for both arrays until the old storage can be released.
+        auto const capacity = std::min(maximum, std::max<uint64_t>(32, plots.capacity() * 2));
+        require(capacity * sizeof(InventoryPlot) < limits.memory_bytes / 2 - used,
+            "farm inventory vector growth exceeds its memory budget. Increase --max-host-ram for a complete scan");
+        retained += (capacity - plots.capacity()) * sizeof(InventoryPlot);
+        plots.reserve(size_t(capacity));
+    }
+    plots.push_back(std::move(plot));
 }
 inline uint64_t memory(FarmInventory const& value)
 {
@@ -777,6 +798,31 @@ inline InventoryFileIdentity read_identity(Json const& j, unsigned version = 1)
     }
     result.durable = read_durable_identity(j, version); return result;
 }
+inline InventoryPlot read_inventory_plot(Json const& p, bool legacy)
+{
+    // The array may precede schema_version. Decode all supported identity
+    // fields now. validate() enforces their version and root bindings.
+    InventoryPlot plot; plot.root = integer(p, "root"); plot.relative_path = string(p, "relative_path"); plot.identity = read_identity(required_field(p, "identity"), 4);
+    auto algorithm = string(p, "algorithm"); auto container = string(p, "container");
+    bool found = false; for (auto a : {PlotAlgorithm::unknown, PlotAlgorithm::pos1, PlotAlgorithm::pos2}) if (algorithm == name(a)) { plot.algorithm = a; found = true; }
+    require(found, "unsupported inventory algorithm"); found = false;
+    for (auto c : {PlotContainer::unknown, PlotContainer::chiapos_v1, PlotContainer::chiapos_v2, PlotContainer::pos2_group}) if (container == name(c)) { plot.container = c; found = true; }
+    require(found, "unsupported inventory container");
+    auto byte = [&](char const* key) { auto value = integer(p, key); require(value <= 255, "invalid inventory byte parameter"); return uint8_t(value); };
+    plot.k = byte("k"); plot.strength = byte("strength"); plot.compression_level = byte("compression_level");
+    plot.collection = byte(legacy ? "meta_group" : "collection");
+    require(!profile_detail::field(p, legacy ? "collection" : "meta_group"), "duplicate inventory collection field");
+    auto members = integer(p, "members"); require(members <= 65535, "invalid inventory group size"); plot.members = uint16_t(members);
+    plot.header_validated = boolean(p, "header_validated"); auto const& alias = required_field(p, "alias_of"); if (alias.kind != Json::null) plot.alias_of = profile_detail::integer(alias);
+    plot.native_identified = boolean(p, "native_identified");
+    plot.compression_family = string(p, "compression_family"); plot.plot_id = string(p, "plot_id"); plot.farmer_public_key = string(p, "farmer_public_key");
+    plot.pool_public_key = string(p, "pool_public_key"); plot.pool_contract_puzzle_hash = string(p, "pool_contract_puzzle_hash");
+    plot.plot_public_key = string(p, "plot_public_key");
+    plot.reader = string(p, "reader"); plot.reader_version = string(p, "reader_version"); plot.host = string(p, "host"); plot.harvester = string(p, "harvester");
+    plot.reader_identity = string(p, "reader_identity"); plot.checker_identity = string(p, "checker_identity");
+    plot.solver = string(p, "solver"); plot.workload_id = string(p, "workload_id"); plot.status = string(p, "status"); plot.reason = string(p, "reason");
+    return plot;
+}
 class OutputLimit : public std::streambuf
 {
     std::streambuf* target_;
@@ -876,14 +922,27 @@ inline std::string farm_inventory_text(FarmInventory const& value, InventoryLimi
     std::ostringstream out; write_farm_inventory_json(out, value, limits); auto text = out.str();
     inventory_detail::require(text.size() <= limits.max_output_bytes, "farm inventory exceeds its output byte bound"); return text;
 }
-inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const& limits = {})
+inline FarmInventory parse_farm_inventory(std::string const& input, InventoryLimits const& limits = {})
 {
     using namespace inventory_detail;
-    validate_limits(limits); auto input = profile_detail::read_text(in, limits.max_output_bytes);
-    auto j = profile_detail::JsonReader(input, limits.memory_bytes / 2, limits.memory_bytes / 1024).read_native();
+    validate_limits(limits); require(input.size() <= limits.max_output_bytes, "farm inventory exceeds its input byte bound");
+    FarmInventory result;
+    auto const until = catalog_deadline(limits, limits.max_files);
+    std::optional<bool> legacy;
+    uint64_t retained = sizeof(result);
+    auto append = [&](Json const& p)
+    {
+        check(limits, until);
+        bool const old = profile_detail::field(p, "meta_group") != nullptr;
+        require(!legacy || *legacy == old, "mixed inventory collection fields");
+        legacy = old;
+        append_plot(result, read_inventory_plot(p, old), limits, retained);
+    };
+    auto j = profile_detail::JsonReader::read_native_records(input, limits.memory_bytes / 2, "plots", append);
     auto const version = integer(j, "schema_version");
     require(version >= 1 && version <= 4 && string(j, "kind") == "farm-inventory", "unsupported farm inventory schema");
-    FarmInventory result; result.version = unsigned(version); result.host = string(j, "host"); result.captured_at = string(j, "captured_at"); result.producer_build = string(j, "producer_build");
+    require(!legacy || *legacy == (version < 3), "inventory collection field differs from its schema version");
+    result.version = unsigned(version); result.host = string(j, "host"); result.captured_at = string(j, "captured_at"); result.producer_build = string(j, "producer_build");
     result.complete = boolean(j, "complete"); auto const& n = required_field(j, "network"); result.network.available = boolean(n, "available");
     result.network.network = string(n, "network"); result.network.genesis_challenge = string(n, "genesis_challenge"); result.network.source = string(n, "source");
     result.network.version = string(n, "version"); result.network.captured_at = string(n, "captured_at"); result.network.hard_fork2_height = integer(n, "hard_fork2_height");
@@ -921,9 +980,8 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
     auto const& roots = required_field(j, "roots"); auto const& plots = required_field(j, "plots");
     require(roots.kind == Json::array, "farm inventory roots must be an array of plot directories");
     require_root_count(roots.items.size(), limits);
-    require(plots.kind == Json::array && plots.items.size() <= limits.max_files &&
-        plots.items.size() <= limits.memory_bytes / (4 * sizeof(InventoryPlot)), "farm inventory count exceeds its bound");
-    result.roots.reserve(roots.items.size()); result.plots.reserve(plots.items.size());
+    require(plots.kind == Json::array, "farm inventory plots must be an array");
+    result.roots.reserve(roots.items.size());
     for (auto const& r : roots.items)
     {
         InventoryRoot root; root.path = string(r, "path"); root.directory_identity = string(r, "directory_identity"); root.device = integer(r, "device"); root.inode = integer(r, "inode");
@@ -938,35 +996,15 @@ inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const
         }
         result.roots.push_back(std::move(root));
     }
-    for (auto const& p : plots.items)
-    {
-        InventoryPlot plot; plot.root = integer(p, "root"); plot.relative_path = string(p, "relative_path"); plot.identity = read_identity(required_field(p, "identity"), result.version);
-        auto algorithm = string(p, "algorithm"); auto container = string(p, "container");
-        bool found = false; for (auto a : {PlotAlgorithm::unknown, PlotAlgorithm::pos1, PlotAlgorithm::pos2}) if (algorithm == name(a)) { plot.algorithm = a; found = true; }
-        require(found, "unsupported inventory algorithm"); found = false;
-        for (auto c : {PlotContainer::unknown, PlotContainer::chiapos_v1, PlotContainer::chiapos_v2, PlotContainer::pos2_group}) if (container == name(c)) { plot.container = c; found = true; }
-        require(found, "unsupported inventory container");
-        auto byte = [&](char const* key) { auto value = integer(p, key); require(value <= 255, "invalid inventory byte parameter"); return uint8_t(value); };
-        plot.k = byte("k"); plot.strength = byte("strength"); plot.compression_level = byte("compression_level");
-        plot.collection = byte(version < 3 ? "meta_group" : "collection");
-        require(!profile_detail::field(p, version < 3 ? "collection" : "meta_group"), "duplicate inventory collection field");
-        auto members = integer(p, "members"); require(members <= 65535, "invalid inventory group size"); plot.members = uint16_t(members);
-        plot.header_validated = boolean(p, "header_validated"); auto const& alias = required_field(p, "alias_of"); if (alias.kind != Json::null) plot.alias_of = profile_detail::integer(alias);
-        plot.native_identified = boolean(p, "native_identified");
-        plot.compression_family = string(p, "compression_family"); plot.plot_id = string(p, "plot_id"); plot.farmer_public_key = string(p, "farmer_public_key");
-        plot.pool_public_key = string(p, "pool_public_key"); plot.pool_contract_puzzle_hash = string(p, "pool_contract_puzzle_hash");
-        plot.plot_public_key = string(p, "plot_public_key");
-        plot.reader = string(p, "reader"); plot.reader_version = string(p, "reader_version"); plot.host = string(p, "host"); plot.harvester = string(p, "harvester");
-        plot.reader_identity = string(p, "reader_identity"); plot.checker_identity = string(p, "checker_identity");
-        plot.solver = string(p, "solver"); plot.workload_id = string(p, "workload_id"); plot.status = string(p, "status"); plot.reason = string(p, "reason");
-        result.plots.push_back(std::move(plot));
-    }
     if (profile_detail::field(j, "farm_resources")) result.resource_template = parse_profile(j);
     if (auto const* preparation = profile_detail::field(j, "resource_preparation")) result.resource_preparation = parse_resource_preparation(*preparation);
     validate(result, limits); return result;
 }
-inline FarmInventory parse_farm_inventory(std::string const& text, InventoryLimits const& limits = {})
-{ std::istringstream in(text); return read_farm_inventory(in, limits); }
+inline FarmInventory read_farm_inventory(std::istream& in, InventoryLimits const& limits = {})
+{
+    inventory_detail::validate_limits(limits);
+    return parse_farm_inventory(profile_detail::read_text(in, limits.max_output_bytes), limits);
+}
 
 inline void require_public_inventory(FarmInventory const& inventory, InventoryLimits const& limits, uint64_t budget = UINT64_MAX)
 {
@@ -1173,18 +1211,38 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
         auto const& recorded = result.roots[index];
         RootHandle root(file_io::native_path(recorded.path)); root.matches(recorded);
         std::vector<std::string> pending{std::string{}};
+        auto path_bytes = [](std::string const& path) { return 64 + 2 * uint64_t(path.capacity()); };
+        uint64_t pending_bytes = path_bytes(pending.front());
         while (!pending.empty())
         {
+            pending_bytes -= path_bytes(pending.back());
             check(limits, deadline); std::string current = std::move(pending.back()); pending.pop_back();
             std::vector<std::string> names;
-            auto account_entry = [&]
+            uint64_t names_bytes = 0;
+            auto workspace = [&]
+            {
+                // The current path, conversions and native directory buffer
+                // share a fixed allowance. Charge retained names by capacity.
+                return grow_add(grow_add(names_bytes, pending_bytes), 65536 +
+                    (names.capacity() + pending.capacity()) * sizeof(std::string));
+            };
+            auto remember = [&](auto& paths, uint64_t& bytes, std::string path)
+            {
+                bytes = grow_add(bytes, path_bytes(path));
+                bool const grow = paths.size() == paths.capacity();
+                auto const next = grow ? std::max<size_t>(32, paths.capacity() * 2) : 0;
+                require(grow_add(grow_add(retained, workspace()), next * sizeof(std::string)) < limits.memory_bytes / 2,
+                    "farm inventory directory listing exceeds its memory budget. Increase --max-host-ram for a complete scan");
+                if (grow) paths.reserve(next);
+                paths.push_back(std::move(path));
+            };
+            auto account_entry = [&](std::string name)
             {
                 if (enumerated == limits.max_files)
                     throw std::runtime_error("farm inventory reached its grant of " + std::to_string(limits.max_files) +
                         " entries. Increase the inventory file-count grant or --max-host-ram for a complete scan");
                 ++enumerated;
-                require(retained + (names.size() + pending.size() + 1) * 16384 + 65536 < limits.memory_bytes / 2,
-                    "farm inventory exceeds its memory budget");
+                remember(names, names_bytes, std::move(name));
             };
 #ifndef _WIN32
             Handle directory(::dup(root.handle.fd));
@@ -1199,16 +1257,14 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
                 check(limits, deadline); errno = 0; auto const* entry = ::readdir(native);
                 if (!entry) { require(!errno, "farm inventory directory enumeration failed"); break; }
                 std::string_view name(entry->d_name); if (name == "." || name == "..") continue;
-                account_entry();
-                names.emplace_back(name);
+                account_entry(std::string(name));
             }
 #else
             auto directory = root.path / file_io::native_path(current);
             for (auto const& entry : fs::directory_iterator(directory))
             {
                 check(limits, deadline);
-                account_entry();
-                names.push_back(file_io::path_text(entry.path().filename()));
+                account_entry(file_io::path_text(entry.path().filename()));
             }
 #endif
             std::sort(names.begin(), names.end());
@@ -1254,7 +1310,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
                             "farm inventory must name mounted child filesystems as separate explicit roots");
                         continue;
                     }
-                    pending.push_back(relative_name); continue;
+                    remember(pending, pending_bytes, relative_name); continue;
                 }
                 if (inspected && file_io::is_regular(info.st_mode) && farm_metadata_detail::reserved_component(path.filename()))
                 {
@@ -1271,15 +1327,6 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
                     }
                     catch (OpenFileLimit const&) { throw; }
                     catch (std::runtime_error const&) {}
-                }
-                require(result.plots.size() < limits.max_files &&
-                    retained + (names.size() + pending.size() + 1) * 16384 + 65536 < limits.memory_bytes / 2, "farm inventory exceeds its memory budget");
-                if (result.plots.size() == result.plots.capacity())
-                {
-                    auto const capacity = std::min<uint64_t>(limits.max_files, std::max<uint64_t>(32, result.plots.capacity() * 2));
-                    require(capacity * sizeof(InventoryPlot) + retained + (names.size() + pending.size() + 1) * 16384 + 65536 < limits.memory_bytes / 2,
-                        "farm inventory vector growth exceeds its memory budget");
-                    retained += (capacity - result.plots.capacity()) * sizeof(InventoryPlot); result.plots.reserve(size_t(capacity));
                 }
                 InventoryPlot plot; plot.relative_path = relative_name; plot.root = index; plot.host = result.host;
                 try { plot = observe(root, relative_name, limits); plot.root = index; plot.host = result.host; }
@@ -1301,8 +1348,7 @@ inline FarmInventory scan_farm_inventory(std::span<std::filesystem::path const> 
                         auto& original = result.plots[at->second]; original.status = "protected"; original.reason = "duplicate native file identity"; retained += 512;
                     }
                 }
-                retained += plot_memory(plot) - sizeof(plot);
-                result.plots.push_back(std::move(plot));
+                append_plot(result, std::move(plot), limits, retained, workspace());
             }
         }
         root.matches(recorded);

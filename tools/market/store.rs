@@ -98,6 +98,18 @@ pub struct Store {
     _lock: Option<File>,
 }
 
+pub(super) fn check_profile(profile: &str) -> Result<()> {
+    ensure!(
+        !profile.is_empty()
+            && profile.len() <= 48
+            && profile
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
+        "Choose a short profile name using lowercase letters, digits or hyphens"
+    );
+    Ok(())
+}
+
 impl Store {
     pub fn open(
         private: HostPath,
@@ -149,14 +161,7 @@ impl Store {
         role: &str,
         create: bool,
     ) -> Result<PathBuf> {
-        ensure!(
-            !profile.is_empty()
-                && profile.len() <= 48
-                && profile
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'),
-            "Choose a short profile name using lowercase letters, digits or hyphens"
-        );
+        check_profile(profile)?;
         let name = CString::new(format!("{network:?}-{role}-{profile}"))?;
         Self::directory(private, &name, create)
     }

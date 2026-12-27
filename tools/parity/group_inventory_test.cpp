@@ -143,6 +143,16 @@ void inventory(fs::path const& directory)
         require(plot.header_validated && plot.algorithm == PlotAlgorithm::pos2 && plot.collection == meta && plot.members == h.group_size,
             "valid ordinary-group collection byte was rejected or changed by inventory");
     }
+    for (auto const [k, strength] : {std::pair{19, 2}, {18, 0}, {18, 16}, {28, 18}, {30, 2}})
+    {
+        auto header = h; header.k = k; header.strength = strength;
+        auto bytes = group; std::memcpy(bytes.data(), &header, sizeof(header));
+        write(directory / "unsupported.gplot", bytes);
+        auto const plot = inventory_detail::observe(inventory_detail::RootHandle(directory), "unsupported.gplot", {});
+        require(!plot.header_validated && plot.algorithm == PlotAlgorithm::unknown && plot.status == "protected",
+            "an unsupported group was counted as a readable farm plot");
+    }
+    fs::remove(directory / "unsupported.gplot");
     std::array<fs::path, 1> roots{directory}; auto observed = scan_farm_inventory(roots);
     require(observed.complete && observed.plots.size() == 4, "bounded inventory omitted files");
     auto find = [&](std::string const& name) -> InventoryPlot const&
@@ -157,6 +167,31 @@ void inventory(fs::path const& directory)
     require(farm_inventory_text(restored) == text && text.find(std::string(64, '9')) == std::string::npos &&
         text.find("9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a") == std::string::npos, "inventory lost determinism or exposed local memo secret");
     {
+        auto last_version = text.substr(text.find(','));
+        last_version.front() = '{'; last_version.pop_back(); last_version += ",\"schema_version\":3}";
+        std::istringstream stream(last_version);
+        require(farm_inventory_text(read_farm_inventory(stream)) == text, "catalog depended on schema field order");
+        auto mixed = text;
+        constexpr std::string_view field = "\"collection\"";
+        mixed.replace(mixed.find(field), field.size(), "\"meta_group\"");
+        rejects([&] { (void)parse_farm_inventory(mixed); }, "mixed inventory collection fields were accepted");
+        auto const duplicate = text.substr(0, text.size() - 1) + ",\"plots\":[]}";
+        rejects([&] { (void)parse_farm_inventory(duplicate); }, "duplicate catalog arrays were accepted");
+        rejects([&] { (void)parse_farm_inventory(text.substr(0, text.size() - 1)); }, "truncated catalog returned visited plots");
+        auto excess = text;
+        std::string nodes;
+        for (size_t i = 0; i != 2048; ++i) nodes += "0,";
+        excess.insert(excess.find('{', excess.find("\"plots\":[")) + 1, "\"extra\":[" + nodes + "0],");
+        InventoryLimits small; small.memory_bytes = 1024 * 1024; small.max_output_bytes = 128 * 1024;
+        require(parse_farm_inventory(text, small).plots.size() == 4, "small bounded catalog failed to load");
+        rejects([&] { (void)parse_farm_inventory(excess, small); }, "single oversized entry escaped the JSON budget");
+        small.max_files = 3;
+        rejects([&] { (void)parse_farm_inventory(text, small); }, "catalog reader exceeded its plot count");
+        small.max_files = 4;
+        unsigned calls = 0; small.cancelled = [&] { return ++calls == 2; };
+        rejects([&] { (void)parse_farm_inventory(text, small); }, "catalog ignored cancellation during record decoding");
+    }
+    {
         auto pooled = observed;
         pooled.version = 4;
         auto const index = size_t(&find("og.plot") - observed.plots.data());
@@ -164,6 +199,10 @@ void inventory(fs::path const& directory)
         saved.backing_object = std::string(64, 'a');
         auto const encoded = farm_inventory_text(pooled);
         require(farm_inventory_text(parse_farm_inventory(encoded)) == encoded, "pooled inventory lost its backing-file identity");
+        auto wrong = encoded;
+        constexpr std::string_view version = "\"schema_version\":";
+        wrong.at(wrong.find(version) + version.size()) = '3';
+        rejects([&] { (void)parse_farm_inventory(wrong); }, "older schema accepted a newer backing identity");
         auto moved = saved; ++moved.stamp.inode;
         require(matches_inventory_identity(saved, moved, true) && !matches_inventory_identity(saved, moved) &&
             !matches_inventory_identity(og.identity, moved, true), "virtual inode change lacked a reviewed rename and backing identity");
@@ -1723,6 +1762,28 @@ void many_inventory_roots(fs::path const& directory)
 }
 void large_catalog(fs::path const& directory)
 {
+    {
+        // A wide directory of short names must fit the same grant as its
+        // saved catalog, including the traversal stack and vector growth.
+        auto const wide = directory / "wide";
+        fs::create_directories(wide);
+        for (unsigned i = 0; i != 640; ++i) write(wide / std::to_string(i), {});
+        for (unsigned i = 0; i != 40; ++i)
+        {
+            auto const child = wide / ("nested-" + std::to_string(i));
+            fs::create_directory(child);
+            write(child / "file", {});
+        }
+        std::array<fs::path, 1> paths{wide};
+        InventoryLimits bounded; bounded.memory_bytes = 16 * 1024 * 1024; bounded.max_output_bytes = 2 * 1024 * 1024;
+        auto const found = scan_farm_inventory(paths, bounded);
+        auto const encoded = farm_inventory_text(found, bounded);
+        require(found.plots.size() == 680 && farm_inventory_text(parse_farm_inventory(encoded, bounded), bounded) == encoded,
+            "bounded inventory lost entries while enumerating a wide directory");
+        bounded.memory_bytes = 1024 * 1024; bounded.max_output_bytes = 256 * 1024;
+        rejects([&] { (void)scan_farm_inventory(paths, bounded); }, "wide directory escaped a smaller inventory grant");
+        fs::remove_all(wide);
+    }
     std::array<fs::path, 1> roots{directory}; auto catalog = scan_farm_inventory(roots);
     auto prototype = catalog.plots.front(); prototype.alias_of.reset(); prototype.native_identified = false; prototype.identity.links = 1;
     catalog.plots.clear(); catalog.resource_template.reset(); catalog.plots.reserve(7000);
@@ -1738,8 +1799,8 @@ void large_catalog(fs::path const& directory)
     catch (std::runtime_error const& error) { structure = std::string_view(error.what()).find("structure limit") != std::string_view::npos; }
     require(structure, "large-catalog fixture did not exceed the unchanged default node bound");
     require(parse_farm_inventory(text, limits).plots.size() == catalog.plots.size(), "valid large catalog failed its explicit bounded roundtrip");
-    auto tight = limits; tight.memory_bytes = 128 * 1024 * 1024; tight.max_output_bytes = 16 * 1024 * 1024;
-    rejects([&] { (void)parse_farm_inventory(text, tight); }, "large catalog escaped a tighter parser memory budget");
+    auto tight = limits; tight.memory_bytes = 8 * text.size(); tight.max_output_bytes = text.size();
+    require(farm_inventory_text(parse_farm_inventory(text, tight), tight) == text, "record-wise reader could not reopen a large saved catalog");
     tight = limits; tight.max_output_bytes = text.size() - 1;
     rejects([&] { (void)parse_farm_inventory(text, tight); }, "large catalog escaped its byte bound");
 }

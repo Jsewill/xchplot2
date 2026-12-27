@@ -5,6 +5,7 @@
 #include "host/GroupFile.hpp"
 #include "host/HostMemory.hpp"
 #include "host/Json.hpp"
+#include "host/NumaTopology.hpp"
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -16,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <istream>
 #include <map>
@@ -39,9 +41,6 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#ifdef __linux__
-#include <sched.h>
-#endif
 extern char** environ;
 #endif
 
@@ -59,7 +58,7 @@ struct FarmingStorageSample
 };
 struct ReaderCalibrationScope
 {
-    uint8_t k = 28, strength = 2;
+    uint8_t k = pos2gpu::plot_format::farming_k, strength = 2;
     FarmingReader reader = FarmingReader::stateless;
     std::string method = reader_calibration_method;
     long double margin = 2;
@@ -182,10 +181,29 @@ struct Json
 // output. Bound bytes, nesting and nodes before accepting any model inputs.
 class JsonReader
 {
+    struct Records
+    {
+        std::string_view key;
+        std::function<void(Json const&)> const& visit;
+    };
     std::string_view text_;
     size_t position_ = 0, nodes_ = 0;
     uint64_t memory_limit_, memory_used_, node_limit_;
     bool native_bytes_ = false;
+    Records const* records_ = nullptr;
+    JsonReader(std::string const& input, uint64_t memory_limit, Records const& records)
+        : text_(input), memory_limit_(memory_limit), memory_used_(input.capacity()), node_limit_(memory_limit / 512),
+          native_bytes_(true), records_(&records)
+    {
+        // The capture stays live. Charge decoded strings with their records
+        // instead of assuming every row's strings coexist in memory.
+        profile_require(memory_used_ <= memory_limit_, "farm inventory input exceeds its parsing memory budget");
+    }
+    void charge(uint64_t bytes)
+    {
+        profile_require(bytes <= memory_limit_ - memory_used_, "farming profile JSON exceeds its parsing memory budget");
+        memory_used_ += bytes;
+    }
     void whitespace()
     { while (position_ < text_.size() && (text_[position_] == ' ' || text_[position_] == '\n' || text_[position_] == '\r' || text_[position_] == '\t')) ++position_; }
     char take()
@@ -216,10 +234,14 @@ class JsonReader
     std::string string(bool yaml = false)
     {
         profile_require(take() == '"', "expected farming profile JSON string"); std::string result;
+        // Leave room for both buffers during growth, including a final UTF-8
+        // sequence. Fixed node overhead covers inline strings.
+        auto const limit = records_ ? (memory_limit_ - memory_used_) / 4 : UINT64_MAX;
         for (;;)
         {
+            profile_require(result.size() <= limit, "farm inventory string exceeds its parsing memory budget");
             unsigned char const c = static_cast<unsigned char>(take());
-            if (c == '"') return result;
+            if (c == '"') { if (records_) charge(result.capacity()); return result; }
             profile_require(c >= 32, "control character in farming profile JSON string");
             if (c != '\\')
             {
@@ -302,14 +324,13 @@ class JsonReader
         profile_require(!pos2gpu::valid_utf8(bytes), "use a JSON string for UTF-8 text");
         object = Json{Json::string, std::move(bytes), {}, {}};
     }
-    Json value(unsigned depth)
+    Json value(unsigned depth, bool visit = false)
     {
         profile_require(depth <= 32 && ++nodes_ <= node_limit_, "farming profile JSON exceeds its structure limit");
         // Covers node temporaries, map allocation/key storage and vector growth
         // including the old vector while a larger allocation is constructed.
         static_assert(sizeof(Json) <= 128);
-        profile_require(512 <= memory_limit_ - memory_used_, "farming profile JSON exceeds its parsing memory budget");
-        memory_used_ += 512;
+        charge(512);
         whitespace(); profile_require(position_ < text_.size(), "truncated farming profile JSON"); Json result;
         if (text_[position_] == '{')
         {
@@ -318,7 +339,7 @@ class JsonReader
             do
             {
                 whitespace(); auto key = string(); profile_require(consume(':'), "missing farming profile JSON colon");
-                auto child = value(depth + 1);
+                auto child = value(depth + 1, depth == 0 && records_ && key == records_->key);
                 profile_require(result.fields.emplace(std::move(key), std::move(child)).second, "duplicate farming profile JSON key");
                 if (consume('}')) {
                     if (native_bytes_) decode_native_text(result);
@@ -331,7 +352,20 @@ class JsonReader
         {
             ++position_; result.kind = Json::array;
             if (consume(']')) return result;
-            do { result.items.push_back(value(depth + 1)); if (consume(']')) return result; } while (consume(','));
+            do
+            {
+                if (visit)
+                {
+                    // One live record at a time. Its decoded tree is gone before
+                    // returning its budget. The caller charges retained data.
+                    auto const memory = memory_used_;
+                    auto const nodes = nodes_;
+                    records_->visit(value(depth + 1));
+                    memory_used_ = memory; nodes_ = nodes;
+                }
+                else result.items.push_back(value(depth + 1));
+                if (consume(']')) return result;
+            } while (consume(','));
             throw std::runtime_error("invalid farming profile JSON array");
         }
         if (text_[position_] == '"') { result.kind = Json::string; result.scalar = string(); return result; }
@@ -355,6 +389,7 @@ class JsonReader
         if (position_ < text_.size() && text_[position_] == '.') { ++position_; digits(); }
         if (position_ < text_.size() && (text_[position_] == 'e' || text_[position_] == 'E'))
         { ++position_; if (position_ < text_.size() && (text_[position_] == '+' || text_[position_] == '-')) ++position_; digits(); }
+        if (records_) charge(2 * (position_ - start));
         result.kind = Json::number; result.scalar = text_.substr(start, position_ - start); return result;
     }
 public:
@@ -371,6 +406,11 @@ public:
     // xchplot2 documents can encode native byte strings. External RPC uses its own JSON schema.
     Json read_native()
     { native_bytes_ = true; return read(); }
+    // Consume a single top-level array, retaining its field for schema checks.
+    // Discard all visited data if any part of the document fails validation.
+    static Json read_native_records(std::string const& input, uint64_t memory_limit, std::string_view key,
+        std::function<void(Json const&)> const& visit)
+    { return JsonReader(input, memory_limit, Records{key, visit}).read(); }
     // Chia's YAML emitter also uses Latin-1, full Unicode and named escapes.
     std::string yaml_string()
     {
@@ -407,7 +447,7 @@ inline std::string text(Json const& value)
 { profile_require(value.kind == Json::string && value.scalar.size() <= 4096, "invalid farming profile text"); return value.scalar; }
 inline bool boolean(Json const& value)
 { profile_require(value.kind == Json::boolean, "expected farming profile boolean"); return value.scalar == "true"; }
-inline void quote(std::ostream& out, std::string const& value)
+inline void quote(std::ostream& out, std::string_view value)
 {
     pos2gpu::write_json_text(out, value);
 }
@@ -484,6 +524,19 @@ inline FarmingProfile parse_farming_profile(Json const& document)
     if (calibration)
     {
         profile_require(calibration->kind == Json::object, "invalid reader calibration scope");
+        // Uncalibrated hardware settings are portable. Measured lookup
+        // costs belong to a particular file layout. The original reports
+        // predate the format field and always measured PoS2 1.0.
+        auto const* format = field(*calibration, "plot_format");
+        auto matches_format = [](Json const& container)
+        {
+            auto const* value = field(container, "plot_format");
+            return !value || text(*value) == pos2gpu::plot_format::current;
+        };
+        profile_require((format ? text(*format) == pos2gpu::plot_format::current :
+                pos2gpu::plot_format::current == pos2gpu::plot_format::pos2_1_0) &&
+            matches_format(object) && (!nested || matches_format(document)),
+            "The reader measurements are for a different plot format. Calibrate with plots made by this build or omit the profile.");
         for (auto name : {"k", "strength", "reader", "method", "margin", "host_name", "captured_at"})
             profile_require(field(*calibration, name), "incomplete reader calibration scope");
         ReaderCalibrationScope scope;
@@ -557,7 +610,8 @@ inline std::optional<FarmingProfile> read_replot_farming_profile(std::istream& i
     if (!ordinary && (field(document, "farm_resources") || raw_resources)) return {};
     return parse_farming_profile(document);
 }
-inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& value)
+inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& value,
+    std::string_view format = pos2gpu::plot_format::current)
 {
     using profile_detail::quote;
     profile_detail::validate(value.config);
@@ -591,6 +645,7 @@ inline void write_farming_profile_json(std::ostream& out, FarmingProfile const& 
         auto const& scope = *value.reader_calibration;
         text << ",\"reader_calibration\":{\"k\":" << unsigned(scope.k) << ",\"strength\":" << unsigned(scope.strength)
             << ",\"reader\":"; quote(text, farming_reader_name(scope.reader));
+        text << ",\"plot_format\":"; quote(text, format);
         text << ",\"method\":"; quote(text, scope.method); text << ",\"margin\":" << scope.margin << ",\"host_name\":";
         quote(text, scope.host_name); text << ",\"captured_at\":"; quote(text, scope.captured_at);
         if (scope.sampled_min_members) text << ",\"sampled_members\":{\"min\":" << scope.sampled_min_members
@@ -1086,10 +1141,9 @@ inline unsigned affinity_cpus()
     auto scope = windows_cpu_scope();
     return scope ? scope->processors() : 0;
 #elif defined(__linux__)
-    cpu_set_t cpus; CPU_ZERO(&cpus);
-    if (!::sched_getaffinity(0, sizeof(cpus), &cpus)) return unsigned(CPU_COUNT(&cpus));
-    // Linux can expose a mask wider than cpu_set_t. procfs lists its
-    // complete per-thread mask in comma-separated 32-bit hexadecimal words.
+    pos2gpu::LinuxCpuMask cpus;
+    if (cpus.read()) return cpus.count();
+    // procfs also lists the per-thread mask in comma-separated hexadecimal words.
     std::ifstream status("/proc/thread-self/status");
     std::string line;
     while (std::getline(status, line)) {

@@ -20,6 +20,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -65,7 +66,19 @@ public:
     {
         poll();
         if (!count) return;
-        const auto active = unsigned(std::min<size_t>(lanes_, count));
+        auto active = unsigned(std::min<size_t>(lanes_, count));
+        // Grow lazily after CPU placement. A narrow phase can leave surplus
+        // lanes asleep. If the host refuses a helper, the caller and the
+        // helpers already running can still drain every task in each phase.
+        threads_.reserve(active - 1);
+        try {
+            while (threads_.size() < active - 1)
+                threads_.emplace_back([this, lane = unsigned(threads_.size() + 1)] { worker(lane); });
+        } catch (std::system_error const& error) {
+            if (error.code() != std::errc::resource_unavailable_try_again) throw;
+            lanes_ = unsigned(threads_.size()) + 1;
+            active = lanes_;
+        }
         if (active == 1) {
             for (size_t i = 0; i < count; ++i) task(0, i);
             return;
@@ -86,11 +99,6 @@ public:
                 stopped.store(true, std::memory_order_relaxed);
             }
         };
-        // Grow lazily on the calling thread, after the member's CPU placement
-        // is set. A narrow phase can leave surplus lanes asleep.
-        threads_.reserve(active - 1);
-        while (threads_.size() < active - 1)
-            threads_.emplace_back([this, lane = unsigned(threads_.size() + 1)] { worker(lane); });
         {
             std::lock_guard lock(mutex_);
             run_ = std::ref(run);
@@ -529,14 +537,10 @@ class DenseSecondTable {
     Table<Stored> rows_;
     // A single allocation can be returned after matching. Thousands
     // of small allocations would leave a table in each thread's arena.
-    struct Run {
-        std::array<uint8_t, Layout::run_bytes> counts;
-        uint32_t next;
-    };
     struct Chain { uint32_t first = 0, last = 0; };
-    unsigned run_limit_;
-    std::unique_ptr<Run[]> runs_;
-    std::atomic<uint32_t> next_run_{0};
+    uint32_t word_limit_;
+    std::unique_ptr<uint32_t[]> runs_;
+    std::atomic<uint32_t> next_word_{0};
     std::vector<Chain> bins_;
 
     void scatter(RowPool& pool, unsigned lane, unsigned bin, Scratch& temp, unsigned size)
@@ -544,21 +548,31 @@ class DenseSecondTable {
         auto& offsets = temp.offsets;
         offsets.fill(0);
         for (unsigned i = 0; i < size; ++i) ++offsets[temp.input[i].match_value(0) >> 4];
-        const auto id = next_run_.fetch_add(1, std::memory_order_relaxed);
-        if (id >= run_limit_) throw std::length_error("CPU match table exceeds admitted run count");
-        auto& run = runs_[id];
-        auto* next = run.counts.data();
-        uint32_t end = 0;
+        const auto words = Layout::run_words(size);
+        const auto id = next_word_.fetch_add(words, std::memory_order_relaxed);
+        if (id > word_limit_ || words > word_limit_ - id)
+            throw std::length_error("CPU match table exceeds admitted run index memory");
+        auto* next = runs_.get() + id + 1;
+        uint32_t end = 0, word = 0, bits = 0;
+        auto digit = [&](uint32_t value) {
+            word |= value << bits;
+            bits += 4;
+            if (bits == 32) { *next++ = word; bits = word = 0; }
+        };
         for (auto& count : offsets) {
             end += count;
-            while (count >= 255) { *next++ = 255; count -= 255; }
-            *next++ = uint8_t(count);
+            while (count >= Layout::continuation) {
+                digit(Layout::continuation);
+                count -= Layout::continuation;
+            }
+            digit(count);
             count = end;
         }
+        if (bits) *next = word;
         // As with slab lists, zero ends a chain and IDs start at one.
         auto& chain = bins_[bin];
-        run.next = 0;
-        if (chain.last) runs_[chain.last - 1].next = id + 1;
+        runs_[id] = 0;
+        if (chain.last) runs_[chain.last - 1] = id + 1;
         else chain.first = id + 1;
         chain.last = id + 1;
         for (unsigned i = 0; i < size; ++i) {
@@ -572,15 +586,8 @@ protected:
     DenseSecondTable(Layout const& layout, unsigned indexed_bins)
         : layout_(layout), pending_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions),
           rows_(layout, layout.bound, layout.storage_bins, Layout::regions),
-          run_limit_(layout.run_limit(indexed_bins)), runs_(std::make_unique_for_overwrite<Run[]>(run_limit_)),
+          word_limit_(layout.run_word_limit(indexed_bins)), runs_(std::make_unique_for_overwrite<uint32_t[]>(word_limit_)),
           bins_(layout.storage_bins) {}
-
-    // A bin used exclusively on the left needs neither a slot index
-    // nor a run histogram. Never mix indexed and unindexed rows in a bin.
-    void append_left(RowPool& pool, unsigned lane, Second row)
-    {
-        rows_.append(pool, lane, row.info >> 16, Stored::pack(PackedMatch<Second>::pack(row)));
-    }
 
 public:
     using RowType = Second;
@@ -638,7 +645,8 @@ public:
     void visit(unsigned bin, F&& f) const
     {
         unsigned run = bins_[bin].first, group = Layout::run_groups, left = 0;
-        const uint8_t* counts = nullptr;
+        const uint32_t* counts = nullptr;
+        uint32_t word = 0, bits = 0;
         rows_.visit(bin, [&](auto block) {
             std::array<Second, Layout::max_block> rows;
             unsigned size = 0;
@@ -646,12 +654,18 @@ public:
                 while (!left) {
                     if (group == Layout::run_groups) {
                         if (!run) throw std::logic_error("missing CPU match run");
-                        counts = runs_[run - 1].counts.data();
-                        run = runs_[run - 1].next;
-                        group = 0;
+                        counts = runs_.get() + run;
+                        run = runs_[run - 1];
+                        group = bits = 0;
                     }
-                    while (*counts == 255) { left += 255; ++counts; }
-                    left += *counts++;
+                    uint32_t digit;
+                    do {
+                        if (!bits) { word = *counts++; bits = 32; }
+                        digit = word & 15;
+                        left += digit;
+                        word >>= 4;
+                        bits -= 4;
+                    } while (digit == Layout::continuation);
                     ++group;
                 }
                 --left;
@@ -706,6 +720,7 @@ public:
 
     uint32_t size() const { return rows_.size(); }
     uint32_t size(unsigned bin) const { return rows_.size(bin); }
+    void reset(RowPool& pool) { rows_.reset(pool); }
     void discard(unsigned first, unsigned end) { rows_.discard(first, end); }
 
     template<class F>
@@ -991,8 +1006,19 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
         const bool last_keys = save_keys && step == 3;
         std::vector<typename Input::Block> left;
         std::vector<std::span<const LeftKey>> keys_only;
+        auto block_rows = layout.block;
         if (last_keys) keys_only.reserve(layout.blocks(layout.bound, section_bins));
-        else left.reserve(layout.blocks(layout.bound / 4, layout.storage_bins / 4));
+        else {
+            // The compact left section spans all X bins, using the
+            // smaller pending blocks. Size both the directory and each
+            // wave of queries for the rows we will actually visit.
+            bool compact = false;
+            if constexpr (requires { input.compact_left(section); }) compact = input.compact_left(section);
+            auto const source = compact ? layout.pending_layout() : layout;
+            block_rows = source.block;
+            left.reserve(source.blocks(layout.bound / plot_format::sections,
+                compact ? layout.storage_bins : layout.storage_bins / plot_format::sections));
+        }
         std::array<size_t, 4> region_ends{};
         for (unsigned i = 0; i < section_bins; ++i) {
             if (last_keys) saved->visit(i, [&](auto block) { keys_only.push_back(block); });
@@ -1002,7 +1028,11 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
         const auto blocks = region_ends.back();
         unsigned retired = 0;
         auto targets = [&](size_t first, size_t count, unsigned key, auto&& emit) {
-            constexpr unsigned blocks_per_task = 8;
+            // Smaller blocks otherwise require several times as many queue
+            // claims and cancellation checks for the same number of rows.
+            // Keep the original row bound and enough tasks for short waves.
+            const auto blocks_per_task = std::clamp<size_t>(count / (8 * layout.lanes), 8,
+                std::min(32u, 8 * Layout::max_block / block_rows));
             work.parallel((count + blocks_per_task - 1) / blocks_per_task, [&](unsigned lane, size_t task) {
                 const auto start = task * blocks_per_task;
                 for (size_t i = start; i < std::min(count, start + blocks_per_task); ++i) {
@@ -1014,12 +1044,14 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                             continue;
                         }
                     }
-                    auto probe = [&](auto block) {
+                    auto probe = [&](auto block, auto decode) {
                         hashes.template targets<Stage>(block, proof, key, target_rounds, mask, present,
-                            [&](auto const& row, uint32_t target) { emit(lane, input.decode(row), target); });
+                            [&](auto const& row, uint32_t target) { emit(lane, decode(row), target); });
                     };
-                    if constexpr (rebuild) input.expand(left[first + i], probe);
-                    else probe(left[first + i]);
+                    const auto block = left[first + i];
+                    if constexpr (rebuild) input.expand(block, [&](auto keys) { probe(keys, Input::decode); });
+                    else if constexpr (requires { block.visit(probe); }) block.visit(probe);
+                    else probe(block, Input::decode);
                 }
             });
         };
@@ -1033,7 +1065,6 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
             const unsigned first_bin = base >> shift;
             const unsigned region = right_section * 4 + key * 4 / keys;
             const bool release = step || steps.end < 4;
-            const bool end_region = (key + 1) * 4 % keys == 0;
             if constexpr (rebuild) {
                 // Above strength 2, several keys share one region. Rebuild
                 // once using the same pairing rounds as T1, retire the
@@ -1044,9 +1075,8 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 }
             }
             auto retire = [&] {
-                if (!end_region) return;
-                if constexpr (rebuild) input.clear_right(pool);
-                else if (release) input.release(pool, region, region + 1);
+                if constexpr (rebuild) input.retire_right(pool, region, key, keys);
+                else if (release && (key + 1) * 4 % keys == 0) input.release(pool, region, region + 1);
             };
             // A single index can be shared read-only. Larger buckets
             // use successive tiles without allocating a query table.
@@ -1094,14 +1124,14 @@ void match(Layout& layout, PlotProofParams const& params, Hash const& hashes,
                 // Under extreme skew, rebuilding every right index for
                 // one left block at a time can take longer than scanning
                 // the remaining left blocks once per bin.
-                if (rows < layout.block * query_bins) {
+                if (rows < block_rows * query_bins) {
                     probe_shared(first);
                     break;
                 }
                 const size_t limit = std::min<uint64_t>(rows, layout.query_rows);
                 const size_t start = first;
                 while (first < blocks) {
-                    const size_t remaining = (limit - queries->size()) / layout.block;
+                    const size_t remaining = (limit - queries->size()) / block_rows;
                     if (!remaining || (first != start && remaining < layout.lanes && remaining < blocks - first))
                         break;
                     const auto count = std::min(remaining, blocks - first);
@@ -1310,13 +1340,19 @@ public:
           sort_budget_(std::min(sort_limit, layout.sort_budget())), saved_(std::move(saved))
     {
         for (unsigned bin = 0; bin < layout_.buckets; ++bin) {
-            offsets_[bin + 1] = offsets_[bin] + rows_->size(bin);
+            const size_t live = rows_->size(bin);
+            largest_live_ = std::max(largest_live_, live);
+            offsets_[bin + 1] = offsets_[bin] + live;
             for (auto const& run : saved_) offsets_[bin + 1] += run[bin].count;
         }
         if (size() > layout_.bound) throw std::length_error("CPU table exceeds admitted row count");
     }
 
     size_t size() const { return offsets_.back(); }
+
+    // The generator and sorter start separate teams. Each can lose
+    // helpers independently without changing the admitted layout.
+    unsigned generation_lanes = 0, sort_lanes = 0;
 
     uint64_t maximum() const
     {
@@ -1363,24 +1399,36 @@ public:
             throw std::length_error("CPU fragment window exceeds the sort budget");
         auto values = std::make_unique_for_overwrite<uint64_t[]>(capacity);
         const size_t available = sort_budget_ / sizeof(uint64_t) - capacity;
-        const size_t scratch = std::min(capacity, available);
+        // A lane only sorts one live bin at a time. Saved runs are already
+        // sorted and merge in place. For a skewed bin that cannot fit on
+        // every lane, keep the disjoint slices of the original window.
+        const size_t space = std::min(capacity, available);
+        const auto lanes = std::min(layout_.lanes, bins);
+        const bool per_lane = largest_live_ <= space / lanes;
+        const size_t scratch = per_lane ? lanes * largest_live_ : space;
         const auto region_bins = layout_.buckets / layout_.fragment_regions();
         auto temp = std::make_unique_for_overwrite<uint64_t[]>(scratch);
         for (unsigned first = 0; first < layout_.buckets; first += bins) {
             auto window = std::span(values.get(), offsets_[first + bins] - offsets_[first]);
-            work.parallel(bins, [&](unsigned, size_t i) {
+            work.parallel(bins, [&](unsigned lane, size_t i) {
                 const auto bin = first + i;
                 const auto begin = offsets_[bin] - offsets_[first];
                 auto rows = window.subspan(begin, offsets_[bin + 1] - offsets_[bin]);
-                sort_bin(unsigned(bin), rows, begin + rows.size() <= scratch ? temp.get() + begin : nullptr, work);
+                const auto offset = per_lane ? lane * largest_live_ : begin;
+                auto tile = per_lane || offset + rows.size() <= scratch ? temp.get() + offset : nullptr;
+                sort_bin(unsigned(bin), rows, tile, work);
             });
             // The writer may retain each completed chunk. Release its
             // source pages before handing over the last window in a region.
             const auto region = first / region_bins;
             const auto end = (first + bins) / region_bins;
             if (region != end) rows_->discard(region, end);
-            if (!window.empty()) consume(std::span<const uint64_t>(window), work);
+            if (!window.empty()) {
+                work.poll();
+                consume(std::span<const uint64_t>(window), work);
+            }
         }
+        sort_lanes = std::min(work.lanes(), bins);
         rows_.reset();
         work.poll();
     }
@@ -1392,14 +1440,15 @@ public:
         if (size() + layout_.sort_scratch() > sort_budget_ / sizeof(uint64_t))
             throw std::length_error("CPU member needs more RAM for a full raw sort");
         std::vector<uint64_t> result(size());
-        const size_t scratch = std::min<size_t>(largest_window(1), layout_.sort_scratch() / layout_.lanes);
+        const size_t scratch = std::min<size_t>(largest_live_, layout_.sort_scratch() / layout_.lanes);
         auto temp = std::make_unique_for_overwrite<uint64_t[]>(scratch * layout_.lanes);
         work.parallel(layout_.buckets, [&](unsigned lane, size_t bin) {
             auto rows = std::span(result).subspan(offsets_[bin], offsets_[bin + 1] - offsets_[bin]);
             if (rows.empty()) return;
-            auto tile = rows.size() <= scratch ? temp.get() + lane * scratch : nullptr;
+            auto tile = largest_live_ <= scratch || rows.size() <= scratch ? temp.get() + lane * scratch : nullptr;
             sort_bin(unsigned(bin), rows, tile, work);
         });
+        sort_lanes = std::min(work.lanes(), layout_.buckets);
         rows_.reset();
         work.poll();
         return result;
@@ -1417,6 +1466,7 @@ private:
 
     size_t largest_window(unsigned bins) const
     {
+        if (!bins || layout_.buckets % bins) throw std::invalid_argument("invalid CPU fragment window width");
         size_t largest = 0;
         for (unsigned i = 0; i < layout_.buckets; i += bins)
             largest = std::max(largest, offsets_[i + bins] - offsets_[i]);
@@ -1426,6 +1476,7 @@ private:
     Layout layout_;
     std::unique_ptr<detail::Fragments> rows_;
     std::vector<size_t> offsets_;
+    size_t largest_live_ = 0;
     uint64_t sort_budget_;
     std::vector<detail::SortedRun> saved_;
 };
@@ -1440,8 +1491,10 @@ inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned 
     auto fragments = detail::with_hash_width([&]<unsigned Width> {
         return detail::generate_tables<Width>(layout, params, work);
     });
-    placement.finish();
-    return FragmentBuckets(layout, std::move(fragments));
+    placement.finish(work.lanes());
+    FragmentBuckets buckets(layout, std::move(fragments));
+    buckets.generation_lanes = work.lanes();
+    return buckets;
 }
 
 inline std::vector<uint64_t> generate(PlotProofParams const& params, unsigned threads, uint64_t ram_bytes,

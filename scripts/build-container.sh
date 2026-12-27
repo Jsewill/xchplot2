@@ -133,11 +133,20 @@ case "$GPU" in
     nvidia)
         SERVICE=cuda
         if [[ "$backend" == cuda ]]; then SERVICE=native-cuda; fi
-        cuda_arch=${cuda_arch:-${detected_cuda_arch:-89}}
+        cuda_arch=${cuda_arch:-$detected_cuda_arch}
+        if [[ -z "$cuda_arch" ]]; then
+            cuda_arch=89
+            if [[ "$backend" == cuda && "$(uname -m)" =~ ^(aarch64|arm64)$ ]]; then
+                cuda_arch=87
+            fi
+        fi
         if ! [[ "$cuda_arch" =~ ^[1-9][0-9]*(\;[1-9][0-9]*)*$ ]]; then
             echo "--cuda-arch requires a semicolon-separated list such as 61;86" >&2; exit 2
         fi
         min_arch=$(tr ';' '\n' <<< "$cuda_arch" | sort -n | head -1)
+        if (( min_arch < 50 )); then
+            echo "--cuda-arch requires sm_50 or newer." >&2; exit 2
+        fi
         if (( min_arch < 75 )); then
             base_devel=${base_devel:-docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04}
             base_runtime=${base_runtime:-$base_devel}

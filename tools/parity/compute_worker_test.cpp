@@ -1,6 +1,11 @@
 // Like the grow engine tests, include the implementation to exercise private
 // bounded execution paths without adding a public testing-only interface.
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND && defined(__linux__)
+#define GROW_TEST_WORKER_GPU 1
+#endif
 #include "host/ComputeWorker.cpp"
+#include "host/MatchSizing.hpp"
+#include "host/WorkerGpuProcess.hpp"
 #include "compute_pool_fixture.hpp"
 #include <iostream>
 #ifdef _WIN32
@@ -12,6 +17,7 @@
 using namespace group_grow;
 using group_tools::require;
 std::vector<uint64_t> worker_original_reference(uint8_t, uint8_t, std::array<uint8_t, 32> const&);
+uint64_t worker_original_capacity(uint8_t, uint8_t);
 
 template <typename Operation> void rejects(Operation&& operation)
 {
@@ -1068,6 +1074,11 @@ void network(char const* ca, char const* cert, char const* key)
 void budget()
 {
     ResourceSampler sampler;
+    auto const cpus = profile_detail::logical_cpus();
+    require(sampler.limit_cpu_offer(1) == std::min(cpus, 1u) &&
+        sampler.limit_cpu_offer(1024) == std::min(cpus, 1024u) && sampler.limit_cpu_offer(0) == 0 &&
+        sampler.limit_cpu_offer(1024) == std::min(cpus, 1024u),
+        "a sampled CPU ceiling delayed a withdrawal or retained a temporary offer");
     uint64_t const locked = uint64_t(1) << 32;
     sampler.locked_output(locked);
     require(!sampler.owned_host_bytes(), "new GPU output reused an older free-memory reading");
@@ -1108,6 +1119,35 @@ void fitted_broker_budget()
     auto const narrow = cpu_task_grant(28, 2, 16, floor - 1, reserve);
     require(narrow.cpu_threads == 1 && narrow.host_bytes == floor, "worker understated its minimum task memory");
     namespace cpu = pos2gpu::cpu;
+    auto farm = explicit_limit;
+    farm.broker = {"127.0.0.1", 18449};
+    farm.brokers = {{"127.0.0.1", 18450}};
+    farm.capacity.cpu_threads = 48;
+    farm.generation_threads = 0;
+    for (auto const layout : {cpu::replay::three_pass, cpu::replay::two_pass, cpu::replay::wide_two_pass,
+                              cpu::replay::narrow_single_pass, cpu::replay::single_pass})
+    {
+        auto fitted = farm;
+        auto const routes = layout.passes == 3 ? 5u : 2u;
+        fitted.capacity.host_bytes = service_overhead(fitted, routes) + reserve + layout.bytes();
+        auto const offered = fitted.capacity;
+        fitted.available_resources = pool_test::fixed_resources(offered);
+        fit_worker_broker_budget(fitted);
+        auto const plan = worker_cpu_plan(fitted, 28, 2);
+        require(fitted.capacity == offered && fitted.max_brokers == routes && plan.host_bytes == offered.host_bytes &&
+                plan.passes == layout.passes && plan.threads == layout.lanes,
+            "discovery changed the worker partition or took a fitting farming layout away");
+    }
+    auto small = farm;
+    small.capacity.host_bytes = service_overhead(small, 2) + worker_cpu_task_bytes(18, 2, 1, small.max_task_bytes, 1);
+    fit_worker_broker_budget(small);
+    require(small.max_brokers == 2, "a small worker lost a configured broker");
+    --small.capacity.host_bytes;
+    rejects([&] { fit_worker_broker_budget(small); });
+    farm.capacity.host_bytes = service_overhead(farm, farm.max_brokers) + worker_cpu_task_bytes(28, 2, 1, farm.max_task_bytes, 24);
+    fit_worker_broker_budget(farm);
+    require(farm.max_brokers == explicit_limit.max_brokers, "discovery shrank an affordable broker ceiling");
+
     const auto ordinary = cpu::minimum_worker_bytes(28, 2) + reserve;
     require(floor == reserve + cpu::replay::three_pass.bytes() && floor < ordinary &&
         cpu_task_grant(28, 2, 16, floor, reserve).cpu_threads == cpu::replay::three_pass.lanes &&
@@ -1115,6 +1155,40 @@ void fitted_broker_budget()
         cpu_task_grant(28, 2, 1, ordinary, reserve).host_bytes == ordinary &&
         cpu_task_grant(28, 2, 16, ordinary, reserve).host_bytes == reserve + cpu::replay::single_pass.bytes(),
         "CPU worker chose the wrong layout or lost its thread cap");
+    auto flexible = options;
+    flexible.generation_threads = 24;
+    flexible.max_batch_members = 8;
+    WorkerLocalOffer local;
+    local.cpu_task_overhead = reserve;
+    local.member_host_bytes = retained;
+    local.max_batch_members = flexible.max_batch_members;
+    require(!local.preferred_batch(28, 2, floor - 1, floor) &&
+        local.preferred_batch(28, 2, floor + retained, floor) == 1 &&
+        local.preferred_batch(28, 2, ordinary + retained - 1, floor) == 1,
+        "a speculative private batch forced CPU replay instead of a faster singleton");
+    for (unsigned extra : {1u, 2u, 3u, 7u})
+    {
+        auto const bytes = ordinary + extra * retained;
+        require(local.preferred_batch(28, 2, bytes, floor) == extra + 1,
+            "private CPU batching lost a fitting member");
+        auto const profile = cpu_generation_profile(flexible, {24, 1, bytes, 0}, 28, 2);
+        auto const full = worker_cpu_task_bytes(28, 2, 1, flexible.max_task_bytes, 24);
+        require(profile.resources.host_bytes >= full && profile.resources.host_bytes < full + extra &&
+                profile.max_batch_members == extra + 1 && profile.member_host_bytes < retained,
+            "a speculative batch took lanes or direct tables away from a single CPU job");
+        for (unsigned i = 0; i <= extra; ++i)
+        {
+            auto const grant = profile.resources.host_bytes + i * profile.member_host_bytes;
+            auto const overhead = cpu_task_overhead(28, 2, i + 1, flexible.max_task_bytes);
+            auto const task = cpu_task_grant(28, 2, 24, grant, overhead);
+            require(grant <= bytes && task.host_bytes <= grant && task.host_bytes - overhead >= cpu::replay::single_pass.bytes(),
+                "the broker's batch price no longer covers a single-pass CPU worker");
+        }
+        auto const shared = cpu_generation_profile(flexible, {24, 2, bytes, 0}, 28, 2);
+        require(shared.resources.host_bytes == reserve + cpu::replay::single_pass.bytes() &&
+                shared.member_host_bytes == retained,
+            "a multi-slot worker inflated the reservation for concurrent CPU leases");
+    }
     auto phone = options;
     phone.broker = {"127.0.0.1", 18449};
     phone.capacity = {2, 1, 0, 0};
@@ -1125,7 +1199,9 @@ void fitted_broker_budget()
     auto const minimal = worker_cpu_plan(phone, 28, 2);
     require(minimal.minimum_bytes == fixed + cpu::replay::three_pass.bytes() &&
         minimal.host_bytes == minimal.minimum_bytes, "idle CPU estimate left out service or transport");
-    for (auto const plan : {cpu::replay::three_pass, cpu::replay::two_pass, cpu::replay::single_pass})
+    auto previous = minimal;
+    for (auto const plan : {cpu::replay::three_pass, cpu::replay::two_pass,
+                            cpu::replay::narrow_single_pass, cpu::replay::single_pass})
     {
         phone.capacity.host_bytes = fixed + plan.bytes();
         auto const estimate = worker_cpu_plan(phone, 28, 2);
@@ -1133,8 +1209,9 @@ void fitted_broker_budget()
             estimate.passes == plan.passes, "idle CPU estimate disagrees with the selected replay layout");
         --phone.capacity.host_bytes;
         auto const below = worker_cpu_plan(phone, 28, 2);
-        require(plan.passes == 3 ? below.host_bytes > phone.capacity.host_bytes : below.passes > plan.passes,
+        require(below.host_bytes == previous.host_bytes && below.passes == previous.passes,
             "idle CPU estimate crossed a memory threshold early");
+        previous = estimate;
     }
     phone.generation_threads = 1;
     auto const practice = worker_cpu_plan(phone, 22, 2);
@@ -1149,6 +1226,30 @@ void fitted_broker_budget()
 }
 void cpu_replay()
 {
+    worker_gpu::Profiles<bool> visited{};
+    for (auto k : pos2gpu::plot_format::sizes)
+        for (unsigned strength = pos2gpu::plot_format::min_strength; pos2gpu::supported_plot_strength(k, strength); ++strength)
+        {
+            auto const index = worker_gpu::profile_index(k, strength);
+            require(index < visited.size() && !visited[index], "isolated GPU profiles overlapped");
+            visited[index] = true;
+            auto const expected = worker_original_capacity(uint8_t(k), uint8_t(strength));
+            require(pos2gpu::plot_format::chunk_count(k) == PlotGroupFile::getChunkCountForK(uint8_t(k)),
+                "planner index count differs from the reference group file");
+            group_grow::detail::PackedTransferLayout const transfer(k, expected);
+            require(transfer.boundary_count == PlotGroupFile::getChunkCountForK(k) + 1 &&
+                transfer.payload_words == (expected * (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS) + 63) / 64,
+                "compact GPU transfer differs from the group receiver");
+            require(pos2gpu::cpu::member_bound(k) == expected && pos2gpu::match_phase_capacity(k) == expected,
+                "CPU or GPU admission differs from the reference table capacity");
+            require(pos2gpu::streaming_host_bytes(k, 24) ==
+                (uint64_t{1300} << 20) + 24 * expected + 32ull * PlotGroupFile::getChunkCountForK(uint8_t(k)),
+                "streaming RAM does not cover the runtime, reference rows and group index");
+        }
+    rejects([] { worker_gpu::profile_index(18, 16); });
+    rejects([] { worker_gpu::profile_index(27, 2); });
+    rejects([] { group_grow::detail::PackedTransferLayout(27, 1); });
+    rejects([] { group_grow::detail::PackedTransferLayout(28, uint64_t{1} << 32); });
     namespace cpu = pos2gpu::cpu;
     namespace tables = cpu::detail;
     auto layout = cpu::Layout::low_memory(2);
@@ -1184,6 +1285,12 @@ void cpu_replay()
     };
     require(cpu::FragmentBuckets(layout, last(), UINT64_MAX, saved).collect(check) == expected,
         "CPU replay full sort lost a saved fragment");
+    // An empty final pass needs the output window but no radix scratch.
+    std::vector<uint64_t> saved_only;
+    cpu::FragmentBuckets earlier(layout, std::make_unique<tables::Fragments>(layout), 6 * sizeof(uint64_t), saved);
+    earlier.visit(earlier.window_bins(), check, [&](auto block) { saved_only.insert(saved_only.end(), block.begin(), block.end()); });
+    require(saved_only == std::vector<uint64_t>{0, 7, UINT32_MAX, UINT32_MAX, base - 1, expected.back()},
+        "CPU replay required scratch or lost rows for a saved-only window");
     std::weak_ptr<uint32_t[]> first_region = saved[0][0].words;
     require(!first_region.expired(), "CPU replay did not retain its first region");
     cpu::FragmentBuckets result(layout, last(), 160, std::move(saved));
@@ -1192,10 +1299,23 @@ void cpu_replay()
     rejects([&] { result.collect(check); });
     require(result.destination_window(64) == 1 && !result.destination_window(65),
         "CPU replay ignored the sort budget for a compact destination");
+    for (auto width : {0u, 3u, 2 * layout.buckets})
+        rejects([&] { result.visit(width, check, [](auto) {}); });
     std::vector<uint64_t> actual;
     result.visit(result.window_bins(), check, [&](auto block) { actual.insert(actual.end(), block.begin(), block.end()); });
     require(actual == expected, "CPU replay lost a duplicate or wide fragment");
     require(first_region.expired(), "CPU replay kept a consumed region alive");
+    // A singleton bin needs no internal sort polls. A cancellation after
+    // starting its window must still reach the producer before the writer.
+    auto single = std::make_unique<tables::Fragments>(layout);
+    single->append(pool, 0, 1);
+    unsigned polls = 0, writes = 0;
+    rejects([&] {
+        cpu::FragmentBuckets(layout, std::move(single)).visit(1, [&] {
+            if (++polls == 2) throw std::runtime_error("stop");
+        }, [&](auto) { ++writes; });
+    });
+    require(polls == 2 && !writes, "CPU replay sent a cancelled window to the writer");
 
     PlotGroupParams const group(PlotGroupId(std::string(64, 'b')), 28, 2, 0);
     auto const params = group.get_plot_params_for_index(0);
@@ -1220,6 +1340,28 @@ void cpu_replay()
     std::sort(restored.begin(), restored.end());
     require(restored == pairs, "CPU replay changed packed first-table rows across block boundaries");
 
+    // Strength 3 probes two keys per rebuilt region. The first half can
+    // already be reused while the second must remain readable.
+    first.prepare_right(pool, work, 0xf00, AES_PAIRING_ROUNDS << 1);
+    auto right_half = [&](unsigned start) {
+        std::vector<uint64_t> values;
+        for (auto bin = start; bin < start + 128; ++bin) first.visit(bin, [&](auto rows) {
+            for (auto row : rows) values.push_back(tables::meta(row));
+        });
+        return values;
+    };
+    const auto waiting = right_half(0xf80);
+    require(!right_half(0xf00).empty() && !waiting.empty(), "CPU replay test needs both halves of the region");
+    auto const free = pool.available();
+    first.retire_right(pool, 15, 6, 8);
+    require(pool.available() > free && right_half(0xf00).empty(), "CPU replay retained the finished key");
+    auto recycled = pool.take();
+    std::fill_n(recycled.get(), layout.slab_bytes, std::byte{});
+    require(right_half(0xf80) == waiting, "CPU replay recycled rows before their last probe");
+    pool.release(std::move(recycled));
+    first.retire_right(pool, 15, 7, 8);
+    require(right_half(0xf80).empty(), "CPU replay retained a finished region");
+
     // In a one-section walk, section zero is only read on the left.
     // Keep the high X bits from the bin and every bit of metadata.
     ProofCore proof(params);
@@ -1229,17 +1371,29 @@ void cpu_replay()
     const auto indexed = unsigned(proof.matching_section(0)) << 26;
     second.append(pool, 1, {indexed | 123, 1, 2, 3});
     second.pack(pool, work);
-    second.restore_left(pool, work);
     for (unsigned bin = 0; bin < layout.buckets / 4; ++bin)
         second.blocks(bin, [&](auto block) {
-            for (auto const& packed : block) {
-                const auto row = second.decode(packed);
-                require(tables::meta(row) == 0xfedcba89abcdefULL, "CPU replay changed second-table metadata");
-                got.push_back(row.xbits);
-            }
+            block.visit([&](auto rows, auto decode) {
+                for (auto const& packed : rows) {
+                    const auto row = decode(packed);
+                    require(tables::meta(row) == 0xfedcba89abcdefULL, "CPU replay changed second-table metadata");
+                    got.push_back(row.xbits);
+                }
+            });
         });
     std::sort(got.begin(), got.end());
     require(got == xs && second.size() == xs.size() + 1, "CPU replay lost second-table X bits");
+    unsigned indexed_left = 0;
+    second.blocks(indexed >> 16, [&](auto block) {
+        block.visit([&](auto rows, auto decode) {
+            for (auto const& packed : rows) {
+                const auto row = decode(packed);
+                require(row.lo == 1 && row.hi == 2 && row.xbits == 3, "CPU replay changed an indexed left row");
+                ++indexed_left;
+            }
+        });
+    });
+    require(indexed_left == 1, "CPU replay skipped an indexed left row");
     unsigned seen = 0;
     second.visit(indexed >> 16, [&](auto rows) {
         for (auto const& row : rows) {
@@ -1420,12 +1574,68 @@ void offered_cpus()
 }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
 #include "compute_worker_gpu_fixture.hpp"
+void fitted_gpu_broker_budget()
+{
+    using namespace worker_gpu_test;
+    shared_load = true;
+    auto options = config();
+    options.backend = "gpu"; options.device = 0; options.tier = "pool";
+    options.discover_brokers = [] { return std::vector<pool::Endpoint>{}; };
+    // Price the fixture's farming tier at its device floor before applying
+    // the smaller physical adapter limit used by the service tests.
+    options.capacity.gpu_bytes = 96ull << 20;
+    auto const baseline = service_overhead(options, 1);
+    auto const single = (12ull << 20) + options.max_task_bytes;
+    options.capacity.host_bytes = baseline + single + boundary_bytes(28);
+    auto const queries = tier_queries.load();
+    require(worker_gpu_task_bytes(options, baseline, options.capacity.gpu_bytes, true) == single + boundary_bytes(28) &&
+            tier_queries == queries + 1, "discovery missed the farming GPU tier or probed it twice");
+    --options.capacity.host_bytes;
+    require(worker_gpu_task_bytes(options, baseline, options.capacity.gpu_bytes, true) == single + boundary_bytes(18),
+        "an over-budget farming tier displaced a supported smaller GPU task");
+
+    options.capacity.host_bytes = baseline + GpuProducer::runtime_host_allowance_bytes() +
+        minimum_cpu_task_bytes(28, 2, options.max_task_bytes);
+    options.available_resources = pool_test::fixed_resources(options.capacity);
+    auto fixed = options;
+    fit_worker_broker_budget(fixed);
+    require(fixed.max_brokers == options.max_brokers && fixed.backend == "gpu",
+        "an explicit GPU offer reserved CPU generation memory");
+    options.backend = "auto";
+    auto tight = options;
+    tight.capacity.host_bytes -= GpuProducer::runtime_host_allowance_bytes();
+    tight.available_resources = pool_test::fixed_resources(tight.capacity);
+    auto small = tight;
+    --small.capacity.host_bytes;
+    small.available_resources = pool_test::fixed_resources(small.capacity);
+    fit_worker_broker_budget(small);
+    require(small.backend == "auto" && small.capacity.gpu_bytes,
+        "an impossible farming member disabled smaller GPU work");
+    auto direct = tight;
+    direct.max_brokers = 1;
+    fit_worker_broker_budget(tight);
+    require(tight.backend == "cpu" && !tight.capacity.gpu_bytes && tight.max_brokers == 1 &&
+            worker_cpu_plan(tight, 28, 2).host_bytes == tight.capacity.host_bytes,
+        "the runtime of a small GPU displaced the only available farming producer");
+    {
+        WorkerService worker(direct);
+        auto const offer = worker.local_generation_offer(28, 2, 1);
+        require(offer.demand.slots && offer.demand.cpu_threads && !offer.capacity.gpu_bytes &&
+                offer.standing_host_bytes == baseline,
+            "an embedded worker kept GPU resources that displaced CPU farming");
+    }
+    fit_worker_broker_budget(options);
+    require(options.max_brokers == 1 && options.backend == "auto" &&
+            worker_cpu_plan(options, 28, 2).minimum_bytes == options.capacity.host_bytes,
+        "automatic discovery lost CPU farming work on a GPU that only supports smaller jobs");
+    shared_load = false;
+}
 #endif
 int main(int argc, char** argv)
 {
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     if (argc == 2 && std::string_view(argv[1]) == "--shared-capacity") {
-        try { worker_gpu_test::shared_capacity(); return 0; }
+        try { fitted_gpu_broker_budget(); worker_gpu_test::shared_capacity(); return 0; }
         catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
     }
     if (argc == 8 && std::string_view(argv[5]) == "--gpu-recovery-worker")

@@ -1,5 +1,6 @@
 // Canonical upstream group chunks, with bounded reusable CPU scratch.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupMembers.hpp"
 
 #include <bit>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
 
 namespace group_grow
@@ -89,7 +91,7 @@ public:
         {
             if (wait_check) wait_check();
             if (!owner_) return;
-            group_tools::require(!owner_->threads_.empty(), "read-only codec scheduler cannot execute work");
+            group_tools::require(!owner_->preview_, "read-only codec scheduler cannot execute work");
             group_tools::require(permits_ && permits_ <= owner_->workers(), "invalid CPU permit request");
             if (current_ == owner_)
             {
@@ -181,16 +183,21 @@ public:
         return sizeof(CodecScheduler) + uint64_t(workers) * per_worker;
     }
     enum class Execution { enabled, preview };
-    explicit CodecScheduler(unsigned workers, Execution execution = Execution::enabled) : jobs_(workers)
+    explicit CodecScheduler(unsigned workers, Execution execution = Execution::enabled)
+        : jobs_(workers), preview_(execution == Execution::preview)
     {
         group_tools::require(workers, "codec worker count must be positive");
         // Admission previews retain the same scheduler shape and memory model,
         // but cannot borrow permits or queue work.
-        if (execution == Execution::preview) return;
+        if (preview_) return;
         threads_.reserve(workers);
         try
         {
             for (unsigned i = 0; i < workers; ++i) threads_.emplace_back([this] { run(); });
+        }
+        catch (std::system_error const& error)
+        {
+            if (error.code() != std::errc::resource_unavailable_try_again) { stop(); throw; }
         }
         catch (...) { stop(); throw; }
     }
@@ -209,11 +216,19 @@ public:
 
     std::future<void> submit(std::function<void()> operation)
     {
-        group_tools::require(!threads_.empty(), "read-only codec scheduler cannot execute work");
+        group_tools::require(!preview_, "read-only codec scheduler cannot execute work");
         // A compute task must never wait for a task on its own bounded pool.
         group_tools::require(current_ != this, "codec task cannot submit nested work");
         auto job = std::make_shared<std::packaged_task<void()>>(std::move(operation));
         auto future = job->get_future();
+        // An admitted CPU grant can span several permits even when the host
+        // cannot start as many helpers. Keep the same permits and task ranges.
+        // With no helpers the submitting thread must drain its own work.
+        if (threads_.empty())
+        {
+            Lease compute(this); (*job)();
+            return future;
+        }
         std::function<void()> invoke = [job] { (*job)(); };
         std::unique_lock lock(mutex_);
         uint64_t const ticket = next_submit_ticket_++;
@@ -270,6 +285,7 @@ private:
     inline static thread_local CodecScheduler* current_ = nullptr;
     inline static thread_local unsigned current_permits_ = 0;
     std::vector<std::function<void()>> jobs_;
+    bool const preview_;
     std::vector<std::thread> threads_;
     std::mutex mutex_;
     std::condition_variable ready_, room_, compute_;
@@ -345,22 +361,25 @@ inline void append_compact_tile(CompactMemberBuilder& builder, std::span<uint64_
 
 struct UnencodableChunkSize : std::runtime_error
 {
-    UnencodableChunkSize() : std::runtime_error("unencodable group chunk size") {}
+    explicit UnencodableChunkSize(uint16_t count) : std::runtime_error("unencodable group chunk size"), members(count) {}
+    uint16_t members;
 };
 
 class ChunkIndexSize
 {
 public:
     explicit ChunkIndexSize(uint16_t members)
-        : expected_(gsz_expected_for_g(members)), rice_(uint32_t(gsz_rice_k_for_g(members)))
+        : expected_(gsz_expected_for_g(members)), rice_(uint32_t(gsz_rice_k_for_g(members))), members_(members)
     { group_tools::require(members != 0, "invalid group chunk size"); }
 
+    bool can_encode(uint64_t size) const { return length(size) <= 64; }
+    // The magnitude is largest at one of the two endpoints.
+    bool covers(uint64_t least, uint64_t most) const { return can_encode(least) && can_encode(most); }
     uint32_t bits(uint64_t size) const
     {
-        group_tools::require(size && size <= uint64_t(INT64_MAX), "invalid group chunk size");
-        uint64_t const length = quotient(size) + rice_ + 2;
-        if (length > 64) throw UnencodableChunkSize();
-        return uint32_t(length);
+        auto const count = length(size);
+        if (count > 64) throw UnencodableChunkSize(members_);
+        return uint32_t(count);
     }
     uint64_t bytes(std::span<uint64_t const> sizes) const
     {
@@ -378,6 +397,11 @@ public:
         return total / 8 + (total % 8 != 0);
     }
 private:
+    uint64_t length(uint64_t size) const
+    {
+        group_tools::require(size && size <= uint64_t(INT64_MAX), "invalid group chunk size");
+        return quotient(size) + rice_ + 2;
+    }
     uint64_t quotient(uint64_t size) const
     {
         // Use the canonical encoder's unsigned magnitude, including when
@@ -387,10 +411,19 @@ private:
     }
     uint64_t expected_;
     uint32_t rice_;
+    uint16_t members_;
 };
 
 inline void check_gsz_size(uint64_t size, uint16_t members)
 { (void)ChunkIndexSize(members).bits(size); }
+
+// Only a proposed output can be retried with a different batch. A malformed
+// input must stop the operation, even while sizing a proposed output.
+inline void check_source_gsz_size(uint64_t size, uint16_t members)
+{
+    try { check_gsz_size(size, members); }
+    catch (UnencodableChunkSize const&) { throw std::runtime_error("invalid source group chunk size"); }
+}
 
 struct EncodedChunk
 {
@@ -477,7 +510,7 @@ public:
                                MemberRegions members, CodecScheduler* scheduler = nullptr)
     {
         CodecScheduler::Lease compute(scheduler);
-        group_tools::require(k >= 18 && k <= 28 && !(k & 1) && !members.empty() &&
+        group_tools::require(pos2gpu::supported_plot_k(k) && !members.empty() &&
             members.size() <= UINT16_MAX && ordinal < PlotGroupFile::getChunkCountForK(k),
             "invalid fresh group chunk");
         uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
@@ -503,13 +536,24 @@ public:
                                      "unsorted or out-of-range group fragment");
                 group_tools::require(invalid == fragments.end(), "fresh group bound overflow");
             }
-            uint64_t const first = fragments.front() + uint64_t(member) * range;
+            uint64_t const first = fragments.front() + (member ? range : 0);
             group_tools::require(first - previous < maximum_delta && fragments.size() <= SIZE_MAX - symbols,
                                  "fresh group bound overflow");
             symbols += fragments.size();
-            previous = fragments.back() + uint64_t(member) * range;
+            previous = fragments.back();
         }
-        uint64_t const unary = (previous - start) / threshold;
+        return fresh_size_bound(k, ordinal, uint16_t(members.size()), symbols, previous);
+    }
+
+    // A validated summary already has the last fragment in member coordinates.
+    // Keep the original input count, including duplicates, for the reservation.
+    static uint64_t fresh_size_bound(uint8_t k, uint64_t ordinal, uint16_t members, uint64_t symbols, uint64_t last)
+    {
+        group_tools::require(pos2gpu::supported_plot_k(k) && members && symbols >= members && symbols <= SIZE_MAX &&
+            ordinal < PlotGroupFile::getChunkCountForK(k), "invalid fresh group chunk");
+        uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS), start = ordinal * range;
+        group_tools::require(last >= start && last - start < range, "invalid summary member boundary");
+        uint64_t const unary = (last - start + uint64_t(members - 1) * range) / (178ull << (k - 8));
         group_tools::require(symbols <= (UINT64_MAX - unary) / (k - 7), "fresh group bound overflow");
         uint64_t const bits = symbols * (k - 7) + unary;
         uint64_t const ans = canonical_ans_bound(symbols);
@@ -530,7 +574,7 @@ public:
     // adjusted packed low fields, and the final ANS/output allocations.
     static uint64_t estimate_work(uint8_t k, uint64_t old_chunk_bytes, uint64_t incoming_count)
     {
-        group_tools::require(k >= 18 && k <= 28 && !(k & 1), "invalid group k");
+        group_tools::require(pos2gpu::supported_plot_k(k), "invalid group k");
         uint64_t const overhead = fixed_scratch_bytes() + 8192;
         group_tools::require(old_chunk_bytes <= (UINT64_MAX - overhead) / 16,
             "group codec estimate overflow");
@@ -544,7 +588,7 @@ public:
         : k_(k), budget_(scratch_budget), scheduler_(std::move(scheduler))
     {
         CodecScheduler::Lease compute(scheduler_.get());
-        group_tools::require(k >= 18 && k <= 28 && !(k & 1), "invalid group k");
+        group_tools::require(pos2gpu::supported_plot_k(k), "invalid group k");
         group_tools::require(scratch_bytes() <= budget_, "codec scratch budget too small");
         ctable_.reset(POS2_FSE_createCTable(177, 11));
         dtable_.reset(POS2_FSE_createDTable(11));
@@ -592,7 +636,7 @@ public:
     {
         CodecScheduler::Lease compute(scheduler_.get());
         auto const result = decode(ordinal, prefix, members);
-        check_gsz_size(result.bytes, members);
+        check_source_gsz_size(result.bytes, members);
         return result.bytes;
     }
 
@@ -642,7 +686,7 @@ public:
             fragments.push_back(fragment);
         });
         group_tools::require(result.bytes == payload.size(), "group chunk has trailing data");
-        check_gsz_size(result.bytes, members);
+        check_source_gsz_size(result.bytes, members);
     }
 
     static std::pair<unsigned, unsigned> symbol_bit_bounds(uint8_t symbol)
@@ -720,7 +764,7 @@ public:
     static ChunkSummary fresh_summary(uint8_t k, uint64_t ordinal, MemberRegions members, CodecScheduler* scheduler = nullptr)
     {
         CodecScheduler::Lease compute(scheduler);
-        group_tools::require(k >= 18 && k <= 28 && !(k & 1) && !members.empty() &&
+        group_tools::require(pos2gpu::supported_plot_k(k) && !members.empty() &&
             members.size() <= UINT16_MAX && ordinal < PlotGroupFile::getChunkCountForK(k),
             "invalid fresh group chunk");
         ChunkSummary result;
@@ -799,7 +843,7 @@ private:
         auto const result = visit ? decode_fields(ordinal, payload, members, false,
             [&](uint64_t value, uint64_t, bool) { (*visit)(value); }) : decode(ordinal, payload, members);
         group_tools::require(result.bytes == payload.size(), "group chunk has trailing data");
-        check_gsz_size(result.bytes, members);
+        check_source_gsz_size(result.bytes, members);
         return result;
     }
 
@@ -832,7 +876,7 @@ private:
         {
             auto const decoded = decode(ordinal, contribution.bytes, contribution.members, true);
             group_tools::require(decoded.bytes == contribution.bytes.size(), "group contribution has trailing data");
-            check_gsz_size(decoded.bytes, contribution.members);
+            check_source_gsz_size(decoded.bytes, contribution.members);
             return decoded;
         };
         // The leading contribution already starts at the canonical chunk

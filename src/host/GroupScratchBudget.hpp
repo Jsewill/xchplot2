@@ -88,8 +88,29 @@ private:
     std::unique_ptr<Day> const day_;
     mutable std::mutex mutex_;
     std::map<uint64_t, Device> devices_;
+    uint64_t reserved_bytes_ = 0, peak_reserved_bytes_ = 0;
 public:
     uint64_t const limit;
+    // A live group's expected traffic, shared by its scratch segments. Only
+    // claim() and refund() change the actual allowance and recovery history.
+    struct Forecast
+    {
+        std::atomic<uint64_t> expected;
+        std::atomic<uint64_t> written{};
+        uint64_t const incoming;
+        explicit Forecast(uint64_t bytes, uint64_t input = 0) : expected(bytes), incoming(input) {}
+        uint64_t remaining() const
+        {
+            auto const total = expected.load(std::memory_order_acquire);
+            return total - std::min(total, written.load(std::memory_order_acquire));
+        }
+        void revise(uint64_t remaining)
+        {
+            auto const spent = written.load(std::memory_order_acquire);
+            expected.store(spent + std::min(UINT64_MAX - spent, remaining), std::memory_order_release);
+        }
+        void finish() { expected.store(0, std::memory_order_release); }
+    };
     explicit ScratchWriteBudget(uint64_t bytes, bool daily = false, Clock::time_point (*clock)() = Clock::now)
         : left_(bytes), day_(daily ? std::make_unique<Day>(clock) : nullptr), limit(bytes) {}
     bool daily() const { return bool(day_); }
@@ -148,6 +169,42 @@ public:
             if (auto const bytes = item.written.load(std::memory_order_relaxed))
                 result.emplace_back(item.directory, bytes);
         return result;
+    }
+    // Count space held simultaneously by admitted writers. Trimming or
+    // reclaiming a segment frees space without refunding any write credit.
+    void reserve_space(uint64_t bytes)
+    {
+        std::lock_guard lock(mutex_);
+        reserved_bytes_ += std::min(bytes, UINT64_MAX - reserved_bytes_);
+        peak_reserved_bytes_ = std::max(peak_reserved_bytes_, reserved_bytes_);
+    }
+    void release_space(uint64_t bytes)
+    {
+        std::lock_guard lock(mutex_);
+        reserved_bytes_ -= std::min(bytes, reserved_bytes_);
+    }
+    // A restored writer owns its files even while waiting for an engine.
+    // The exclusive engine takes over the existing charge while open.
+    struct RetainedSpace
+    {
+        std::shared_ptr<ScratchWriteBudget> budget;
+        uint64_t bytes;
+        RetainedSpace(std::shared_ptr<ScratchWriteBudget> const& owner, uint64_t reserved)
+            : budget(owner), bytes(reserved) { budget->reserve_space(bytes); }
+        RetainedSpace(RetainedSpace const&) = delete;
+        RetainedSpace& operator=(RetainedSpace const&) = delete;
+        ~RetainedSpace() { if (bytes) budget->release_space(bytes); }
+        void resume(uint64_t current)
+        {
+            if (current > bytes) budget->reserve_space(current - bytes);
+            else if (current < bytes) budget->release_space(bytes - current);
+            bytes = 0;
+        }
+    };
+    uint64_t peak_reserved_bytes() const
+    {
+        std::lock_guard lock(mutex_);
+        return peak_reserved_bytes_;
     }
 private:
     // Daily callers hold mutex_ and have expired the old charges.

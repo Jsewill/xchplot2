@@ -322,8 +322,15 @@ int main(int argc, char** argv) try
 #endif
     auto temporary = (directory.path / "private-XXXXXX").u8string();
     std::string pattern(reinterpret_cast<char const*>(temporary.data()), temporary.size());
-    { File temp(io::temp_file(pattern.data())); require(pattern.size() == temporary.size(), "temporary creation changed its bounded template length");
-      require(io::write_file(temp.fd, first.data(), first.size()) == first.size() && !io::flush(temp.fd), "private temporary file I/O failed"); }
+    {
+        File temp(io::temp_file(pattern.data()));
+        require(pattern.size() == temporary.size(), "temporary creation changed its bounded template length");
+#ifndef _WIN32
+        int const flags = ::fcntl(temp.fd, F_GETFD);
+        require(flags >= 0 && (flags & FD_CLOEXEC), "temporary file can keep a writer lock in a child process");
+#endif
+        require(io::write_file(temp.fd, first.data(), first.size()) == first.size() && !io::flush(temp.fd), "private temporary file I/O failed");
+    }
     {
         File previous(io::open_file(occupied, io::read_only | io::no_follow));
         require(!io::rename_file(io::native_path(pattern), occupied), "a reader blocked publication of the next revision");

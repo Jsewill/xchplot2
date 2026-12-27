@@ -4,7 +4,12 @@
 > Use separate test drives for testnet11. These plots will not be valid on Chia mainnet.
 > Keep your mainnet plots and avoid resuming a replot that targets them.
 
-Use `fill` to put new plots on one directory, a tree of mounted drives, or a list of destinations. It keeps existing plots and stops at the job’s available capacity and farming limits.
+Use `fill` to put new plots on one directory, a tree of mounted drives, or a list of destinations. An ordinary fill keeps existing plots and stops at the job’s available capacity and farming limits.
+
+If you have configured replotting or previously started a replot on these
+drives, add `--no-replot` to keep existing plots. This also stops `fill`
+from resuming an unfinished migration. To check the selected drives first,
+add `--plan-only` to the same command.
 
 With an explicit destination and your two public plotting values, you can
 plot on a machine without Chia installed or `CHIA_ROOT` set. Run as the
@@ -28,8 +33,13 @@ To try a real farming job on one drive, choose an empty directory on a mounted
 drive with room for a k28 member and its working files. Replace the path and
 [the two public plotting values](../README.md#quick-start).
 
+**Using the 0.17.0 archive?** It can include [configured destinations](configuration.md#choose-a-different-destination)
+even with `--directory-only`. The member limit applies to each destination.
+Run the command with `--plan-only` first and check that only your test
+directory appears before you start plotting.
+
 ```bash
-xchplot2 fill --directory-only /mnt/farm/disk1/plots --no-resume \
+xchplot2 fill --directory-only /mnt/farm/disk1/plots --no-resume --no-replot \
   --max-total-members 1 --compute off -f FARMER_KEY -c POOL_ADDRESS
 ```
 
@@ -59,10 +69,10 @@ becomes the destination.** If it contains data mounts but none is eligible,
 xchplot2 reports the problem. To require mounted volumes, use
 `--discover-drives /mnt/farm` in place of the path.
 
-Optionally check which paths xchplot2 selected before starting.
+To check the selected drives before starting, preview the fill without keys.
 
 ```bash
-xchplot2 plan /mnt/farm
+xchplot2 fill /mnt/farm --no-replot --plan-only
 ```
 
 To fill the selected drives, run the following on the machine with the
@@ -71,7 +81,7 @@ can join. [Choose who can join](compute.md#set-enrollment-policy) first
 on a shared network, or add `--compute off` to keep the job local.
 
 ```bash
-xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS
+xchplot2 fill /mnt/farm --no-replot -f FARMER_KEY -c POOL_ADDRESS
 ```
 
 [Add a remote worker](../README.md#fill-drives-with-one-remote-worker) · [Watch progress](dashboard.md)
@@ -120,8 +130,9 @@ Discovery reads the operating system's mount list. To write into ordinary
 subdirectories such as `/mnt/farm/rack/disk-a/plots`, pass those exact paths
 to the command or use a path list. Entries supplied with `--paths-from` or
 `--paths0-from` always name exact directories. You can also set `discover-drives` or
-`paths-from` in the `[fill]` section of your
-[configuration file](configuration.md#choose-a-configuration-file).
+`paths-from` in the `[fill]` section of your configuration file. An explicit
+destination [replaces the configured selection](configuration.md#choose-a-different-destination)
+in the current source build. The 0.17.0 archive can include both.
 Bash can expand globs, braces and arrays before running xchplot2.
 
 ```bash
@@ -138,9 +149,13 @@ the pattern with `Get-ChildItem -Directory` and pass the resulting `FullName` va
 
 ### Preview capacity and completion time
 
-`plan DIR...` and `fill --plan-only DIR...` perform the same read-only preview.
-They need existing destination directories but no keys. Previewing without
-`--save-plan` creates no files or locks and starts no compute services.
+`plan DIR...` and `fill --plan-only DIR...` both preview a layout without
+plotting keys. They read different [configuration sections](configuration.md#choose-a-configuration-file).
+To include the destinations, limits and replot settings from `[fill]`,
+add `--plan-only` to your intended `fill` command. `plan` uses `[plan]`.
+
+The destination directories must exist. Previewing without `--save-plan`
+creates no files or locks and starts no compute services.
 The default report summarizes the destinations, planned files and members,
 storage allowance and intended harvester. `-v` adds model assumptions and
 resource details; `--json` emits the machine-readable report. An infeasible
@@ -157,9 +172,24 @@ When local selection finds only CPUs, a preview checks whether available
 host memory can hold one producer and one destination workspace. This
 also applies to automatic device selection. When a compute pool can
 supply workers, `local-insufficient` keeps that option open.
-If you set `--max-host-ram` too low, the suggested limit accounts for the
-extra compression memory that a larger budget allows. Check that the
-machine has that much free RAM before raising the limit.
+If a preview reports insufficient RAM, check which limit it names.
+`--max-host-ram` covers the whole job, including the writer.
+`--offer-ram` limits local generation within that budget. Raising the
+job limit alone won't lift a smaller offer. Check how much RAM is free
+before raising either limit.
+
+With `--construction external`, the estimate includes the buffers for
+reading and writing temporary files. Keep the group size, scratch drives
+and `--window-bytes` the same when following a RAM recommendation.
+Run `plan` again if you change them.
+
+When a local CPU needs extra passes, `plan` shows how much RAM would let
+it generate a member in one pass. The estimate includes the workspace
+for assembling the group. A 3,456 MiB allowance can give a standalone
+CPU worker two passes but leave room for only the three-pass layout
+in `fill`. The smaller layout produces the same plot. Run `plan -v` or
+open **Resources** in the preview to see the budget even when one pass fits.
+
 For local-only work, an insufficient budget returns an unsuccessful status
 even when the farming layout fits. A fresh `fill` checks that budget before
 saving its job plan. JSON reports the layout in
@@ -167,6 +197,19 @@ saving its job plan. JSON reports the layout in
 `minimum-fits` leaves live headroom, scratch, and final admission to `fill`.
 For GPU or remote execution and recovery of started groups, the RAM check
 reports `unassessed`.
+
+When assessed, `construction_minimum_bytes`, `construction_budget_bytes`
+and `construction_budget_source` show what the check compared. For a
+local CPU that fits, `cpu_generation_passes` estimates the highest pass
+count across destinations with one member in progress at a time.
+When extra passes are expected, `cpu_single_pass_bytes` recommends a job
+budget rounded up to a whole MiB. It includes generation, assembly,
+the controller's initial queues and any memory for the automatic
+compute broker (`cpu_broker_bytes`). If the broker doesn't fit, `fill`
+can still start locally. You can give the recommended value in bytes to
+`--max-host-ram`. If `cpu_single_pass_offer_bytes` is present, one pass
+also needs at least that much `--offer-ram`. Concurrent writers, scratch,
+changes in free RAM or a pool worker can change the result.
 
 If a new job requires a particular local GPU, the preview checks whether
 it is visible. Run `xchplot2 devices -v` to check the device number or PCI
@@ -209,8 +252,8 @@ so the scheduler uses fresh measurements to assign work.
 The estimated completion date assumes you start now. It uses the plotting
 machine's local time. For the range, check `seconds_low` and `seconds_high`.
 If timing is unknown, a drive is missing, or you set a pace, the preview
-leaves `estimated_completion_local` empty. A paced preview still shows
-the estimated plotting time without the extra waits.
+leaves `estimated_completion_local` empty. When `completion_forecast.paced`
+is true, the time estimates cover plotting and exclude the extra waits.
 For pooled incremental construction, the preview also compares whole fills
 that received only packed members with those that received only complete
 encoded groups on the same layout. If automatic worker output has no matching
@@ -235,6 +278,8 @@ When earlier fills supplied an initial estimate, `plan_comparison` compares
 that estimate separately, even if some stage timings are unknown. A positive
 difference means the job took longer than predicted. A partial schedule, a
 changed target or an interruption can leave the comparison unavailable.
+When you set a pace or wait for a daily scratch allowance, those waits
+fall outside the hardware estimate. Both comparisons are then omitted.
 
 ### Compare hardware
 
@@ -271,8 +316,10 @@ Read the **time saved** range across comparable fills. The percentage
 uses each fill's total time, including startup and final writes. If the
 range starts at zero, another stage limited at least one fill. The
 **modeled minimum** includes only measured stages. Use the completion
-forecast to plan when the job will finish. If you see no measurements,
-finish a fill on this setup without a rate limit and try again.
+forecast to plan when the job will finish. Compare hardware while
+there are still members to plot. If there are no matching measurements,
+complete a fill on this setup without a rate limit and preview the next one.
+If space is the issue, [check the harvester limits](farm-layout.md#size-groups-for-your-harvester).
 
 **Observed on this layout** lists real, completed fills from the past 30
 days. Compare RAM and CPU allowances, active destinations and delivery
@@ -297,12 +344,13 @@ affect the timings. The planner doesn't extrapolate to an untested limit.
 that wrote scratch to a separate HDD, SSD or NVMe drive. Run `plan --compare`
 without `--temp-dir` to see this estimate. It takes two fills with each
 setup, the same RAM limit and the same workers. The extra drive must be
-identifiable and share no disks with the destinations. Offering a drive
-that the job never used doesn't count.
+identifiable and share no disks with the destinations. Leave
+`--destination-temp` at its default on both runs, or set it to the same
+value on both. Offering a drive that the job never used doesn't count.
 
 In JSON, `observed_configurations` holds the measurements.
-`observed_ram_changes` and `observed_scratch_changes` compare tested
-configurations. `hardware_comparison` holds the modeled changes.
+`observed_ram_changes`, `observed_thread_changes` and `observed_scratch_changes`
+compare tested configurations. `hardware_comparison` holds the modeled changes.
 A negative time saving means a slower fill.
 
 ### Save a plan and run it later
@@ -315,15 +363,28 @@ xchplot2 plan /disk-a/plots /disk-b/plots --save-plan farm.plan
 
 Check the selected drives, limits and member counts. The **Next** command
 uses the same executable and carries over your settings, including an
-explicit `--config`, `--compute off`, `--max-host-ram`, `--max-vram` and
-`--vram-margin`. Copy that command to keep the limits you reviewed. The
-plan file alone does not set the GPU limits on another machine. To inspect
-the saved plan later, use `xchplot2 plan farm.plan`. When you are ready to start,
-supply [your public plotting values](../README.md#quick-start).
+explicit `--config`, `--compute off`, `--backend auto`, `--max-host-ram`,
+`--max-vram` and `--vram-margin`. Copy that command to keep the settings
+you reviewed. The plan file alone does not set the GPU limits on another
+machine.
+
+The plan stores the reviewed harvester profile. With `--harvester local`,
+**Next** repeats any Chia paths you supplied so `fill` can
+[monitor the same installation](dashboard.md#monitor-the-farm-while-plotting).
+If you imported a profile or turned off local monitoring, **Next** uses
+`--harvester off`. The saved reader limits still apply even if you move
+the original profile file.
+
+To inspect the saved plan later, use `xchplot2 plan farm.plan`.
+When you are ready to start, supply [your public plotting values](../README.md#quick-start).
 
 ```bash
 xchplot2 fill farm.plan -f FARMER_KEY -c POOL_ADDRESS
 ```
+
+When using [`--alternative` or `--upgrade-job`](manage-a-fill.md#change-a-saved-plan),
+add `--save-plan FILE` to the preview. Review the result, then apply it
+with the printed `fill --from-plan` command.
 
 `--save-plan` also works with `fill --plan-only`. It creates only the requested
 plan and refuses to overwrite an existing file. The plan contains the
@@ -331,8 +392,11 @@ resolved harvester inputs, initial assignments, destination identities, quotas
 and fill policy. Both commands also accept `-F FILE` or `--from-plan FILE`.
 Execution preserves those assignments and checks the current storage,
 available space and joint farming workload before creating the private job.
-The reviewed capacity must still be available; additional free space does not
-enlarge its quota. Execution options such as plotting RAM, workers and scratch
+For a new job or a revised allocation, the reviewed capacity must still be
+available. Extra space does not enlarge the quota. Reopening an unchanged
+review of an existing job keeps its saved allowances. Just as on a direct
+resume, `fill` checks free space before writing each group.
+Execution options such as plotting RAM, workers and scratch
 may change. Different layout inputs, destination identities or source policy
 require a new review. For new ordinary jobs, construction progress alone does
 not invalidate a preview: execution checks the current committed work and
@@ -423,8 +487,19 @@ printf '%s\0' /disk-*/plots | xchplot2 plan --paths0-from -
 `plan --json` prints a single report. For an ordinary directory fill,
 read `fill --json` one line at a time. The plan has a `farming_plan`
 field. When plotting finishes, the summary includes `members`,
-`scratch_peak_bytes` and `construction_choice_reason`. Check the exit
-code too. A plan alone doesn't mean any plots were written.
+`scratch_peak_bytes` and `construction_choice_reason`. The peak counts
+the most space writers held at the same time during this run. It includes
+files held by resumed groups while they wait for a writer slot. Earlier
+peaks and unused temporary space grants are excluded.
+Reusing the same space for later groups can produce many more bytes of
+writes. Check the exit code too. A plan alone doesn't mean any plots
+were written.
+
+Use `peak_modeled_bytes` to compare plotting reservations with
+`--max-host-ram`. Use `peak_rss_bytes` to see the highest resident memory
+of the controller process, including libraries and runtime overhead.
+It excludes separate worker processes. Zero means the system couldn't
+report the peak.
 
 ### Read paths in JSON output
 
@@ -528,10 +603,10 @@ capacity allowance includes recovery files and space for their replacements.
 Keep these files with the outputs; the seed derives private plot keys
 and must not be shared. It is not a wallet seed. A temporary
 `.xchplot2/grow-farm.plan.next` may remain after interruption; keep it for recovery
-too. New farming plans record their creating build as provenance and can resume
-completed ordinary groups with a build supporting their metadata layout,
-plan schema, farming model,
-key-derivation identity and numeric representation. New in-progress checkpoints
+too. New farming plans record the plot format and the build that created them.
+To continue a job, use a build that supports its plot format, metadata layout,
+plan schema, farming model, key derivation and numeric representation.
+New in-progress checkpoints
 also require compatible construction format, algorithm and native representation;
 the creating build remains provenance. Legacy checkpoints and plans still require
 their original build. A compatible plan does not make an incompatible checkpoint
@@ -545,15 +620,29 @@ Save inventories, profiles, portable plans, reviews and successors outside
 `.xchplot2` and use filenames distinct from the legacy recovery records.
 New plot and farm destinations must also stay outside `.xchplot2`.
 
-`plan --metadata-only PLAN` reads a saved plan without private plot keys, and
-`plan --metadata-only --manifest FILE` reads one private job copy. This mode
+`plan --metadata-only PLAN` reads a saved plan without asking for plot
+keys. For a private fill plan, use `plan --metadata-only --manifest FILE`.
+For a replot, pass the original review as `PLAN`. This mode
 reports saved assignments and compatibility without probing destinations,
 starting services or inspecting construction checkpoints. It can inspect a
 supported legacy plan from another build without making that plan executable.
 The report does not establish current availability or farming readiness.
+
+**If the plot formats differ**, keep the saved job and its files together.
+Compare the saved format with **Plot format** in
+[`xchplot2 doctor`](troubleshooting.md#check-this-machine).
+Use a matching build to continue. Changing the plan's metadata cannot
+convert existing plots. New plans use schema 14, so keep a build that can
+read that schema if you switch between machines or roll back an upgrade.
+
 Plan and metadata reports label layout counts as forecasts or fixed assignments.
 Saved target counts (`admitted_files` and `admitted_members` in JSON) can grow
 beyond an original forecast. Status reports completed observations separately.
+If you lower a limit while a retired drive is offline, the saved layout
+can still show the old reservations. Check **Construction** for the
+remaining work. It accounts for groups already started and applies the new
+limit to future groups. An offline drive still required by the job can
+prevent a reliable completion estimate.
 Metadata-only inspection reads the supplied record; refresh a preview with
 `plan` to include validated local progress before inspecting that preview.
 
@@ -601,8 +690,11 @@ keys are rejected before output changes. Resume audits existing outputs,
 preserves completed files, and recovers partial construction. Plotting RAM,
 workers and compute selection can change. `fill -r` explicitly keeps the saved
 future policy. Repeating `fill DIR` also checks newly available capacity when
-the job is idle; if a coordinator is already running, it shows that job's status.
+the job is idle. If the extra work would exceed the harvester's limits,
+`fill` rechecks the saved layout and continues the work that still fits.
+If a coordinator is already running, it shows that job's status.
 Explicit future-policy options request a [revision](manage-a-fill.md#change-a-saved-plan).
+An explicit `--update` reports a plan that cannot fit and leaves the saved job intact.
 Use `--no-resume` when an existing job should be an error.
 
 ## How a capacity fill expands
@@ -666,11 +758,11 @@ To cap external scratch writes across the entire run, add
 starting new groups. Automatic construction can use a method that works
 in the destination file. If you choose `--construction external`, both
 `plan` and `fill` check that the first scratch allocation fits before
-saving a new job. This check covers startup. Later writes can still reach
+saving a new job or adding a drive. This check covers startup. Later writes can still reach
 the limit. Keep the checkpoint and increase the limit in the resume
 command if the drive allows it. A plain size resets on restart. With a limit,
-the next group waits for its turn to write scratch so the active group
-can finish its merge first.
+xchplot2 skips advance writes for the next group. Active destinations
+can still write in parallel and share the same allowance.
 
 With automatic construction, the planner checks both the space needed
 at once and the expected writes from merging temporary files. When the
@@ -778,8 +870,13 @@ encoded member can use a free selected device while workers are busy. The
 local devices serve this job privately. Use `--compute off` to run them
 without contacting the pool.
 
-By default, the selected devices share three quarters of the RAM remaining
-after any automatic broker/session reservation. Lower saved offer limits
+With one CPU node and no active pool, xchplot2 can plot directly using the
+job's RAM budget. For example, `--devices cpu0 --compute off` keeps CPU
+generation on node 0 without reserving RAM for a separate worker.
+Direct generation still respects `--offer-cpus` and `--offer-ram`.
+
+When xchplot2 runs local workers, they share three quarters of the RAM
+remaining after any automatic broker reservation by default. Lower saved offer limits
 and explicit CPU, RAM, VRAM and slot caps also apply. Receiving, construction
 and optional remote encoding use the remaining budget. Local generation
 accounts for active tasks, retained buffers and GPU recovery. An enrolled

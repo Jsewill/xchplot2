@@ -1256,6 +1256,8 @@ PoolIdentity finish_pairing(PairingApplicant const& applicant, fs::path const& d
 PoolIdentity Enrollment::join(Channel channel, fs::path const& directory, ComputeDefaults const& defaults) const
 {
     using Clock = std::chrono::steady_clock;
+    auto check_cancel = [&] { require(!cancelled || !cancelled(), "pool enrollment cancelled"); };
+    check_cancel();
     auto const id = channel.pairing_pool();
     std::string error;
     std::string const invite_only = purpose == "plotter" ?
@@ -1265,7 +1267,8 @@ PoolIdentity Enrollment::join(Channel channel, fs::path const& directory, Comput
     // A code-only broker predates the policy query and answers an empty
     // frame with its normal framing error. Its original exchange still works.
     channel.send(Message::Pairing, {});
-    auto frame = channel.receive(); Reader offered(frame.payload);
+    auto frame = channel.receive(); check_cancel();
+    Reader offered(frame.payload);
     auto reply = PairingReply(offered.u8());
     auto minimum = PairingPolicy::Code;
     bool signs_here = false;
@@ -1306,7 +1309,7 @@ PoolIdentity Enrollment::join(Channel channel, fs::path const& directory, Comput
     };
     while (Clock::now() < deadline)
     {
-        require(!cancelled || !cancelled(), "pool enrollment cancelled");
+        check_cancel();
         auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         if (uint64_t(now) >= applicant.request.expires) break;
         try
@@ -1314,7 +1317,11 @@ PoolIdentity Enrollment::join(Channel channel, fs::path const& directory, Comput
             if (!channel) channel = Channel::connect_pairing(broker, id, interruptible ? std::min(deadline, Clock::now() + std::chrono::seconds(3)) : deadline);
             Writer query(pairing_query_limit); query.string(applicant.ticket); query.bytes(applicant.request.encoded);
             channel.send(Message::Pairing, query.data());
-            auto frame = channel.receive(); Reader response(frame.payload); auto state = PairingReply(response.u8());
+            auto frame = channel.receive();
+            // An approval can arrive while the local user stops pairing.
+            // Keep the request resumable, but never install it on that stop.
+            check_cancel();
+            Reader response(frame.payload); auto state = PairingReply(response.u8());
             if (state == PairingReply::Error) throw std::runtime_error(response.string(240));
             if (state == PairingReply::Policy)
             {

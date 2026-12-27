@@ -20,12 +20,13 @@
 using namespace group_grow::pool;
 namespace
 {
+enum class Records { both, srv, txt };
 // Send an independent DNS-SD response, without an announcer refreshing its
 // lease. Loopback's subnet supplies separate source routes for one instance.
 void response(std::string const& source, std::string const& pool, std::string const& instance,
-    uint32_t ttl = 1, int hops = 255, uint16_t source_port = 5353)
+    uint32_t ttl = 1, int hops = 255, uint16_t source_port = 5353, Records records = Records::both)
 {
-    std::vector<uint8_t> bytes{0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0};
+    std::vector<uint8_t> bytes{0, 0, 0x84, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     auto word = [&](uint16_t value) { bytes.push_back(uint8_t(value >> 8)); bytes.push_back(uint8_t(value)); };
     auto name = [&](std::string const& value)
     {
@@ -39,14 +40,20 @@ void response(std::string const& source, std::string const& pool, std::string co
         bytes.push_back(0);
     };
     auto record = [&](uint16_t type, uint16_t size)
-    { name(instance); word(type); word(1); word(uint16_t(ttl >> 16)); word(uint16_t(ttl)); word(size); };
-    std::string const target = "xchplot2-test.local.";
-    record(33, uint16_t(6 + target.size() + 1)); word(0); word(0); word(18447); name(target);
-    std::string const pool_field = "pool=" + pool, version_field = "version=" + std::to_string(protocol_version),
-        name_field = "name=route test";
-    record(16, uint16_t(pool_field.size() + version_field.size() + name_field.size() + 3));
-    for (auto const& field : {pool_field, version_field, name_field})
-    { bytes.push_back(uint8_t(field.size())); bytes.insert(bytes.end(), field.begin(), field.end()); }
+    { ++bytes[7]; name(instance); word(type); word(1); word(uint16_t(ttl >> 16)); word(uint16_t(ttl)); word(size); };
+    if (records != Records::txt)
+    {
+        std::string const target = "xchplot2-test.local.";
+        record(33, uint16_t(6 + target.size() + 1)); word(0); word(0); word(18447); name(target);
+    }
+    if (records != Records::srv)
+    {
+        std::string const pool_field = "pool=" + pool, version_field = "version=" + std::to_string(protocol_version),
+            name_field = "name=route test";
+        record(16, uint16_t(pool_field.size() + version_field.size() + name_field.size() + 3));
+        for (auto const& field : {pool_field, version_field, name_field})
+        { bytes.push_back(uint8_t(field.size())); bytes.insert(bytes.end(), field.begin(), field.end()); }
+    }
     auto fd = ::socket(AF_INET, SOCK_DGRAM, 0);
 #ifdef _WIN32
     if (fd == INVALID_SOCKET) throw std::runtime_error("cannot create discovery fixture socket");
@@ -154,7 +161,9 @@ int main()
                 }
             }
         }
-        ComputeDiscovery browser(options);
+        auto inspection = options;
+        inspection.browse_workers = true;
+        ComputeDiscovery browser(inspection);
         if (browser.status() != "LAN discovery active") throw std::runtime_error(browser.status());
         options.role = "broker"; options.listeners = {{"127.0.0.1", 18444}};
         auto first = std::make_unique<ComputeDiscovery>(options);
@@ -262,6 +271,54 @@ int main()
             if ((route.host != "127.0.0.2" && route.host != "127.0.0.3") || route.server_name != "pool.local")
                 throw std::runtime_error("alternate route changed the trusted TLS name");
         eventually([&] { return browser.brokers().empty(); }, "silent broker advertisements did not expire");
+        // A job waiting to join should see a broker even when the status
+        // browser's shared table is full of worker announcements.
+        inspection.browse_workers = false;
+        ComputeDiscovery joining(inspection);
+        auto const worker_instance = "route-" + options.node_id + "._xchplot2-worker._tcp.local.";
+        unsigned serial = 0;
+        eventually([&] {
+            if (browser.omitted_routes().workers) return true;
+            for (unsigned i = 0; i < 8; ++i)
+                response("127.0.0.2", enrolled_pool, std::to_string(serial++) + worker_instance);
+            return false;
+        }, "discovery did not report omitted workers");
+        if (browser.services().size() > 128 || browser.omitted_routes().brokers)
+            throw std::runtime_error("worker overflow grew the table or reported a missing broker");
+        response("127.0.0.2", options.pool_id, route_instance);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (browser.omitted_routes().brokers) throw std::runtime_error("a foreign pool made broker discovery partial");
+        eventually([&] {
+            if (browser.omitted_routes().brokers && !joining.brokers().empty()) return true;
+            response("127.0.0.2", enrolled_pool, std::to_string(serial++) + route_instance);
+            return false;
+        }, "discovery did not report a broker omitted by a full worker table");
+        if (joining.omitted_routes().workers || joining.omitted_routes().brokers ||
+            std::ranges::any_of(joining.services(), [](auto const& peer) { return peer.role != "broker"; }))
+            throw std::runtime_error("worker announcements displaced a broker during enrollment");
+        eventually([&] {
+            auto const omitted = browser.omitted_routes();
+            return !omitted.workers && !omitted.brokers;
+        }, "expired advertisements kept discovery partial");
+        // A public browser lists every pool. Saved pools must retain split
+        // responses across the same burst and still admit a new broker.
+        response("127.0.0.2", enrolled_pool, route_instance, 30, 255, 5353, Records::srv);
+        response("127.0.0.3", enrolled_pool, route_instance, 30, 255, 5353, Records::txt);
+        eventually([&] {
+            if (public_browser.omitted_routes().brokers) return true;
+            for (unsigned i = 0; i < 8; ++i)
+                response("127.0.0.2", options.pool_id, std::to_string(serial++) + route_instance, 30);
+            return false;
+        }, "public discovery did not report a full broker table");
+        if (public_browser.services().size() > 128 || !joining.brokers().empty() || !browser.brokers().empty())
+            throw std::runtime_error("foreign brokers exceeded the table bound or entered a saved pool");
+        response("127.0.0.2", enrolled_pool, route_instance, 30, 255, 5353, Records::txt);
+        response("127.0.0.3", enrolled_pool, route_instance, 30, 255, 5353, Records::srv);
+        response("127.0.0.4", enrolled_pool, "new-" + route_instance, 30);
+        eventually([&] { return joining.brokers().size() == 3 && browser.brokers().size() == 3; },
+            "foreign pools displaced an enrolled broker or split responses were discarded");
+        if (joining.omitted_routes().brokers || browser.omitted_routes().brokers)
+            throw std::runtime_error("foreign pools made enrolled broker discovery partial");
         std::cout << "LAN discovery, concurrent brokers, pool filtering, alternate routes and expiry passed\n";
         return 0;
     }

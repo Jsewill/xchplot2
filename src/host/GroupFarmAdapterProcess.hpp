@@ -188,14 +188,13 @@ inline AdapterResult run_farm_adapter(AdapterCommand const& command, calibration
     if (inherited.rlim_cur != RLIM_INFINITY) cap = std::min(cap, uint64_t(inherited.rlim_cur));
     if (inherited.rlim_max != RLIM_INFINITY) cap = std::min(cap, uint64_t(inherited.rlim_max));
     check(cap && cap <= std::numeric_limits<rlim_t>::max(), "invalid farm adapter memory limit"); struct rlimit bound{rlim_t(cap), rlim_t(cap)};
-    cpu_set_t inherited_cpu, selected_cpu; CPU_ZERO(&inherited_cpu); CPU_ZERO(&selected_cpu);
-    check(!::sched_getaffinity(0, sizeof(inherited_cpu), &inherited_cpu), "cannot inspect farm adapter CPU allocation");
-    for (unsigned i = 0; i < CPU_SETSIZE && result.cpu_lanes < command.threads; ++i)
-    {
-        auto const cpu = command.background_health ? CPU_SETSIZE - 1 - i : i;
-        if (CPU_ISSET(cpu, &inherited_cpu)) { CPU_SET(cpu, &selected_cpu); ++result.cpu_lanes; }
-    }
+    pos2gpu::LinuxCpuMask selected_cpu;
+    check(selected_cpu.read(), "cannot inspect farm adapter CPU allocation");
+    selected_cpu.keep(command.threads, command.background_health);
+    result.cpu_lanes = selected_cpu.count();
     check(result.cpu_lanes, "farm adapter has no admitted CPU lane");
+    auto const cpu_bytes = selected_cpu.bytes();
+    auto const cpu_mask = selected_cpu.data();
     struct Child
     {
         pid_t pid = 0; bool done = false; int status = 0; siginfo_t information{};
@@ -207,7 +206,7 @@ inline AdapterResult run_farm_adapter(AdapterCommand const& command, calibration
     child.pid = ::fork(); check(child.pid >= 0, "cannot start installed farm adapter");
     if (!child.pid)
     {
-        if (::setpgid(0, 0) || ::setrlimit(RLIMIT_AS, &bound) || ::syscall(SYS_sched_setaffinity, 0, sizeof(selected_cpu), &selected_cpu)) ::_exit(125);
+        if (::setpgid(0, 0) || ::setrlimit(RLIMIT_AS, &bound) || ::syscall(SYS_sched_setaffinity, 0, cpu_bytes, cpu_mask)) ::_exit(125);
         int input = ::open("/dev/null", O_RDONLY);
         if (input < 0 || ::dup2(input, STDIN_FILENO) < 0 || ::dup2(pipe.fd[1], STDOUT_FILENO) < 0 || ::dup2(pipe.fd[1], STDERR_FILENO) < 0) ::_exit(125);
         if (input > STDERR_FILENO) ::close(input); ::close(pipe.fd[0]); ::close(pipe.fd[1]);

@@ -16,19 +16,19 @@ use sha2::{Digest, Sha256};
 type Result<T> = std::result::Result<T, String>;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-const USAGE: &str =
-    "Usage: xchplot2 phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE]
+const USAGE: &str = "phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE]
 
 Scan the QR code on a trusted network. Make a practice plot in your
 browser, or pair the experimental Android app. No farm keys needed.
 
   --address IP      private IPv4 address of this computer (automatic)
   --port PORT       page port (default 18447, or another available port)
-  --broker IP:PORT  point Android at an existing pool instead of a test pool
+  --broker IP:PORT  pair Android with an existing pool
   --apk FILE        offer your Android test APK to phones with the link
 
-Only this computer can approve a test worker. Close with Ctrl+C.
-The temporary link uses local HTTP. Keep it private.";
+Linux and Windows can host a temporary test pool. Approve its workers
+on this computer. On macOS, use --broker to pair with an existing pool.
+The temporary link uses local HTTP. Keep it private. Close with Ctrl+C.";
 
 #[derive(Default)]
 struct Options {
@@ -43,23 +43,26 @@ fn private(ip: Ipv4Addr) -> bool {
 }
 
 impl Options {
-    fn parse(args: &[&str]) -> Result<Self> {
+    fn parse(program: &str, args: &[&str]) -> Result<Self> {
         let mut opts = Self::default();
         for pair in args.chunks(2) {
             let flag = pair[0];
-            let value = pair
-                .get(1)
-                .filter(|s| !s.is_empty() && !s.starts_with("--"))
-                .ok_or_else(|| format!("Supply a value for {flag}. Run xchplot2 phone --help."))?;
+            let value = || {
+                pair.get(1)
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| {
+                        format!("Supply a value for {flag}. Run {program} phone --help.")
+                    })
+            };
             match flag {
                 "--address" if opts.address.is_none() => {
-                    let ip = value.parse().ok().filter(|ip| private(*ip))
+                    let ip = value()?.parse().ok().filter(|ip| private(*ip))
                         .ok_or("Choose this computer's private IPv4 address, for example --address 192.168.1.20.")?;
                     opts.address = Some(ip);
                 }
                 "--port" if opts.port.is_none() => {
                     opts.port = Some(
-                        value
+                        value()?
                             .parse()
                             .ok()
                             .filter(|n| *n != 0)
@@ -67,15 +70,15 @@ impl Options {
                     );
                 }
                 "--broker" if opts.broker.is_none() => {
-                    let broker = value.parse::<SocketAddrV4>().ok()
+                    let broker = value()?.parse::<SocketAddrV4>().ok()
                         .filter(|b| private(*b.ip()) && b.port() != 0)
                         .ok_or("Use the pool's private IPv4 address and port, for example --broker 192.168.1.20:18444.")?;
                     opts.broker = Some(broker);
                 }
-                "--apk" if opts.apk.is_none() => opts.apk = Some(PathBuf::from(value)),
+                "--apk" if opts.apk.is_none() => opts.apk = Some(PathBuf::from(value()?)),
                 _ => {
                     return Err(format!(
-                        "Unknown or repeated option {flag}. Run xchplot2 phone --help."
+                        "Unknown or repeated option {flag}. Run {program} phone --help."
                     ))
                 }
             }
@@ -203,7 +206,15 @@ fn bind(ip: Ipv4Addr, port: Option<u16>) -> Result<(TcpListener, Option<TcpListe
         .map_err(|e| format!("Cannot listen on {ip}. {e}. Check --address and --port."))
 }
 
+// The practice and phone commands take option/value pairs. A filename
+// in the value position must never be interpreted as an option.
+fn help_requested(args: &[&str]) -> bool {
+    args.chunks(2)
+        .any(|pair| matches!(pair[0], "-h" | "--help" | "--help-all"))
+}
+
 pub(crate) fn run(
+    program: &str,
     command: &str,
     args: &[&str],
     groups: bool,
@@ -211,25 +222,25 @@ pub(crate) fn run(
     available: Available,
 ) -> Result<()> {
     if command == "practice" {
-        return checks::offline(args, cancelled, available);
+        return checks::offline(program, args, cancelled, available);
     }
-    if matches!(args, ["-h" | "--help" | "--help-all"]) {
-        println!("{USAGE}");
+    if help_requested(args) {
+        println!("Usage: {program} {USAGE}");
         return Ok(());
     }
-    let opts = Options::parse(args)?;
+    let opts = Options::parse(program, args)?;
     let ip = opts.address.map_or_else(route, Ok)?;
     let apk = opts.apk.map(AppFile::read).transpose()?;
     let (lan, local, port) = bind(ip, opts.port)?;
     let prefix = format!("/{}/", nonce(16)?);
     let host = format!("{ip}:{port}");
-    let url = format!("http://{host}{prefix}");
+    let local_host = format!("{LOCAL}:{port}");
+    let url = format!("http://{}{prefix}", http::authority(&host));
     let (svg, code) = qr(&url)?;
     eprintln!("[phone] Preparing practice files on this computer…");
-    let engine = checks::Engine::new(cancelled, available)?;
-    let lab = checks::Practice::prepare(&engine)?;
+    let engine = checks::Engine::new(cancelled, available, "phone")?;
+    let lab = checks::Practice::prepare(&engine, opts.broker.is_some())?;
     let android = android::Pool::start(&engine, ip, opts.broker, groups);
-    let app = http::App::new(engine, lab, android, apk, prefix, url.clone(), svg);
     if ip != LOCAL && io::stdout().is_terminal() {
         let color = std::env::var_os("NO_COLOR").is_none()
             && std::env::var("TERM").as_deref() != Ok("dumb");
@@ -240,17 +251,30 @@ pub(crate) fn run(
         }
     }
     println!("Open on your phone   {url}");
-    println!("On this computer     http://127.0.0.1:{port}/");
+    println!(
+        "On this computer     http://{}/",
+        http::authority(&local_host)
+    );
+    if let Some(note) = android.forwarding {
+        println!("{note}");
+    }
     if ip == LOCAL {
-        println!("Local test only. Omit --address to connect a phone.");
+        println!("Local test only. Omit --address to open the page over Wi-Fi.");
     } else {
-        println!("Use the same trusted Wi-Fi. Tap Make a practice plot and keep the page open.");
+        if opts.broker.is_some() && android.forwarding.is_none() {
+            println!("Use the same trusted Wi-Fi. Tap Open the Android app to pair.");
+        } else if lab.size(18).is_some() {
+            println!(
+                "Use the same trusted Wi-Fi. Tap Make a practice plot and keep the tab visible."
+            );
+        }
         println!(
             "If the page won't load, check LAN access to TCP {port} and the selected IP address."
         );
     }
     println!("Keep the link private. Ctrl+C ends this session.");
     io::stdout().flush().map_err(|e| e.to_string())?;
+    let app = http::App::new(engine, lab, android, apk, prefix, url, svg);
     http::serve(lan, local, app)
 }
 
@@ -259,6 +283,7 @@ mod tests {
     use super::*;
     #[test]
     fn explicit_routes_are_private_and_unambiguous() {
+        let parse = |args: &[&str]| Options::parse("xchplot2", args);
         for addr in [
             "",
             "0.0.0.0",
@@ -268,10 +293,10 @@ mod tests {
             "127.0.0.2",
             "192.168.3.900",
         ] {
-            assert!(Options::parse(&["--address", addr]).is_err());
+            assert!(parse(&["--address", addr]).is_err());
         }
-        assert!(Options::parse(&["--broker", "192.168.0.1:0"]).is_err());
-        assert!(Options::parse(&[
+        assert!(parse(&["--broker", "192.168.0.1:0"]).is_err());
+        assert!(parse(&[
             "--address",
             "10.0.0.1",
             "--port",
@@ -280,9 +305,9 @@ mod tests {
             "192.168.0.2:18444"
         ])
         .is_ok());
-        assert!(Options::parse(&["--port", "1", "--port", "2"]).is_err());
-        assert!(Options::parse(&["--apk"]).is_err());
-        assert!(Options::parse(&["--key", "abc"]).is_err());
-        assert!(Options::parse(&["--address", "127.0.0.1"]).is_ok());
+        assert!(parse(&["--port", "1", "--port", "2"]).is_err());
+        assert!(parse(&["--apk"]).is_err());
+        assert!(parse(&["--key", "abc"]).is_err());
+        assert!(parse(&["--address", "127.0.0.1"]).is_ok());
     }
 }

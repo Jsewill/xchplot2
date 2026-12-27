@@ -191,6 +191,12 @@ impl Record {
     pub fn finished(&self) -> bool {
         self.completed.len() == self.order().units()
     }
+    pub fn authorized(&self) -> Result<u64> {
+        self.order()
+            .group_price()?
+            .checked_mul(self.completed.len() as u64)
+            .context("Provider payout is too large")
+    }
     pub fn check_assignment(&self, task: Option<Member>) -> Result<()> {
         ensure!(
             self.order().is_fill() == task.is_some(),
@@ -288,6 +294,7 @@ impl Record {
         );
         record.request.check("order", &order.buyer)?;
         order.quote.check("offer", &order.offer().provider)?;
+        order.offer().check_format_name()?;
         let me = store.identity.key().public_key();
         ensure!(
             !record.awaiting_close || (record.local.is_none() && record.deposit.is_some()),

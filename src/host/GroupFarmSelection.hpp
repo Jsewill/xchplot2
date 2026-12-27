@@ -6,7 +6,15 @@
 
 namespace group_grow::controller
 {
-inline void require_external_replot_review(Arguments const& args, FarmingMetadataDirectory const& metadata)
+inline bool replot_handoff_complete(ReplotJournalSet const& journal)
+{
+    return journal.present && journal.state.phase == ReplotPhase::complete &&
+        (!journal.authority || !journal.publication_pending(*journal.authority)) &&
+        std::all_of(journal.replicas.begin(), journal.replicas.end(), [&](auto const& replica)
+        { return !replica.available || !journal.publication_pending(replica); });
+}
+
+inline void require_external_replot_review(Arguments const& args, FarmingMetadataDirectory const& metadata, bool ordinary)
 {
     for (auto const* name : {"grow-replot.plan.next", "grow-replot.plan"})
     {
@@ -15,6 +23,7 @@ inline void require_external_replot_review(Arguments const& args, FarmingMetadat
         auto const directory = file_io::path_text(metadata.root);
         std::string help = "A saved migration journal is present at " + directory +
             ". Inspect the original review with " + pos2gpu::shell_program() + " status --from-plan REVIEW";
+        bool needs_review = !ordinary;
         try
         {
             auto const file = read_farming_state(path, args.max_ram / 4);
@@ -23,6 +32,21 @@ inline void require_external_replot_review(Arguments const& args, FarmingMetadat
             require(std::any_of(state.farm.directories.begin(), state.farm.directories.end(),
                 [&](auto const& drive) { return drive.directory_identity == identity; }),
                 "the migration journal belongs to a different native destination. Restore the original drive");
+            if (ordinary)
+            {
+                // The ordinary manifest is staged before the final journal revision.
+                // A later ordinary revision belongs to ordinary recovery.
+                if (state.phase < ReplotPhase::handoff) return;
+                auto const digest = stream_state::digest(farming_state_text(state.farm));
+                for (auto const* plan : {"grow-farm.plan", "grow-farm.plan.next"})
+                {
+                    auto const manifest = metadata.path / plan;
+                    if (farm_metadata_detail::present(manifest) && read_farming_state(manifest, args.max_ram / 4).digest != digest) return;
+                }
+                needs_review = state.phase == ReplotPhase::handoff || path.extension() == ".next";
+                // A completed member can still have a peer awaiting publication.
+                if (!needs_review && state.farm.directories.size() == 1) return;
+            }
             if (!state.authority_directory.empty())
             {
                 auto const controller = replot_authority_directory(state.review_digest);
@@ -37,6 +61,7 @@ inline void require_external_replot_review(Arguments const& args, FarmingMetadat
                 help = "This destination has a reviewed migration at " + directory + ". Inspect it with " +
                     farming_next_command({"status", "--from-plan", saved});
                 auto const current = load_replot_journals(review.review, review.digest, inspect.max_ram - review.memory_bytes, true);
+                if (ordinary && current.present) needs_review = !replot_handoff_complete(current);
                 if (current.present && current.state.policy_digest == review.policy_digest)
                     help += ". To resume that reviewed job, run " + farming_next_command({"fill", "--from-plan", saved});
                 else if (current.present)
@@ -45,15 +70,9 @@ inline void require_external_replot_review(Arguments const& args, FarmingMetadat
             }
         }
         catch (std::runtime_error const& error) { help += ". "; help += error.what(); }
+        if (!needs_review) return;
         throw std::runtime_error(help);
     }
-}
-
-inline bool replot_handoff_complete(ReplotJournalSet const& journal)
-{
-    return journal.present && journal.state.phase == ReplotPhase::complete &&
-        std::all_of(journal.replicas.begin(), journal.replicas.end(), [&](auto const& replica)
-        { return !replica.available || (replica.published && !replica.pending && replica.digest == journal.digest); });
 }
 
 inline void check_replot_selectors(Arguments const& args, FarmingState const& farm, std::span<fs::path const> selectors)
@@ -89,8 +108,9 @@ inline std::optional<ReplotInputs> discover_saved_replot(Arguments& args)
         {
             // Let the ordinary job identify its remaining replicas before
             // inspecting bookkeeping at any further mountpoint.
-            if (fs::exists(metadata.path / "grow-farm.plan") || fs::exists(metadata.path / "grow-farm.plan.next")) break;
-            if (metadata.recorded) require_external_replot_review(args, metadata);
+            bool const ordinary = fs::exists(metadata.path / "grow-farm.plan") || fs::exists(metadata.path / "grow-farm.plan.next");
+            if (metadata.recorded) require_external_replot_review(args, metadata, ordinary);
+            if (ordinary) break;
             continue;
         }
         auto inspect = args; inspect.from_plan = path;

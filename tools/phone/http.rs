@@ -2,7 +2,7 @@
 //! The operator's controls exist exclusively on the loopback listener.
 use super::{
     android::Pool,
-    checks::{Engine, Practice},
+    checks::{Engine, Practice, VERIFY_SECONDS},
     AppFile, Result, LOCAL,
 };
 use serde_json::{json, Value};
@@ -20,6 +20,16 @@ const TEXT: &str = "text/plain; charset=utf-8";
 const SCRIPT: &str = "text/javascript";
 const DOWNLOAD: &str = "application/vnd.android.package-archive";
 const HEAD_LIMIT: usize = 16384;
+const UPLOAD_SECONDS: u64 = 60;
+// The browser waits for both stages, plus time to connect and return the result.
+const CHECK_TIMEOUT_MS: u64 = (UPLOAD_SECONDS + VERIFY_SECONDS + 30) * 1000;
+
+enum BrowserCheck {
+    Idle,
+    Checking(u8),
+    Verified(Value),
+    Failed(String),
+}
 
 pub(super) struct App {
     pool: Pool,
@@ -28,7 +38,7 @@ pub(super) struct App {
     prefix: String,
     url: String,
     svg: String,
-    last: Mutex<Value>,
+    browser: Mutex<BrowserCheck>,
     active: AtomicBool,
     task: Mutex<Option<JoinHandle<()>>>,
     engine: Engine,
@@ -57,7 +67,7 @@ impl App {
             prefix,
             url,
             svg,
-            last: Mutex::new(Value::Null),
+            browser: Mutex::new(BrowserCheck::Idle),
             active: AtomicBool::new(false),
             task: Mutex::new(None),
             engine,
@@ -85,6 +95,7 @@ impl App {
             "test" => {
                 let k = id.parse().map_err(|_| "Choose k18, k22 or k28.")?;
                 let before = self.pool.begin(&self.engine, k)?;
+                let mut current = self.task.lock().unwrap();
                 let task = thread::Builder::new()
                     .spawn(move || {
                         let app = &check.0;
@@ -92,7 +103,7 @@ impl App {
                         drop(check);
                     })
                     .map_err(|e| format!("Could not start the phone check. {e}"))?;
-                *self.task.lock().unwrap() = Some(task);
+                *current = Some(task);
                 Ok(())
             }
             _ => Err("Unknown control.".into()),
@@ -143,15 +154,17 @@ fn desk(
         ("GET", "/desk.css") => reply(stream, 200, "text/css", include_bytes!("web/desk.css")),
         ("GET", "/qr.svg") => reply(stream, 200, "image/svg+xml", app.svg.as_bytes()),
         ("GET", "/state") => {
-            let mut info = app.pool.dashboard(&app.engine).unwrap_or_else(|e| {
-                let mut state = app.pool.info();
-                state["managed"] = json!(false);
-                state["note"] = json!(e);
-                state
-            });
+            let mut info = app.pool.dashboard(&app.engine);
             info["url"] = json!(app.url);
             info["digest"] = json!(app.apk.as_ref().map(|apk| &apk.digest));
-            info["browser"] = app.last.lock().unwrap().clone();
+            info["browser_available"] = json!(app.practice.size(18).is_some());
+            info["browser"] = Value::Null;
+            match &*app.browser.lock().unwrap() {
+                BrowserCheck::Idle => (),
+                BrowserCheck::Checking(k) => info["browser_checking"] = json!(k),
+                BrowserCheck::Verified(done) => info["browser"] = done.clone(),
+                BrowserCheck::Failed(error) => info["browser_error"] = json!(error),
+            }
             send(stream, &info)
         }
         ("POST", _) if operator => match app.control(path.trim_start_matches('/')) {
@@ -174,7 +187,12 @@ fn page(stream: &mut TcpStream, app: &App, path: &str) -> io::Result<()> {
         "jobs" => {
             return send(
                 stream,
-                &json!({"jobs":app.practice.jobs,"android":app.pool.info(),"apk":app.apk.as_ref().map(|f|&f.digest)}),
+                &json!({
+                    "jobs": app.practice.jobs,
+                    "check_timeout_ms": CHECK_TIMEOUT_MS,
+                    "android": app.pool.info(),
+                    "apk": app.apk.as_ref().map(|f| &f.digest)
+                }),
             )
         }
         "xchplot2-android.apk" if app.apk.is_some() => (DOWNLOAD, &app.apk.as_ref().unwrap().data),
@@ -200,6 +218,15 @@ fn one<'a>(headers: &[httparse::Header<'a>], name: &str) -> Option<&'a str> {
     } else {
         Some(value)
     }
+}
+
+// Browsers omit the default HTTP port from links, Host and Origin.
+pub(super) fn authority(listener: &str) -> &str {
+    listener.strip_suffix(":80").unwrap_or(listener)
+}
+
+fn matches_host(value: Option<&str>, listener: &str) -> bool {
+    value == Some(listener) || value == Some(authority(listener))
 }
 
 fn read(
@@ -249,7 +276,7 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     if !matches!(req.parse(&head[..end]), Ok(httparse::Status::Complete(_)))
-        || one(req.headers, "Host") != Some(host)
+        || !matches_host(one(req.headers, "Host"), host)
         || req
             .headers
             .iter()
@@ -259,12 +286,14 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
     }
     let method = req.method.unwrap_or_default();
     let path = req.path.unwrap_or_default();
-    if method == "POST" && one(req.headers, "Origin") != Some(format!("http://{host}").as_str()) {
+    let origin = one(req.headers, "Origin").and_then(|s| s.strip_prefix("http://"));
+    if method == "POST" && !matches_host(origin, host) {
         return reply(&mut stream, 403, TEXT, b"");
     }
     let Some(route) = path.strip_prefix(&app.prefix) else {
         if local {
-            let operator = one(req.headers, "X-Switchboard") == Some("local");
+            // A tab left open after Ctrl+C must not control a new lab on the same port.
+            let operator = one(req.headers, "X-Switchboard") == Some(app.url.as_str());
             return desk(&mut stream, app, method, path, operator);
         }
         return reply(&mut stream, 404, TEXT, b"");
@@ -296,22 +325,30 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
         Ok(guard) => guard,
         Err(e) => return reply(&mut stream, 409, TEXT, e.as_bytes()),
     };
+    *app.browser.lock().unwrap() = BrowserCheck::Checking(k);
     let elapsed = one(req.headers, "X-Plot-Ms")
         .and_then(|ms| ms.parse::<u32>().ok())
         .filter(|n| *n <= 900000);
     let mut data = vec![0; len];
     data[..used - end].copy_from_slice(&head[end..used]);
     let mut offset = used - end;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(UPLOAD_SECONDS);
     while offset < len {
-        offset += read(&mut stream, app, deadline, &mut data[offset..])?;
+        offset += read(&mut stream, app, deadline, &mut data[offset..]).inspect_err(|_| {
+            *app.browser.lock().unwrap() = BrowserCheck::Failed(
+                "Upload stopped. Check Wi-Fi and keep the tab visible when you retry.".into(),
+            );
+        })?;
     }
     match app.practice.verify(&app.engine, k, &data, elapsed) {
         Ok(done) => {
-            *app.last.lock().unwrap() = done.clone();
+            *app.browser.lock().unwrap() = BrowserCheck::Verified(done.clone());
             send(&mut stream, &done)
         }
-        Err(error) => reply(&mut stream, 422, TEXT, error.as_bytes()),
+        Err(error) => {
+            *app.browser.lock().unwrap() = BrowserCheck::Failed(error.clone());
+            reply(&mut stream, 422, TEXT, error.as_bytes())
+        }
     }
 }
 
@@ -323,13 +360,13 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
     for listener in &listeners {
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     }
-    thread::scope(|scope| {
+    let result = thread::scope(|scope| {
         for listener in &listeners {
             let addr = listener.local_addr().unwrap();
             let operator = addr.ip() == LOCAL;
             for _ in 0..if operator { 3 } else { 4 } {
                 let app = &app;
-                scope.spawn(move || {
+                if let Err(e) = thread::Builder::new().spawn_scoped(scope, move || {
                     while !app.engine.closing() {
                         match listener.accept() {
                             Ok((stream, peer)) if !operator || peer.ip() == LOCAL => {
@@ -350,20 +387,36 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
                             }
                         }
                     }
-                });
+                }) {
+                    // Release any listeners already running before the scope joins them.
+                    app.engine.stop.store(true, Ordering::Relaxed);
+                    return Err(format!("Could not start the phone server. {e}"));
+                }
             }
         }
+        Ok(())
     });
     let task = app.task.lock().unwrap().take();
     if let Some(task) = task {
         let _ = task.join();
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_default_http_port_can_be_omitted() {
+        assert_eq!(authority("192.168.1.20:80"), "192.168.1.20");
+        assert_eq!(authority("127.0.0.1:18447"), "127.0.0.1:18447");
+        assert!(matches_host(Some("127.0.0.1"), "127.0.0.1:80"));
+        assert!(matches_host(Some("127.0.0.1:80"), "127.0.0.1:80"));
+        assert!(!matches_host(Some("127.0.0.1"), "127.0.0.1:18447"));
+        assert!(!matches_host(Some("192.168.1.20"), "127.0.0.1:80"));
+        assert!(!matches_host(None, "127.0.0.1:80"));
+    }
+
     #[test]
     fn duplicate_headers_are_not_authority() {
         let header = httparse::Header {

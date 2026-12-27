@@ -35,6 +35,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Comparator;
 import java.util.Locale;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public final class MainActivity extends Activity implements Worker.Listener {
     private static final int SURFACE = 0xff151e36, BORDER = 0xff303e5c, WIDTH = -1, AUTO = -2;
@@ -49,15 +52,17 @@ public final class MainActivity extends Activity implements Worker.Listener {
     private final TextView[] readings = new TextView[3], names = new TextView[3], health = new TextView[3];
     private Button main, watch, forget, small, large, automatic;
     private Conditions conditions;
+    private ScheduledExecutorService cpuChecks;
     private Network activeNetwork;
     private String directory, broker, identity, workerName, failure;
-    private String linkedAddress, linkedPool = "";
+    private String pendingLink, linkedAddress, linkedPool = "";
     private Worker worker;
     private boolean visible, corrupt;
     private int budget = Conditions.SMALL;
     private int approvedMiB = Conditions.SMALL, approvedThreads = 2;
     private boolean adaptive;
     private long expiry;
+    private long failedTasks, sentAtFailure;
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -79,9 +84,19 @@ public final class MainActivity extends Activity implements Worker.Listener {
     // A scanned link can fill the form. It never replaces a membership,
     // opens a socket, requests approval or starts work.
     private void pairingLink(Intent intent) {
-        if (worker != null || corrupt || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        pendingLink = null;
+        if (corrupt || !Intent.ACTION_VIEW.equals(intent.getAction())) return;
         String link = intent.getDataString();
         if (link == null || link.length() > 128) return;
+        if (worker != null) {
+            // A new scan can arrive while the previous session is stopping.
+            if (worker.stopReason != null) pendingLink = link;
+            return;
+        }
+        applyPairingLink(link);
+    }
+
+    private void applyPairingLink(String link) {
         var match = java.util.regex.Pattern.compile(
             "xchplot2://pair/([0-9.]+:[0-9]{1,5})(?:\\?pool=([0-9a-f]{64}))?").matcher(link);
         if (!match.matches() || validAddress(match.group(1)) == null) {
@@ -102,11 +117,28 @@ public final class MainActivity extends Activity implements Worker.Listener {
     @Override protected void onResume() {
         super.onResume();
         visible = true;
+        // Read the kernel's quota and affinity on a thread with the same
+        // priority as lending. Android can give the UI more CPUs.
+        conditions.cores = -1;
+        var checks = Executors.newSingleThreadScheduledExecutor();
+        cpuChecks = checks;
+        checks.scheduleWithFixedDelay(() -> {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            int cores = Worker.usableCpus();
+            ui.post(() -> {
+                if (cpuChecks != checks || conditions.cores == cores) return;
+                conditions.cores = cores;
+                refresh();
+            });
+        }, 0, 2, TimeUnit.SECONDS);
         refresh();
     }
 
     @Override protected void onPause() {
         visible = false;
+        cpuChecks.shutdownNow();
+        cpuChecks = null;
+        pendingLink = null;
         ui.removeCallbacks(tick);
         if (worker == null) select(Conditions.SMALL, 2, false);
         stop("Stopped when you left the app. Start again when you're ready.");
@@ -366,6 +398,9 @@ public final class MainActivity extends Activity implements Worker.Listener {
                                 Files.delete(file);
                         }
                     }
+                    // A new pool can reuse the same address after a lab restart.
+                    linkedAddress = null;
+                    linkedPool = "";
                     idle(null);
                 } catch (IOException e) { idle("Couldn’t clear the pairing. Clear this app’s storage in Android settings."); }
             }).show();
@@ -459,6 +494,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
         String expectedPool = broker.equals(linkedAddress) ? linkedPool : "";
         worker = new Worker(this, mode, directory, broker, expectedPool, threadLimit(), budget, conditions.available);
         expiry = worker.started + SESSION_MS;
+        failedTasks = sentAtFailure = 0;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         for (View v : new View[]{choices, connect, watch, forget, approval}) v.setVisibility(View.GONE);
         boolean pairing = mode == Worker.Mode.PAIR;
@@ -575,6 +611,12 @@ public final class MainActivity extends Activity implements Worker.Listener {
     @Override public void onProgress(boolean connected, boolean accepting, long active, long encoding,
                                      long members, long chunks, long bytes, long failed) {
         boolean busy = active + encoding > 0;
+        // Worker counters are cumulative. Keep a failure visible until a later delivery.
+        long sent = members + chunks;
+        if (failed != failedTasks) {
+            failedTasks = failed;
+            sentAtFailure = sent;
+        }
         route.update(connected, busy);
         if (!connected) status("CONNECTING", "Waiting for the broker", "Keep this screen open while the phone registers.", AMBER);
         else if (busy) status("WORKING", active > 0 ? "Making a member" : "Encoding chunks",
@@ -582,8 +624,8 @@ public final class MainActivity extends Activity implements Worker.Listener {
                 "A full member can take several minutes. Sent totals update after the transfer finishes." :
                 "This phone is helping the plotter. It sends results directly to the computer.", MINT);
         else if (!accepting) status("WAITING", "On hold", "The pool is connected. Work is paused until resources return.", AMBER);
-        else if (failed != 0) status("CHECK JOB", "A task stopped", "Check the computer for the retry or error. This worker is still connected.", AMBER);
-        else if (members + chunks > 0) status("CONNECTED", "Work delivered", "The computer assembles and checks the file. You can stop lending or wait for another task.", MINT);
+        else if (failed != 0 && sent == sentAtFailure) status("CHECK JOB", "A task stopped", "Check the computer for the retry or error. This worker is still connected.", AMBER);
+        else if (sent > 0) status("CONNECTED", "Work delivered", "More work may arrive. For a test, keep lending until the computer verifies the file.", MINT);
         else status("CONNECTED", "Ready for work", "Start a test on the computer. The broker can now assign this phone work.", MINT);
         metric(0, members == 1 ? "MEMBER" : "MEMBERS", Long.toString(members));
         metric(1, chunks == 1 ? "CHUNK" : "CHUNKS", Long.toString(chunks));
@@ -617,5 +659,8 @@ public final class MainActivity extends Activity implements Worker.Listener {
             else message = error;
         }
         idle(message != null && !message.isEmpty() ? message : null);
+        String link = pendingLink;
+        pendingLink = null;
+        if (link != null && !corrupt) applyPairingLink(link);
     }
 }

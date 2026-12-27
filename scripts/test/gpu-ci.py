@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-from release import archive_runtime, extract_archive, file_sha256
+from release import archive_runtime, check_plot_baseline, extract_archive, file_sha256
 
 MIB = 1 << 20
 TIERS = ("tiny", "pinned", "minimal", "compact", "plain")
@@ -495,6 +495,8 @@ def main():
                 cpu_reference(binary, f"{prefix}cpu-reference", vector, reference, ram_flags, run)
                 summary["stage"] = f"{prefix}cpu-reference-hash"
                 vector["reference_sha256"] = file_sha256(reference)
+                if name in ("baseline", "k22"):
+                    check_plot_baseline(vector["k"], vector["reference_sha256"])
                 if name == "baseline":
                     summary["reference_sha256"] = vector["reference_sha256"]
                 return reference

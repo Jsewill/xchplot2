@@ -83,6 +83,21 @@ if(NOT DEFINED POS2_CHIP_GIT_TAG)
     set(POS2_CHIP_GIT_TAG "077c692b51a32cde748e6a8f1ccefe5354c81fa8")
 endif()
 
+# Both backends use the same compiler and capability probes. A native
+# cross-build with explicit targets does not need a local GPU or driver.
+include(cmake/CudaHostCompiler.cmake)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
+endif()
+if(NOT XCHPLOT2_BACKEND STREQUAL "cuda" OR NOT DEFINED CMAKE_CUDA_ARCHITECTURES
+   OR CMAKE_CUDA_ARCHITECTURES STREQUAL "native")
+    execute_process(
+        COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits
+        OUTPUT_VARIABLE X2_CUDA_CAPABILITIES
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+endif()
+
 if(XCHPLOT2_BACKEND STREQUAL "cuda")
     include(backends/cuda/Build.cmake)
     include(cmake/Install.cmake)
@@ -140,13 +155,6 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 #
 # An explicit -DXCHPLOT2_BUILD_CUDA=ON still fails loudly when nvcc is absent,
 # which is correct: if you asked for CUDA you want to hear that it is missing.
-# Standalone probes feed the same policy used by Cargo's platform probes.
-execute_process(
-    COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits
-    OUTPUT_VARIABLE X2_CUDA_CAPABILITIES
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-
 execute_process(
     COMMAND rocminfo
     OUTPUT_VARIABLE _xchplot2_rocm_out
@@ -185,34 +193,12 @@ foreach(_xchplot2_card IN LISTS _xchplot2_drm_cards)
     endif()
 endforeach()
 
-if(CMAKE_CUDA_COMPILER)
-    set(_xchplot2_nvcc_probe "${CMAKE_CUDA_COMPILER}")
-else()
-    find_program(_xchplot2_nvcc_probe nvcc
-        HINTS "${CUDAToolkit_ROOT}/bin" "$ENV{CUDAToolkit_ROOT}/bin"
-              "$ENV{CUDA_PATH}/bin" "$ENV{CUDA_HOME}/bin" /opt/cuda/bin /usr/local/cuda/bin)
-endif()
-set(X2_HAVE_NVCC FALSE)
-if(_xchplot2_nvcc_probe)
-    execute_process(COMMAND "${_xchplot2_nvcc_probe}" --version
-        RESULT_VARIABLE _x2_nvcc_rc OUTPUT_VARIABLE _x2_nvcc_version ERROR_QUIET)
-    if(_x2_nvcc_rc EQUAL 0)
-        set(X2_HAVE_NVCC TRUE)
-        if(_x2_nvcc_version MATCHES "release ([0-9]+)")
-            set(X2_NVCC_MAJOR "${CMAKE_MATCH_1}")
-        endif()
-    endif()
-endif()
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "$ENV{CUDAARCHS}" STREQUAL "")
-    set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
-endif()
 set(X2_HAVE_AMD ${_xchplot2_have_amd})
 set(X2_HAVE_INTEL ${_xchplot2_have_intel})
 set(X2_AMD_GFX "${_xchplot2_gfx}")
 include(cmake/TargetSelection.cmake)
 set(ACPP_TARGETS "${ACPP_TARGETS}" CACHE STRING "AdaptiveCpp target list" FORCE)
 option(XCHPLOT2_BUILD_CUDA "Compile CUDA-only TUs (CUB sort, __constant__ AES init, bench tests)" ${XCHPLOT2_BUILD_CUDA})
-unset(_xchplot2_nvcc_probe CACHE)
 
 # On dual-toolchain hosts (CUDA Toolkit + ROCm both installed), the SYCL
 # TUs pull in CUDA's <cuda_runtime.h> via CudaHalfShim.hpp AND ROCm's
@@ -237,40 +223,7 @@ endif()
 
 if(XCHPLOT2_BUILD_CUDA)
     include(cmake/CudaArchitectures.cmake)
-
-    # Rolling distros can ship a GCC newer than nvcc supports. Probe the
-    # actual toolkit, then try installed compilers (including the compatible
-    # LLVM installed for AdaptiveCpp). Honor explicit compiler overrides.
-    if(CMAKE_CUDA_COMPILER AND NOT CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL ""
-       AND "$ENV{NVCC_CCBIN}" STREQUAL "")
-        set(_x2_cuda_probe "${CMAKE_BINARY_DIR}/CMakeFiles/xchplot2-cuda-host")
-        file(WRITE "${_x2_cuda_probe}.cu"
-            "#include <type_traits>\n__global__ void k(){}\nint main(){return 0;}\n")
-        execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" -std=c++20
-            -c "${_x2_cuda_probe}.cu" -o "${_x2_cuda_probe}.o"
-            RESULT_VARIABLE _x2_ccbin_rc OUTPUT_QUIET ERROR_QUIET)
-        if(NOT _x2_ccbin_rc EQUAL 0)
-            file(GLOB _x2_ccbins
-                "/usr/bin/g++-[0-9]*" "/usr/bin/clang++-[0-9]*"
-                "/usr/lib/llvm*/bin/clang++" "/usr/lib64/llvm*/bin/clang++"
-                "/opt/llvm*/bin/clang++")
-            list(SORT _x2_ccbins COMPARE NATURAL ORDER DESCENDING)
-            foreach(_x2_ccbin IN LISTS _x2_ccbins)
-                execute_process(COMMAND "${CMAKE_CUDA_COMPILER}" -std=c++20
-                    -ccbin "${_x2_ccbin}" -c "${_x2_cuda_probe}.cu"
-                    -o "${_x2_cuda_probe}.o"
-                    RESULT_VARIABLE _x2_ccbin_rc OUTPUT_QUIET ERROR_QUIET)
-                if(_x2_ccbin_rc EQUAL 0)
-                    set(CMAKE_CUDA_HOST_COMPILER "${_x2_ccbin}"
-                        CACHE FILEPATH "Host compiler accepted by nvcc" FORCE)
-                    message(STATUS "xchplot2: nvcc rejects the default host compiler; using ${_x2_ccbin}")
-                    break()
-                endif()
-            endforeach()
-        endif()
-        file(REMOVE "${_x2_cuda_probe}.cu" "${_x2_cuda_probe}.o")
-    endif()
-
+    xchplot2_select_cuda_host_compiler()
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
@@ -364,14 +317,9 @@ endif()
 #      temporary build directory. Opt out with -DXCHPLOT2_FETCH_ADAPTIVECPP=OFF.
 option(XCHPLOT2_FETCH_ADAPTIVECPP "Fall back to FetchContent if AdaptiveCpp not found" ON)
 
-# HINTS /opt/adaptivecpp matches scripts/install-deps.sh's default install
-# prefix, and ENV ACPP_PREFIX honours users who installed to a custom
-# location with `./scripts/install-deps.sh --acpp-prefix /elsewhere`. Without
-# these, find_package wouldn't search /opt (not a standard CMake path), the
-# user would have to remember to `export CMAKE_PREFIX_PATH=/opt/adaptivecpp`
-# between running install-deps.sh and the build (the script can't set env
-# vars in the parent shell), and FetchContent would fire pointlessly.
-find_package(AdaptiveCpp QUIET HINTS /opt/adaptivecpp ENV ACPP_PREFIX "$ENV{HOME}/.local")
+# Honor CMake's package settings first, then a custom ACPP_PREFIX before
+# the installer and FetchContent defaults.
+find_package(AdaptiveCpp QUIET HINTS "$ENV{ACPP_PREFIX}" /opt/adaptivecpp "$ENV{HOME}/.local")
 if(APPLE)
     set(_xchplot2_metal_setup
         "Build AdaptiveCpp with -DWITH_METAL_BACKEND=ON as described in https://github.com/AdaptiveCpp/AdaptiveCpp/blob/b03d4fff3acab736c444cbdda4b3f7b845ffaa34/doc/install-metal.md and set AdaptiveCpp_DIR to its installed lib/cmake/AdaptiveCpp.")
@@ -504,9 +452,8 @@ if(NOT AdaptiveCpp_FOUND)
                 "  Fedora/RHEL:    sudo dnf install llvm20 llvm20-devel clang20 clang20-devel lld20\n"
                 "  Ubuntu/Debian:  sudo apt install llvm-20 llvm-20-dev clang-20 lld-20 libomp-20-dev\n"
                 "  Arch/CachyOS:   sudo pacman -S base-devel llvm20 llvm20-libs clang20 lld20 openmp\n"
-                "Better: scripts/install-deps.sh installs exactly that set and "
-                "then builds AdaptiveCpp against it at /opt/adaptivecpp, which "
-                "skips this 15-30 min FetchContent build entirely.\n"
+                "See Manual dependencies in ${CMAKE_CURRENT_SOURCE_DIR}/INSTALL.md "
+                "for the complete toolchain, including CPU-only builds.\n"
                 "Override the probe with -DLLVM_DIR=… -DACPP_LLD_PATH=….")
         endif()
 
@@ -570,7 +517,11 @@ if(NOT AdaptiveCpp_FOUND)
                 list(APPEND _x2_acpp_flags "-D${_x2_var}=${${_x2_var}}")
             endif()
         endforeach()
-        if(CUDAToolkit_ROOT)
+        # CUDACXX can contain arguments. The separate AdaptiveCpp build
+        # needs the toolkit found by enable_language(), not the command.
+        if(XCHPLOT2_BUILD_CUDA AND CMAKE_CUDA_COMPILER_TOOLKIT_ROOT)
+            list(APPEND _x2_acpp_flags "-DCUDA_TOOLKIT_ROOT_DIR=${CMAKE_CUDA_COMPILER_TOOLKIT_ROOT}")
+        elseif(CUDAToolkit_ROOT)
             list(APPEND _x2_acpp_flags "-DCUDA_TOOLKIT_ROOT_DIR=${CUDAToolkit_ROOT}")
         elseif(XCHPLOT2_HIP_RUNTIME_H)
             list(APPEND _x2_acpp_flags -DCMAKE_DISABLE_FIND_PACKAGE_CUDA=TRUE)
@@ -937,16 +888,10 @@ target_compile_options(pos2_gpu PRIVATE
     $<$<CONFIG:RelWithDebInfo>:-O2>
     $<$<CONFIG:MinSizeRel>:-Os>)
 
-# The SYCL TUs include CUDA headers (cuda_fp16.h, transitively cuda_runtime.h
-# from the kernel-wrapper headers) on both the CUDA and non-CUDA paths
-# (slice 17 will lift the CUDA-type dependencies out of the public API).
-# On the CUDA build we already have CMAKE_CUDA_COMPILER. On the non-CUDA
-# build we need to locate the CUDA Toolkit headers via find_package
-# (CUDAToolkit) — which does NOT require enable_language(CUDA).
+# SYCL can use CUDA headers when available. CudaHalfShim.hpp supplies the
+# signature types on hosts without the toolkit.
 if(XCHPLOT2_BUILD_CUDA)
-    get_filename_component(_xchplot2_cuda_bin ${CMAKE_CUDA_COMPILER} DIRECTORY)
-    get_filename_component(_xchplot2_cuda_root ${_xchplot2_cuda_bin} DIRECTORY)
-    set(_xchplot2_cuda_include "${_xchplot2_cuda_root}/include")
+    set(_xchplot2_cuda_include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 else()
     find_package(CUDAToolkit QUIET)
     if(CUDAToolkit_INCLUDE_DIRS)
@@ -960,7 +905,7 @@ target_include_directories(pos2_gpu PRIVATE ${_xchplot2_cuda_include})
 
 # Keep native SDK headers out of the SYCL translation units. Both probes are optional.
 target_sources(pos2_gpu PRIVATE src/gpu/NativeGpuMemory.cpp)
-find_path(XCHPLOT2_MEMORY_CUDA_INCLUDE cuda.h HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV CUDA_PATH
+find_path(XCHPLOT2_MEMORY_CUDA_INCLUDE cuda.h HINTS ${_xchplot2_cuda_include} ENV CUDA_PATH
     PATHS /usr/local/cuda /opt/cuda PATH_SUFFIXES include)
 if(XCHPLOT2_MEMORY_CUDA_INCLUDE)
     set_property(SOURCE src/gpu/NativeGpuMemory.cpp APPEND PROPERTY
@@ -1028,6 +973,7 @@ add_library(pos2_gpu_host STATIC
     src/host/GpuPlotter.cpp
     src/host/PlotFileWriterParallel.cpp
     src/host/BatchManifest.cpp
+    src/host/BatchScheduler.cpp
     src/host/BatchPlotter.cpp
     # Pure integer policy, no SYCL/CUDA/device probe — see the header. Kept a
     # separate TU so host_spill_policy_test can link it on its own.
@@ -1156,6 +1102,7 @@ if(XCHPLOT2_BUILD_GROUP_GROW)
     target_link_libraries(xchplot2_grow_host PRIVATE pos2_gpu_host pos2_keygen Threads::Threads)
     if(XCHPLOT2_BUILD_GROUP_POOL)
         target_compile_definitions(xchplot2_grow_host PRIVATE GROW_POOL_NETWORK=1)
+        target_sources(xchplot2_grow_host PRIVATE src/host/ComputeSession.cpp)
         target_link_libraries(xchplot2_grow_host PRIVATE xchplot2_compute_worker_host)
         target_link_libraries(xchplot2_grow_gpu PRIVATE xchplot2_compute_worker_host)
     endif()

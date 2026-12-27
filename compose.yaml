@@ -106,7 +106,7 @@ services:
         ACPP_TARGETS:         "generic"
         WITH_LEVEL_ZERO_BACKEND: "ON"
         XCHPLOT2_BUILD_CUDA:  "OFF"
-        INSTALL_CUDA_HEADERS: "1"
+        INSTALL_CUDA_HEADERS: "0"
     image: xchplot2:intel
     devices:
       - /dev/dri
@@ -124,9 +124,7 @@ services:
         BASE_RUNTIME:         docker.io/ubuntu:24.04
         ACPP_TARGETS:         "omp"
         XCHPLOT2_BUILD_CUDA:  "OFF"
-        # AdaptiveCpp's libkernel/half.hpp includes cuda_fp16.h on every
-        # build path; pull the headers (no libcudart link, just headers).
-        INSTALL_CUDA_HEADERS: "1"
+        INSTALL_CUDA_HEADERS: "0"
     image: xchplot2:cpu
     volumes: *plot-volumes
 

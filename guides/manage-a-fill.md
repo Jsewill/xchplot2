@@ -17,6 +17,7 @@ before changing the job.
 | The terminal closed or the machine restarted | `xchplot2 fill /mnt/farm/disk1` continues the saved job with its keys. |
 | You paused or drained work | [Resume the same scope](#pause-drain-or-resume-work), either the job or a destination. |
 | The fill is still running | `xchplot2 status /mnt/farm/disk1 --tui` opens its dashboard. |
+| Fill is waiting for host RAM | [Free memory and let it retry](troubleshooting.md#space-ram-or-workers-are-unavailable). |
 | You want another machine to help | [Join the pool or check who owns the job](#use-another-machine). |
 | You used `plot` or `batch` | [Use the saved manifest](plot.md#resume-from-a-manifest). |
 
@@ -60,6 +61,11 @@ Check the resulting job with `xchplot2 status /disk/plots`.
 ### Keep completed work when revising limits
 
 Completed plots and started groups retain their identities and reservations.
+If a group was using temporary space when the job stopped, keep its scratch
+drive connected. When adding drives, include the original `--temp-dir` if
+you specify new scratch paths. Keep `--temp-capacity-bytes` large enough
+to finish the saved work. You can lower it once those groups finish.
+
 A combined filename starts with `gplot-` and the plot group ID. For
 example, the ending `-s02-m007-x00024-2026-12-02-19-30.gplot` means
 strength 2, collection 7 and 24 members, published at 19:30 UTC on
@@ -72,6 +78,11 @@ If two files match, the diagnostic names both. Keep the intended original
 in the destination and preserve the other copy elsewhere before resuming.
 Keep a `.gplot` suffix for readers that discover plots by extension.
 
+When you add a drive or raise a limit, xchplot2 checks the new assignments
+against files on every participating drive. If a directory is unreadable,
+restore access and retry. If a group already exists, check which job it
+belongs to. Renaming it won't change its identity.
+
 If a destination fills while testing room for another group, an empty
 `.gplot.partial` can remain. Status and resume exclude that file from the
 pending and published group counts. Withdrawing its reservation releases
@@ -79,8 +90,11 @@ the empty private file.
 Parameter changes start with later groups; resizing replaces only the unstarted
 forecast. File and member targets may be lowered below existing work; that
 stops future allocation while started files keep their original reservations.
-A hard byte cap must still cover committed work and recovery metadata; a
-refusal reports the required allowance. Updates do not delete or move plots.
+A new byte cap must cover existing work and recovery records. Missing groups
+also need room for the replacement and its checkpoint. If the last complete
+disk usage is unknown, xchplot2 keeps the original allowance for that drive.
+To lower it, restore the files or run `fill DIR --repair-only` first.
+Updates do not delete or move plots.
 Different parameter cohorts are assessed together under the current harvester
 budget using their own service costs and shared physical resources. Additional identity
 families may require a higher declared eligible-group limit; changing that
@@ -153,10 +167,10 @@ supported upgrade/export path. Saved sealed/unsealed counts include unstarted
 forecast and do not establish live checkpoint completion. These commands do
 not run another binary automatically or discard unfinished construction.
 
-`fill --cancel-update DIR` cancels waiting policy requests. Local plotting
-controls remain in force until an explicit control changes them. A refused request can be
-replaced by another `fill`; committed revisions cannot be cancelled.
-Use `plan` to review proposed changes without submitting them.
+Use `xchplot2 fill --cancel-update DIR` to cancel waiting changes on the
+available drives. It leaves pauses, drains and applied changes in place.
+If another process is applying a change, check `xchplot2 status DIR` before
+retrying. Check again when disconnected drives return.
 
 ### Start a separate job or replace an unused preview
 
@@ -174,6 +188,9 @@ resources or verification policy.
 Use a directory in the job to identify it. Without `--destination` the
 command affects the whole job. With `--destination` it affects only the
 selected drive. A job-wide resume leaves a drive-specific pause in place.
+Run `xchplot2 plan /disk-a/plots` to see which drives can take work.
+If both the job and a drive are paused, the preview shows both commands
+needed to resume that drive.
 
 | Goal | Command |
 |---|---|
@@ -184,15 +201,21 @@ selected drive. A job-wide resume leaves a drive-specific pause in place.
 
 `resume` reports an active job or starts an idle one with the normal
 execution defaults. To supply backend, workspace or temporary-directory
-options, use `resume --policy-only` to clear the pause without starting
-the job, then run `fill --resume` with those options. You can record policy
-even if a saved scratch disk is offline.
+options for an idle job, use `resume --policy-only` to clear the pause
+and then run `fill --resume` with those options. An active job picks up
+the change at a safe checkpoint. You can record policy even if a saved
+scratch disk is offline.
 
-Available drives honor controls at the next safe checkpoint even while other
-destinations are missing; unavailable destinations show pending intent. Controls use
-a compact causal snapshot, so repeated actions do not fill the policy request
-queue. Concurrent conflicting actions remain restricted until the drives are
-reconnected and an explicit action resolves the affected scope.
+For a paused replot, run `xchplot2 status /disk-a/plots` and follow the
+resume command for the affected job or drive. If you stopped a draining
+replot while it owed a replacement, run `fill` on the saved job to finish
+that work and keep the drain in place.
+
+Available drives apply changes at the next safe checkpoint. Missing drives
+show pending changes. If drives saved conflicting commands, reconnect them
+and run `status`. The stricter command stays in effect. Follow the suggested
+`pause` to keep the affected drive or job paused, then check `status` again.
+You can repeat these commands without filling the policy request queue.
 
 ### Retire a missing or worn drive
 
@@ -221,6 +244,10 @@ reclamation. After reclamation, the retired metadata remains a fixed historical
 record. `resume` never rejoins a detached destination. A fully retired job cannot
 accept new members; plan a separate job for future allocation.
 
+If the only drive online is retired, reconnect a current drive and run
+`fill DIR` on that drive. `status DIR` on the retired drive can help you
+identify the missing destination. Its saved history may be out of date.
+
 Older v8 jobs can detach a missing member only when the retirement records fit
 their existing metadata grant. This preserves every original allocation and
 does not create new independent work or ownership-record allowances. If the
@@ -230,12 +257,20 @@ a separate recovery job. Upgrade before losing a drive when possible.
 
 ### Inspect saved work
 
-`status DIR` reports saved progress without opening plots for writing or
-acquiring construction locks. New jobs use each drive's durable progress record,
-including its observation time and last writer state. `--watch` repeats the
-report. Use `xchplot2 status DIR --inspect` to check which files are
-present now. It also reports the number of missing sealed files and their
-member count.
+`xchplot2 status DIR` shows saved progress and the next action. On large
+farms it groups running and completed drives so you can spot problems.
+The command does not take writer locks or open plots for writing.
+
+| To check | Run |
+|---|---|
+| Which groups are on disk and how many members are missing | `xchplot2 status DIR --inspect` |
+| Each drive’s saved counts, writer and last update in local time | `xchplot2 status DIR --verbose` |
+| Which workers are available now | `xchplot2 status DIR --live` |
+| Progress during a long repair | `xchplot2 status DIR --inspect --watch` |
+
+You can combine these options. During a replot, add `--verbose` for
+individual replacement records. Use `--json` for scripts. With `--watch`
+you get one JSON object per update.
 
 To replace only missing groups from an ordinary saved fill, stop the
 writer and run these commands on the original destination.
@@ -247,16 +282,30 @@ xchplot2 fill DIR --repair-only
 
 The optional preview lists missing members. The repair uses the original
 group identities and membership, then stops even if the drive has room.
+To spread the repairs over a day, add `--pace 1d`. An interrupted repair
+can finish immediately, even if `status --inspect` shows the group as
+pending and counts no missing files. If the unfinished group was **new**
+work, `--repair-only` stops. Use `xchplot2 fill DIR --resume` when you’re
+ready to finish that group and continue the saved fill. It may finish the
+new group early to keep room for the missing groups.
+
 If a drive stays paused, the command can restore other groups and exit
 with code 4. Run `xchplot2 status DIR --inspect` to see what remains.
+If a drive is offline, check the suggested command for each connected
+drive. When the job keeps temporary space separate, you can use
+`xchplot2 fill DIR --repair-only --allow-missing` to repair available
+drives and exit with code 4. If drives may share temporary space,
+reconnect them before starting repairs.
 A normal `xchplot2 fill DIR` also resumes filling the remaining space.
 For a replot, [restore the verified replacements](troubleshooting.md#a-plot-is-missing-or-damaged-on-a-connected-drive).
 
 To wait for backups, run `xchplot2 pause DIR --destination DIR
 --policy-only`. Other active drives keep their existing grants. Once the
-destination writer has stopped, restore the original files, then run
-`xchplot2 resume DIR --destination DIR`. A rebuilt group keeps its original identity and uses its new publication
-time in the filename. Status shows the actual path of each located group.
+destination writer has stopped, restore the original files. Run
+`xchplot2 resume DIR --destination DIR --policy-only` to clear the pause
+without starting new work. A rebuilt group keeps its original identity and
+uses its new publication time in the filename. Status shows the actual path
+of each located group.
 An empty or truncated working file without a checkpoint stays in place when
 you retire a destination. If it occupies the exact path needed to rebuild a
 group, the diagnostic identifies the file to move aside before resuming.
@@ -274,10 +323,16 @@ xchplot2 fill DIR --repair-damaged FILE
 
 The optional preview shows the backup path. **Fill moves the selected
 file out of harvesting** and keeps it in the `.xchplot2` directory on
-that same drive. It needs space for both files. The command also
-restores missing groups, then stops. If interrupted after the move,
-resume with `xchplot2 fill DIR --repair-only`. Check the rebuilt plot
-before deciding what to do with the preserved file.
+that same drive. Allow space for both files and the replacement's recovery
+records. If the file-size limit is too low, raise it for the account
+running `fill` or restore a backup. The command also restores missing
+groups, then stops. If interrupted, check the original path and the backup
+path.
+
+- **Original still in place.** Check that it's the same file. Repeat the
+  `--repair-damaged` command.
+- **Original in the backup directory.** Run `xchplot2 fill DIR --repair-only`.
+  Check the rebuilt plot before deciding what to do with the preserved file.
 
 The header, memo and member count must match the saved assignment.
 If the file can't be identified, the drive lacks a private backup
@@ -391,6 +446,11 @@ first group was published. New shared reservations and policy changes
 still require all remaining members and respect retained retirement obligations.
 Legacy jobs retain their stricter recovery limits.
 A mountpoint containing a different native directory is treated as unavailable.
+If a drive is connected but a folder cannot be read, restore access to
+the path shown. A plain `fill DIR` can wait for it when another member
+of the job is available. If no member is readable at startup, restore
+access to at least one and run the same command again. An explicit
+`fill DIR --resume` checks all required drives unless you add `--allow-missing`.
 Jobs that may have outstanding shared scratch grants require every original
 writer to be available or durably retired before admitting fresh construction.
 Available recorded transactions can finish within their saved grants. Enabling
@@ -401,10 +461,19 @@ the coordinator stopped and all required destinations available.
 
 If a drive appears at another path, supply the new path or discover it with
 `--discover-drives`. Matching persistent directory identity lets the job use
-that path without rewriting its saved policy. A running `fill` also rescans its
-requested discovery roots for missing members and reconnects matching identities.
+that path without rewriting its saved policy. A running `fill` watches the
+saved mount points and any requested discovery roots. Drives can return
+one at a time, even if their mount points have changed places.
+If two drives exchange mount points, check `status DIR --inspect` before
+pausing or draining one. Use its current path with `--destination`.
+If a path names both an offline member and a drive that moved there,
+give the drives distinct mount points first. A new saved preview uses
+the paths shown by `plan`.
+
 A copied directory has a different identity and needs explicit relocation.
 Drain a destination before copying it so its started files can finish.
+Check `xchplot2 status DIR` for pending changes. Let them finish or use
+`xchplot2 fill DIR --cancel-update` before copying.
 On Windows, preserve file ownership and permissions when copying the job
 directory with `robocopy OLD NEW /E /COPY:DATSO`.
 Unfinished construction still requires its original files and scratch
@@ -417,5 +486,11 @@ existing member or `--manifest FILE` can locate the job. Keep the owning
 account's protected records available when moving a farm with a public locator.
 All members must be available after applying the relocation. Replacement
 outputs are audited before the new location is saved.
+
+If a queued update is holding up an interrupted move, reconnect all the
+drives at their intended destinations. Check the update with `status DIR`.
+To drop it, run `fill DIR --cancel-update` and then `fill DIR --resume`.
+You can request the change again once the move finishes. Keep the saved
+plans in place throughout recovery.
 
 [Command reference](../REFERENCE.md)

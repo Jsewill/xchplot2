@@ -90,7 +90,8 @@ before comparing it to a fill.
 | **Local link needed** | Check the Wi-Fi network and broker address. The test app waits while a VPN is active. Use a trusted direct connection when available. Existing pairing survives a network change. |
 | The download or pairing times out | Check the computer’s LAN address, Wi-Fi client isolation and any VPN. Allow incoming TCP from the phone on the printed ports. The page normally uses 18447 and the temporary broker uses 18449. |
 | The phone connects but no results arrive | Check that the computer can connect back to the phone on TCP 18445. The pool needs a two-way connection. Keep one phone lending and the screen open. |
-| A previous session worked | If the pool IDs match, reconnect and tap **Start lending**. If you forgot the pool or the lab restarted with a new ID, pair again, then pass a small check before k28. |
+| **Test pool unavailable** on the computer | Wait for the page to reconnect. **Cancel check** still stops a running test. If a request reappears, match the request and pool IDs again before approving. |
+| A previous session worked | Reload the computer’s page after a restart. If the pool ID, broker address and port still match, tap **Start lending**. If any changed, tap **Forget this pool**, scan the new QR code and pair again. For a new test pool, pass a small check before k28. |
 | **Start lending** is dimmed | Read **Before you lend**. Check that **Power** says **Plugged in**. A charge limit is fine. The app shows the free RAM needed for the selected allowance. Close other apps or use 512 MiB for k18 and k22. |
 | Lending pauses | Connect power, choose unmetered Wi-Fi, let the phone cool or free memory. Select 512 MiB. Tap **Start lending** when conditions improve. |
 | Android closed the app | Reopen it and check the memory message. If Android reported an app limit, stick with 512 MiB or **Watch pool**. Free system RAM alone cannot raise a per-app limit. |
@@ -107,7 +108,13 @@ It needs no shared storage permission and saves no plot files on the phone.
 
 ## Start the test pool
 
-Use the [current desktop source build](../../INSTALL.md#build-from-source).
+Host the test pool on **Linux or Windows** with the
+[current desktop source build](../../INSTALL.md#build-from-source).
+On Apple Silicon, use [an existing pool](#use-an-existing-pool) or
+[try browser practice](../../guides/phone.md#try-it-on-iphone-or-android).
+
+If you installed native CUDA with Cargo or CMake, use `xchplot2-cuda`
+in place of `xchplot2` in these examples.
 Run `xchplot2 phone` if you already installed the app.
 To offer a [locally built APK](#build-the-apk) from the same page, run
 this instead.
@@ -159,8 +166,9 @@ and `adb forward tcp:18445 tcp:18445`, then enter `127.0.0.1:18449`.
 The test app also works with [an existing broker](../../guides/compute.md#set-enrollment-policy)
 on the same LAN. Scan the code from `xchplot2 phone --broker IP:PORT`
 using the broker's private IPv4 address, or enter its address and port
-(usually 18444) directly in the app. The phone
-requires at least manual approval, even when the broker is open.
+(usually 18444) directly in the app. A [running fill](../../guides/phone.md#help-a-running-fill)
+can use a different port each time. The phone requires at least manual
+approval, even when the broker is open.
 For a code-protected pool enter the phone’s one-time code on the broker.
 Invitation files are unsupported. Restrict testing to a pool you control.
 

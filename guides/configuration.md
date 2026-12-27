@@ -18,6 +18,9 @@ addresses such as `/mnt/plots` and `[::1]:18444` work unquoted.
 Inside quotes, use `\\` for a backslash and `\"` for a double quote.
 Arrays, nested tables, and multiline strings are unsupported.
 
+Save configuration and argument files as UTF-8. A leading byte order mark
+is optional.
+
 Use long option names without `--`. Keys before the first section apply
 to every command. Entries in `[defaults]` override those keys. A command
 section such as `[plot]`, `[fill]`, or `[bench]` overrides the defaults.
@@ -32,6 +35,14 @@ section names, option names, and option values throughout the file before
 starting a job. It checks paths, available resources, and options that depend
 on one another when it runs the selected command.
 
+For example, `--quiet` overrides saved verbose output, `-c ADDRESS` replaces
+a saved pool key or puzzle hash, and `--compute off` skips saved broker
+connections for this run. If your config also sets `compute-local = "off"`,
+use `--compute off --compute-local on` to run locally just this once.
+Choose one pool identity on the command line.
+For a new farm job, pass `--temp-dir DIR` once per scratch drive to replace
+the configured scratch locations.
+
 For a dedicated drive, `collection-set = "bay7"` in `[plot]` reuses the
 [same group ID](plot.md#coordinate-separate-plot-runs) on every run.
 If you plot for several drives, pass `--collection-set NAME` per run so
@@ -40,6 +51,54 @@ each drive has its own set.
 Farm inspection and control commands apply the defaults their mode accepts.
 For example, `plan --metadata-only` and `plan --assess-jobs` read the saved
 harvester profile even when `[plan]` sets `harvester` for new plans.
+
+### Choose a different destination
+
+**On the 0.17.0 archive**, a command-line path can add to configured
+destinations. Remove unwanted path lists and drive searches from the
+configuration you use for the job. Preview the same command with
+`fill --plan-only` and check the selected drives.
+
+In the current source build, an explicit directory, drive search, path list or saved job replaces the
+configured selection. For example, if `[fill]` sets `paths-from = "farm.txt"`,
+`xchplot2 fill --plan-only /disk-a/plots` previews just the selection under
+`/disk-a/plots`. To include both, pass `--paths-from farm.txt` on that command
+too. Within the file, the most specific section that selects destinations
+wins. A saved job still includes all its recorded drives.
+
+For controls such as `pause`, the first `--destination` replaces configured
+drive choices. Repeat it to select several drives. The same rule applies to
+`--replot-source-root`. A fresh replot includes the
+[harvester inventory](replot.md#choose-which-drives-can-supply-old-plots)
+even when you name a destination.
+
+`exclude-destination` stays in effect when you name a drive or use
+`--from-plan`. Both `resume` and `retire` can restart an idle job, so they
+also honor exclusions in `[fill]`. If a saved job needs a protected location, check the path
+in the message and [review the exclusions](replot.md#choose-which-drives-can-supply-old-plots)
+before continuing.
+
+To preview by default, set `plan-only = true` in `[fill]`. Review the
+selected drives before running the printed **Next** command. It includes
+`--no-plan-only` to start plotting. If you type `fill --from-plan FILE`
+yourself, the preview default still applies.
+
+### Work on an existing job
+
+In the current source build, you can leave your defaults for new jobs in
+place. A saved plan supplies its own action. Use `fill --resume DIR` to
+require a saved job, even if your usual command starts a new replot.
+To restore missing groups without adding more, run `fill --repair-only DIR`
+on an ordinary fill. Repairs and drive changes skip automatic farm discovery
+and a configured `replot = true`. Opening a plan or running a repair also
+skips the configured `save-plan` path.
+
+Saved migrations still have to meet your source limits, exclusions,
+confirmation and proof settings. In `[fill]`, either
+`replot-delete-ahead = "off"` or `replot-objective = "continuity"`
+stops a job that permits early deletion. This applies to `resume` too.
+Inspect the job with `xchplot2 status DIR` or
+`xchplot2 status --from-plan FILE` before [resuming a replot](replot.md#resume-a-replot).
 
 Supply `--harvester-log DIR FILE` and `--relocate OLD NEW` on the command line
 or in an argument file. Each requires two paths, and each configuration entry
@@ -63,7 +122,7 @@ Choose the task you want to run.
 
 | Goal | Command |
 |---|---|
-| Override the benchmark queue size to three plots per worker | `xchplot2 bench --config plotter.toml -o /scratch --num 3` |
+| Size the benchmark queue for three measured plots per worker plus warmup | `xchplot2 bench --config plotter.toml -o /scratch --num 3` |
 | Create ten files in `/mnt/plots` using [your plotting keys](../README.md#quick-start) | `xchplot2 plot --config plotter.toml -f FARMER_KEY -c POOL_ADDRESS` |
 
 ## Argument files
@@ -93,7 +152,7 @@ command exits before starting work. Inside the file, `#` starts a comment;
 shell quoting, variable expansion, and nested argument files are unsupported.
 Use the configuration file or directly quoted CLI arguments for paths with
 spaces. For `plan` and `fill` destination lists, use
-[`--paths-from` or `--paths0-from`](fill.md#group-construction-on-your-filesystem).
+[`--paths-from` or `--paths0-from`](fill.md#read-many-paths-from-a-file-or-stdin).
 Pass `--config` directly on the command line, not inside an argument file.
 
 ## Shell completions
@@ -156,9 +215,10 @@ replace `POS2GPU_MAX_VRAM_MB=4096` with `--max-vram 4096M`.
 | `--recursive` | On `verify`, [check a directory](check-a-plot.md#check-a-directory) and its subdirectories. Off by default. | — |
 | `--incremental DIR` | On `verify --recursive`, keep checks and a member inventory in a private directory. Off by default. | — |
 | `--idle-only` | On `verify --recursive`, [wait for idle hardware](check-a-plot.md#check-plots-while-the-machine-is-idle). Off by default. | — |
+| `--progress`, `--no-progress` | Show or hide progress on standard error during plotting, benchmarks or verification. By default, long checks report progress on a terminal unless quiet. | — |
 | `--live` | On `doctor`, [check the harvester and broker](troubleshooting.md#check-this-machine) when configured. Off by default. | — |
 | `--max-vram SIZE` | Limit local GPU memory admission. Zero uses measured headroom. | `POS2GPU_MAX_VRAM_MB` |
-| `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Default 128 MiB. | `POS2GPU_VRAM_MARGIN_MB` |
+| `--vram-margin SIZE` | Reserve headroom above the modeled GPU peak. Defaults to 128 MiB for SYCL and 256 MiB for native CUDA. | `POS2GPU_VRAM_MARGIN_MB` |
 | `--phase-timing on\|off` | Print stage times. Each completed ordinary plot reports compression, buffered writing, stdio flush, file sync, close and publication including directory durability. Group jobs report controller, I/O and durable publication times. Timing can affect overlap. | `POS2GPU_PHASE_TIMING` |
 | `--gpu-trace on\|off` | Trace GPU allocations and kernel diagnostics on the machine running the command. The SYCL build reports each Pool and streaming stage as it starts and checks for device errors at stage boundaries. This can affect timings. | `POS2GPU_STREAMING_STATS`, `POS2GPU_POOL_DEBUG` and kernel debug settings |
 | `--check-vram on\|off` | Warn by default when sampled dedicated GPU memory use exceeds the modeled budget. Set to `on` to make the check fatal. | `POS2GPU_ASSERT_VRAM` |

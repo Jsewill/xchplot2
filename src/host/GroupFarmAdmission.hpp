@@ -3,13 +3,42 @@
 #pragma once
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFarmAdapters.hpp"
+#include "host/GroupFarming.hpp"
 #include "host/GroupPlotterLimits.hpp"
+#include "host/HostMemory.hpp"
 #include <cmath>
 #include <iostream>
 #include <thread>
 
 namespace group_grow::controller
 {
+// Record only live pressure on work that already fits the configured budget.
+// Of several blocked destinations, any one with enough headroom can progress.
+struct HostMemoryNeed
+{
+    uint64_t growth = 0, available = 0;
+    bool fits(uint64_t bytes, std::optional<uint64_t> free)
+    {
+        if (!free || bytes <= *free) return true;
+        if (!growth || bytes - *free < growth - available) *this = {bytes, *free};
+        return false;
+    }
+    void consider(HostMemoryNeed const& other) { fits(other.growth, other.available); }
+};
+
+class HostMemoryPressure : public FarmingResourceError
+{
+public:
+    static constexpr std::string_view condition = "There is too little free host RAM for the next plotting step.";
+    static constexpr std::string_view next = "Free host RAM or let competing work finish. Fill retries for up to five minutes.";
+    HostMemoryNeed const need;
+    explicit HostMemoryPressure(HostMemoryNeed observed) :
+        FarmingResourceError("The next plotting step needs " + farming_size(observed.growth) +
+            " of free host RAM. " + farming_size(observed.available) + " is available. Free at least " +
+            farming_size(observed.growth - observed.available) + " or wait for competing work to finish.", true),
+        need(observed) {}
+};
+
 class FarmAdmission
 {
     using Clock = std::chrono::steady_clock;
@@ -21,6 +50,7 @@ class FarmAdmission
     std::string notice_;
     uint64_t countdown_ = 0;
     bool paced_ = false;
+    Clock::duration memory_waited_{};
 
     static void print_notice(Arguments const& args, std::string const& message)
     {
@@ -86,14 +116,15 @@ public:
         auto const utc = Seconds(std::chrono::system_clock::now().time_since_epoch()).count();
         return schedule_.delay(now, utc, timed ? remaining() : 0, window_ - Seconds(now - observed_).count());
     }
-    void admitted(Arguments const& args, uint64_t group, uint64_t members, long double bytes)
+    void admitted(Arguments const& args, FillGroup group, uint64_t members, long double bytes)
     {
         if (!active(args)) return;
         paced_ = true;
         schedule_.admit(Clock::now(), group, members, bytes);
     }
-    void published(uint64_t group, uint64_t members, uint64_t bytes)
+    void published(FillGroup group, uint64_t members, uint64_t bytes, bool new_output = true)
     {
+        if (new_output) memory_waited_ = {};
         schedule_.published(group, members, bytes);
     }
     // Recheck controls, cancellation and changing resources even on long waits.
@@ -102,6 +133,45 @@ public:
         return std::chrono::milliseconds(int(std::clamp(std::ceil(delay * 1000), 1.L, 500.L)));
     }
     bool waiting() const { return countdown_ != 0; }
+    // Retrying releases the old workspace. Free RAM alone can therefore look
+    // sufficient on every retry. Bound total waiting until a group is published.
+    template<class Poll>
+    void wait_for_memory(Arguments const& args, HostMemoryPressure const& pressure, Poll poll)
+    {
+        constexpr auto limit = std::chrono::minutes(5);
+        auto exhausted = [](HostMemoryPressure const& shortage) {
+            return FarmingResourceError("Still short of RAM after five minutes of waiting. " +
+                std::string(shortage.what()) + " Resume the saved job with fill.", true);
+        };
+        if (memory_waited_ >= limit) throw exhausted(pressure);
+        bool const first = !memory_waited_.count();
+        if (first)
+            print_notice(args, std::string(pressure.what()) + " Retrying for up to five minutes. Ctrl-C stops safely.");
+        paced_ = true;
+        countdown_ = 0;
+        auto const start = Clock::now();
+        auto const deadline = start + (limit - memory_waited_);
+        auto const retry = start + std::chrono::seconds(first ? 1 : 5);
+        auto available = pressure.need.available;
+        while (Clock::now() < deadline && poll())
+        {
+            if (args.dashboard_job)
+                args.dashboard_job->pacing("Waiting for host RAM   " + farming_size(pressure.need.growth) + " needed, " +
+                    farming_size(available) + " free", DashboardJob::Wait::memory);
+            std::this_thread::sleep_for(poll_interval(0.5L));
+            // Keep drive and control polling live without repeatedly opening
+            // the job, starting workers or printing the same plan.
+            auto const memory = profile_detail::memory_bound();
+            if (memory.observed) available = memory.available;
+            if (Clock::now() >= retry && (!memory.observed || available >= pressure.need.growth)) break;
+        }
+        memory_waited_ += Clock::now() - start;
+        if (args.dashboard_job) args.dashboard_job->pacing({});
+        // A fresh admission still has a chance if the last sample was
+        // sufficient. Otherwise keep the saved job closed at the deadline.
+        if (memory_waited_ >= limit && available < pressure.need.growth && poll())
+            throw exhausted(HostMemoryPressure({pressure.need.growth, available}));
+    }
     // Call only after draining construction. Do not sleep in a disk permit,
     // GPU operation or worker lease. Polling keeps normal job controls live.
     template<class Poll>
@@ -124,7 +194,7 @@ public:
             {
                 auto const seconds = uint64_t(delay.count());
                 auto const message = std::string("Daily scratch limit   Retrying in ") + dashboard_clock(seconds);
-                if (args.dashboard_job) args.dashboard_job->pacing(message, true);
+                if (args.dashboard_job) args.dashboard_job->pacing(message, DashboardJob::Wait::scratch);
                 if (!announced) print_notice(args, message + ". Ctrl-C stops safely. Resume on this account to keep the daily limit.");
                 announced = true;
                 last = delay;

@@ -391,8 +391,49 @@ inline void offline_grant_return(fs::path const& parent, bool restart)
     }
     catch (...) { stop(); throw; }
 }
+inline void grant_family_limits()
+{
+    FarmingState state; state.version = 9; state.capacity_fill = state.fixed_extent = true;
+    state.config.k = state.identity_k = 18; state.config.group_members_override = 1;
+    state.directories.resize(16);
+    std::vector<std::vector<uint16_t>> full(state.directories.size(), std::vector<uint16_t>(256, 1));
+    uint64_t retained = state.directories.size() * sizeof(std::vector<uint16_t>);
+    for (size_t lane = 0; lane < state.directories.size(); ++lane)
+    {
+        auto& directory = state.directories[lane];
+        directory.capacity_bytes = directory.storage.capacity_bytes = 1ull << 30;
+        directory.storage.resource = directory.resource = lane;
+        directory.extents = full[lane];
+        if (!lane) directory.extents.pop_back();
+        directory.layout = farming_detail::candidate(state.config, directory.storage, directory.extents.size(), 256, 0, 1);
+        directory.layout.schedule = lane;
+        retained += (directory.extents.size() + 1) * sizeof(uint16_t) * 2;
+    }
+    initialize_farming_grants(state);
+    // Leave just enough room to assess the last slot on the first disk.
+    // Trying a second family on any other disk would exceed this grant.
+    auto const expected = farming_assess_state(state, full, 64ull << 20);
+    auto const admitted = expand_farming_grants(state, retained + expected.planning_memory_bytes);
+    check(admitted.feasible && admitted.response_bound_seconds == expected.response_bound_seconds &&
+        std::all_of(state.directories.begin(), state.directories.end(), [&](auto const& directory)
+        { return directory.grant_extents == full.front(); }), "a full family blocked a peer's last available slot");
+
+    // A new cohort starts its own collection schedule after the saved files.
+    auto& revised = state.directories.back();
+    revised.cohorts.push_back(farming_cohort(state, revised, 0));
+    revised.layout_first = revised.policy_files = revised.extents.size();
+    revised.layout = farming_detail::candidate(state.config, revised.storage, 1, 2, 0, 1);
+    revised.layout.schedule = state.directories.size();
+    revised.extents.push_back(1);
+    state.config.max_eligible_families_per_resource = 2;
+    initialize_farming_grants(state);
+    auto const extended = expand_farming_grants(state, 64ull << 20);
+    check(extended.feasible && revised.grant_extents.size() == revised.extents.size() + 1 &&
+        extended.max_eligible_families_per_resource == 2, "earlier files consumed the next cohort's collection slots");
+}
 inline void run(fs::path const& parent)
 {
+    grant_family_limits();
     auto const root = parent / "farming-membership"; fs::create_directory(root);
     auto state = group_farm_progress_test::fixture(root); state.version = 9;
     for (auto& directory : state.directories) directory.layout.families = 1;

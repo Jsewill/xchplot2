@@ -4,6 +4,7 @@
 #include "compute_pool_fixture.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeThreads.hpp"
+#include "../xchplot2/compute_broker_dashboard.hpp"
 #ifdef _WIN32
 #include <process.h>
 #endif
@@ -2432,10 +2433,16 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         require(!local.local_compute && !local.automatic_compute && !local.pool_offer_ram,
             "an unenrolled job with automatic RAM changed its ordinary generation path");
         pos2gpu::set_group_compute_setting(local, "--offer-ram", std::to_string(args.pool_offer_ram));
+        auto split = local;
+        split.local_devices = args.local_devices;
+        pos2gpu::prepare_group_compute(split); pos2gpu::configure_group_compute(split);
+        require(split.local_compute && !split.automatic_compute && split.pool_broker.empty() &&
+            split.pool_offer_ram == args.pool_offer_ram && split.max_ram + split.pool_offer_ram == args.max_ram,
+            "separate local producers lost their shared partition inside the job's RAM limit");
+        local.backend = "cpu"; local.backend_set = true;
         pos2gpu::prepare_group_compute(local); pos2gpu::configure_group_compute(local);
-        require(local.local_compute && !local.automatic_compute && local.pool_broker.empty() && !local.automatic_devices.empty() &&
-            local.pool_offer_ram == args.pool_offer_ram && local.max_ram + local.pool_offer_ram == args.max_ram,
-            "unenrolled plotting did not enforce its generation ceiling inside the combined RAM limit");
+        require(!has_compute(local) && !local.automatic_compute && local.pool_offer_ram_limit == args.pool_offer_ram &&
+            local.max_ram == args.max_ram, "one CPU needs its generation ceiling but no transport partition");
         local.target = scratch.path / "capped.gplot";
         auto capped = std::make_unique<Backend>();
         capped->test_local_resources = local_resources;
@@ -2464,6 +2471,27 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     Backend native_backend; native_backend.cpu_scheduler = std::make_shared<CodecScheduler>(unsigned(native.workers));
     require(!has_compute(native) && native.plotting_worker_identity && native_backend.cpu_threads(native) == defaults.cpus,
         "a native fill lost its enrolled identity or exceeded the generation CPU ceiling");
+    {
+        auto node = args;
+        node.directory_farm = true; node.max_ram = 160ULL << 20; node.workers = 4;
+        node.devices = "cpu1"; node.local_device_backend = "cpu";
+        node.local_devices = {{pos2gpu::cpu_device_id(1), "auto", {2, 3}}};
+        auto attached = node;
+        auto batch = node; batch.directory_farm = false; batch.command = "plot";
+        pos2gpu::prepare_group_compute(batch, false);
+        require(batch.local_compute && batch.plotting_worker_identity && batch.generation_devices().size() == 1,
+            "a grouped plot dropped its enrolled worker reservation");
+        pos2gpu::prepare_group_compute(node, false);
+        require(!has_compute(node) && node.max_ram == 160ULL << 20 && node.plotting_worker_identity &&
+            node.native_cpu_affinity() == std::vector<int>({2, 3}) && native_backend.cpu_threads(node) == defaults.cpus,
+            "direct NUMA generation lost its CPU selection or deducted an unused worker partition");
+        attached.max_ram = total;
+        pos2gpu::prepare_group_compute(attached);
+        require(attached.automatic_compute && attached.local_compute && attached.generation_devices().size() == 1 &&
+            attached.generation_devices().front().cpu_affinity == std::vector<int>({2, 3}) &&
+            attached.pool_offer_cpus == defaults.cpus && attached.pool_offer_ram <= defaults.host_bytes,
+            "attaching a pool changed the selected NUMA node or its saved limits");
+    }
     auto capped = [&](uint64_t ram)
     {
         auto options = args;
@@ -2486,9 +2514,10 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
         "mixed owner, codec, session and private device grants exceed the combined cap");
     auto session = std::make_unique<pos2gpu::ComputeSession>(args);
     auto const pools = session->dashboard_pools();
+    auto address = pool::parse_endpoint(args.pool_broker); address.server_name = owner.server_name;
     require(pools.size() == 1 && pools[0].id == owner.pool_id && pools[0].name == owner.name &&
-        !pools[0].advertised && pools[0].endpoint.empty() && pools[0].pairing == false,
-        "a job with discovery disabled invented a remote address or an enrollment listener");
+        !pools[0].advertised && pools[0].endpoint == "HOST:" + std::to_string(address.port) && pools[0].pairing == false,
+        "a job with discovery disabled lost the broker port or invented a remote address or pairing listener");
     Backend mixed; mixed.cpu_scheduler = std::make_shared<CodecScheduler>(1);
     mixed.test_local_resources = local_resources;
     mixed.configure_network(args);
@@ -2510,7 +2539,6 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     bool fenced = false;
     try { (void)WorkerService::reserve_identity(args.pool_cert); } catch (WorkerAlreadyRunning const&) { fenced = true; }
     require(fenced, "a separate local worker could also take the selected devices' partition");
-    auto address = pool::parse_endpoint(args.pool_broker); address.server_name = owner.server_name;
     pool::BrokerClient broker(address, owner.tls);
     bool verify_private = true;
     auto receive_member = [&](std::chrono::steady_clock::time_point remote_start_by, WorkerCancellation cancel = {})
@@ -2724,6 +2752,22 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     } while (std::chrono::steady_clock::now() < observed_until);
     require(Backend::spare_fresh_worker(advertised, ids.size()) && !Backend::spare_fresh_worker(advertised, advertised.batch + 1),
         "multi-writer probe missed spare capacity or assumed an unsupported full width");
+    {
+        auto combined = advertised;
+        auto roster = std::make_shared<pool::GenerationRoster>(*advertised.roster);
+        roster->routes.resize(2);
+        roster->routes[0].cpu_slots = roster->routes[0].gpu_slots = 1;
+        roster->routes[1].cpu_slots = 1;
+        roster->routes[1].gpu_slots = 0;
+        combined.roster = roster;
+        combined.slots = 3;
+        combined.availability.admission->available_slots = 2;
+        require(!Backend::spare_fresh_worker(combined, ids.size()), "both free slots could belong to one mixed worker");
+        combined.availability.admission->available_slots = 3;
+        require(Backend::spare_fresh_worker(combined, ids.size()), "a second free worker went unused");
+        combined.slots = combined.availability.admission->available_slots = 2;
+        require(Backend::spare_fresh_worker(combined, ids.size()), "mutually exclusive CPU and GPU slots were added together");
+    }
     advertised.availability.admission->available_slots = 1;
     require(Backend::available_fresh_worker(advertised, ids.size()) && !Backend::spare_fresh_worker(advertised, ids.size()),
         "a single free grant was confused with spare capacity for a cold probe");
@@ -2768,6 +2812,17 @@ void private_local_delegation(std::optional<fs::path> retained = {}, bool with_w
     require(mixed_client->stats().local_tasks == local_before_loss + 1, "departure of a worker stopped private generation");
     session.reset(); generate();
     require(mixed_client->stats().local_tasks == local_before_loss + 2, "a broker outage stopped an admitted private device");
+
+    // A missing sharing interface leaves the dashboard without an announcement.
+    auto saved = pool::load_pool(owner.directory);
+    require(bool(saved), "missing mixed owner enrollment");
+    defaults.discovery = true; defaults.interfaces = {"xch-missing"}; defaults.broker_policy = pool::PairingPolicy::Invite;
+    pool::configure_pool(*saved, defaults);
+    auto unadvertised = args; unadvertised.pool_broker = "auto";
+    pos2gpu::ComputeSession private_broker(unadvertised);
+    auto const closed = private_broker.dashboard_pools();
+    require(closed.size() == 1 && !closed[0].advertised && closed[0].policy == "invite" && closed[0].pairing == false,
+        "an unadvertised invitation-only broker offered pairing");
 }
 
 #if defined(__linux__) || defined(_WIN32)
@@ -2817,6 +2872,10 @@ void dashboard_filter_activity(DashboardFeed& feed, std::string const& job, Farm
     using grow_controller_test::dashboard_lookup;
     auto const now = std::chrono::steady_clock::now();
     DashboardFrame frame; frame.title = "Harvester activity";
+    require(dashboard_farm_estimate(1.25L) == "1.25 s" && dashboard_farm_estimate(-1) == "Unknown" &&
+        dashboard_farm_estimate(std::ldexp(1.0L, 65) / 1e9L) == "Unknown" &&
+        dashboard_farm_estimate(std::numeric_limits<long double>::quiet_NaN()) == "Unknown",
+        "farm duration outside the nanosecond range produced a misleading estimate");
     FarmingServiceWindow w;
     w.filtered_plots = 2; w.filter_expires = now + 4s;
     w.forecast_plots = 3; w.forecast_point = 11; w.forecast_in_ms = 1800; w.forecast_expires = now + 3s;
@@ -2909,9 +2968,12 @@ void dashboard_many_lookups(DashboardFeed& feed, std::string const& job, Farming
         attached->omitted_farm_observations == scopes.size() - attached->farm_observations.size() &&
         attached->rows[Frame::farm].size() > 231 && attached->rows[Frame::farm][231].value == "harvester-230.log" &&
         attached->rows[Frame::farm][231].detail == frame.rows[Frame::farm][231].detail &&
-        std::none_of(attached->farm_observations.begin(), attached->farm_observations.end(),
-            [](auto const& o) { return o.fallback_row == 231; }),
-        "a full live attachment hid the late harvester's text fallback or reported the wrong source count");
+        std::any_of(attached->farm_observations.begin(), attached->farm_observations.end(),
+            [](auto const& o) { return o.fallback_row == 231 && o.source == "harvester-230.log" && o.window.missed_deadline == 1; }),
+        "a full live attachment lost an overrun, its text fallback or the omitted source count");
+    auto const issues = dashboard_actions(*attached);
+    require(issues.size() == 2 && issues.front().value == "harvester-230.log   Over deadline" &&
+        issues.back().value == "Partial snapshot", "quiet sources hid the late reader from Actions");
 }
 int dashboard_reader(char** argv)
 {
@@ -3101,10 +3163,15 @@ void dashboard_resource_history()
     Frame web;
     web.member_limit_progress.emplace(2, 10);
     web.resource_history = {slow, {Kind::gpu_activity, "<gpu> & screen", 100, {{50000, {}}}}};
+    web.add(Frame::overview, "Run details");
+    web.panels[0].heading = "Compute";
+    web.panels[0].rows[0] = {"Eligible worker", "Barn <CPU>"};
+    web.latest_output = "drive & folder/group.gplot";
     web.add(Frame::workers, "<worker>", "farm & operator");
     web.add_destination({"</th><script>", "offline"});
-    web.add_destination({"Drive B", "paused"});
-    web.add_destination({"Drive C", "active"});
+    web.add_destination({"Drive B", "paused", false, 1, 2, {}, {}, 2, 4});
+    web.add_destination({"Drive C", "running", true, 0, 0, 0, 0, 1, 2});
+    web.add_destination({"Drive \"D\"", "planned", false, {}, {}, {}, {}, 1, 2});
     web.add(Frame::decisions, "Drive B", "The scheduler checks again automatically.", Frame::Section::waiting);
     web.add(Frame::stages, "Past failure", "Already resolved");
     auto const actions = dashboard_actions(web);
@@ -3116,15 +3183,49 @@ void dashboard_resource_history()
         "another warning obscured the current wait or a drive warning disappeared");
     web.state.clear();
     auto html = DashboardWeb::render(web);
-    require(html.find("href=\"#drive-2\"") != html.npos && html.find("id=\"drive-2\"") != html.npos &&
+    auto const& path = web.ledger[1].path;
+    auto const target = "drive-" + file_io::identity_hex({reinterpret_cast<uint8_t const*>(path.data()), path.size()});
+    require(html.find("href=\"#" + target + "\" aria-label=\"Drive 2, Drive B, Paused\"") != html.npos &&
+        html.find("id=\"" + target + "\" tabindex=\"-1\"><th scope=\"row\">2 · Drive B</th>") != html.npos &&
+        html.find("aria-label=\"Drive 4, Drive &quot;D&quot;, Planned\"") != html.npos &&
+        html.find("tabindex=\"0\" role=\"region\" aria-label=\"Drive counts\"") != html.npos &&
         html.find(">! 1</a>") != html.npos && html.find(">= 2</a>") != html.npos && html.find(">&gt; 3</a>") != html.npos,
         "drive map lost a status or link to its drive");
-    for (auto state : {"inspection-incomplete", "publication-pending", "legacy-checkpoint-blocked", "misplaced-outputs"})
+    auto reordered = web;
+    reordered.ledger.back().state = "offline";
+    reordered.prioritize_destinations();
+    auto const refreshed = DashboardWeb::render(reordered);
+    require(refreshed.find("href=\"#" + target + "\" aria-label=\"Drive 3, Drive B, Paused\"") != refreshed.npos &&
+        refreshed.find("id=\"" + target + "\" tabindex=\"-1\"><th scope=\"row\">3 · Drive B</th>") != refreshed.npos,
+        "a newly offline drive redirected a link to another destination on refresh");
+    Frame remounted;
+    remounted.add_destination({path, "paused"});
+    remounted.add_destination({path, "unavailable"});
+    auto const before = DashboardWeb::render(remounted);
+    remounted.prioritize_destinations();
+    auto const after = DashboardWeb::render(remounted);
+    require(before.find("href=\"#" + target + "\" aria-label=\"Drive 1, Drive B, Paused\"") != before.npos &&
+        before.find("href=\"#" + target + "-2\" aria-label=\"Drive 2, Drive B, Unavailable\"") != before.npos &&
+        after.find("href=\"#" + target + "-2\" aria-label=\"Drive 1, Drive B, Unavailable\"") != after.npos &&
+        after.find("href=\"#" + target + "\" aria-label=\"Drive 2, Drive B, Paused\"") != after.npos &&
+        after.find("id=\"" + target + "-2\" tabindex=\"-1\" class=\"warning\"><th scope=\"row\">1 · Drive B</th>") != after.npos &&
+        after.find("id=\"" + target + "\" tabindex=\"-1\"><th scope=\"row\">2 · Drive B</th>") != after.npos,
+        "a returning drive and the offline member at its mount point shared or exchanged links");
+    require(html.find("Saved</td><td>1<small>2 planned") != html.npos &&
+        html.find("Disk</td><td>0<small>1 planned") != html.npos && html.find("Plan</td><td>—") != html.npos &&
+        html.find("Eligible worker</dt><dd>Barn &lt;CPU&gt;") != html.npos &&
+        html.find("Latest output</dt><dd>drive &amp; folder/group.gplot") != html.npos,
+        "web status confused saved, inspected and planned counts or omitted the current producer or output path");
+    for (auto state : {"inspection-incomplete", "publication-pending", "legacy-checkpoint-blocked", "misplaced-outputs",
+        "unresponsive-owner", "owner-unconfirmed", "stale-owner", "observations-unavailable", "owner-unavailable"})
     {
         Frame::Ledger interrupted{"disk", state};
         require(interrupted.mark() == "!" && interrupted.needs_attention() && !interrupted.action().empty(),
             "a blocked drive lost its recovery guidance");
     }
+    Frame::Ledger detached{"disk", "detached", true, 0, 0, 1, 2};
+    require(detached.needs_attention() && detached.action().find("backup") != std::string_view::npos &&
+        detached.action().find("rebuild") == std::string_view::npos, "a detached destination offered to rebuild a missing plot");
     require(html.find("2 of 10 member limit") != html.npos && html.find("10 members complete") == html.npos &&
         html.find("<svg") != html.npos && html.find("50.0 seconds") != html.npos &&
         html.find("&lt;gpu&gt; &amp; screen") != html.npos && html.find("Unmeasured") != html.npos &&
@@ -3139,10 +3240,16 @@ void dashboard_resource_history()
         html.find("Awaiting farm</dt><dd>1") != html.npos && html.find("Delete ahead</dt><dd>Off") != html.npos,
         "a published replot appeared completed while still awaiting farming confirmation");
 #if defined(__linux__) || defined(_WIN32)
-    html = DashboardWeb::render(dashboard_lookup_fixture());
-    require(html.find("id=\"lookups\"") != html.npos && html.find("Over deadline") < html.find("Partial log") &&
-        html.find(">1.20 s</td>") != html.npos && html.find("No recent data") != html.npos,
-        "web status confused a quiet source with a measured lookup or hid an overrun");
+    auto lookups = dashboard_lookup_fixture();
+    FarmingServiceWindow quiet; quiet.log_observed = true;
+    lookups.farm_observations.push_back({"quiet", "disk", quiet, {}});
+    std::swap(lookups.farm_observations[0], lookups.farm_observations[1]);
+    html = DashboardWeb::render(lookups);
+    require(html.find("id=\"lookups\"") != html.npos && html.find("Over deadline</td>") < html.find("Partial log</td>") &&
+        html.find("tabindex=\"0\" role=\"region\" aria-label=\"Harvester lookups\"") != html.npos &&
+        html.find(">1.20 s</td>") != html.npos && html.find("No recent data</td><td>-") != html.npos &&
+        html.find("Partial log</td><td>-") != html.npos && html.find("No completions</td><td>0") != html.npos,
+        "web status confused an incomplete log with a quiet window or hid an overrun");
 #endif
 
     require(dashboard_pace(0.001) == "<0.01 s/member" && dashboard_pace(1.63) == "1.63 s/member",
@@ -3215,6 +3322,33 @@ void dashboard_activity_headline()
     admission.available_slots = 1;
     client.generation_capacity_changed(18, 2, capacity);
     require(headline("Now generating members", true) == "Now generating members", "a freed slot retained a stale admission headline");
+    auto topology = std::make_shared<pool::GenerationRoster>();
+    topology->routes.push_back({"id", "process", {"worker", 18445}, "worker", "GPU", 1, 1});
+    capacity.roster = topology;
+    auto offered = std::make_shared<pool::GenerationRoster>(*topology);
+    capacity.packed_roster = offered;
+    auto& route = offered->routes.front();
+    route.cpu_packed_batch = capacity.slots = 1;
+    route.gpu_packed_batch = capacity.batch = 4;
+    client.generation_capacity_changed(18, 2, capacity);
+    FillCompletionForecast forecast;
+    forecast.members.expected = 4;
+    args.dashboard_job->plan_fill(forecast);
+    auto observed = [&] {
+        client.generation_capacity_changed(18, 2, capacity);
+        return args.dashboard_job->fill_prediction()->schedule_observed;
+    };
+    auto schedule = [&] { args.dashboard_job->schedule_fill(4, 60, 0, "compute", 0, false, {}, false); };
+    schedule();
+    require(observed(), "an unchanged worker offer discarded a current schedule");
+    route.cpu_packed_batch = 2;
+    require(!observed(), "a different CPU batch width kept the schedule under the same pool maximum");
+    schedule();
+    route.gpu_packed_batch = capacity.batch = 2;
+    require(!observed(), "a narrower GPU batch retained the previous schedule");
+    schedule();
+    route.endpoint.port = 19445;
+    require(!observed(), "a changed worker endpoint kept the previous schedule");
     args.local_compute = true;
     Backend::observe_pool(client, args);
     admission.eligible = admission.available_slots = 0;
@@ -3296,7 +3430,7 @@ void dashboard_large_farm()
         frame.ledger[1].needs_attention() && frame.ledger[2].lane == 0, "large farm hid a late offline or missing drive");
     DashboardJob fill;
     FillCompletionForecast forecast;
-    fill.plan_fill(forecast, {frame.ledger, frame.omitted_destinations});
+    fill.plan_fill(forecast, {frame.ledger, frame.omitted_destinations, 12});
     fill.published(2, 0, DashboardJob::LaneFile{0,0}, "first");
     fill.published(2, 0, DashboardJob::LaneFile{255,0}, "omitted");
     fill.published(2, 0, DashboardJob::LaneFile{269,0}, "repaired", "active");
@@ -3310,6 +3444,34 @@ void dashboard_large_farm()
         shown += *drive.members;
     }
     require(shown == 4 && fill.progress().fresh == 6, "omitted drive lost global progress or changed visible counts");
+    for (auto reason : {DashboardJob::Wait::inventory, DashboardJob::Wait::drives, DashboardJob::Wait::all_drives})
+    {
+        fill.pacing("Waiting for storage", reason);
+        DashboardFrame waiting;
+        fill.fill(waiting, false);
+        auto const actions = dashboard_actions(waiting);
+        require(!actions.empty() && actions.front().detail.find("Ctrl-C in the plotting terminal") != std::string::npos,
+            "a storage wait suggested stopping the observer");
+        if (reason == DashboardJob::Wait::all_drives)
+        {
+            auto const page = DashboardWeb::render(waiting);
+            require(!waiting.progress && !waiting.member_limit_progress && waiting.metrics[1].detail == "6" &&
+                page.find("Last known members") != page.npos && page.find("Last known groups") != page.npos &&
+                page.find("groups at last check") != page.npos && page.find("on disk") == page.npos,
+                "offline drives were counted as a current observation");
+        }
+        else require(waiting.progress == updated.progress, "a partial storage wait hid the available inventory");
+    }
+    fill.pacing({});
+    DashboardFrame checking;
+    fill.fill(checking, false);
+    require(!checking.progress && checking.metrics[1].value == "Last known members",
+        "clearing the drive wait made the previous audit current");
+    fill.plan_fill(forecast, {updated.ledger, updated.omitted_destinations, 12, fill.progress().files, fill.progress().fresh});
+    DashboardFrame returned;
+    fill.fill(returned, false);
+    require(returned.progress && returned.progress == updated.progress && returned.metrics[1].value == "Members on disk",
+        "a fresh audit failed to restore live progress after a drive outage");
 }
 
 void dashboard_scratch_projection()
@@ -3333,6 +3495,7 @@ void dashboard_scratch_projection()
         *budget->counter(1, "/a") += gib;
         *budget->counter(1, "/alias") += 2 * gib;
         *budget->counter(2, "/b") += gib;
+        job.published(2, 2); // An inherited file provides no new scratch sample.
         job.published(2, 0, {}, {}, {}, 2 * gib);
         auto rows = display();
         require(rows.size() == 3 && rows[0].detail.find("more") == std::string::npos &&
@@ -3345,6 +3508,11 @@ void dashboard_scratch_projection()
             rows[1].detail.find("About 6 GiB more") != std::string::npos &&
             rows[2].detail.find("About 2 GiB more") != std::string::npos,
             "scratch projection mixed the allowance, remaining workload or filesystem shares");
+        forecast.members.expected = uint64_t(1) << 36;
+        job.plan_fill(forecast);
+        require(display()[0].detail.find("About ") == std::string::npos,
+            "an unrepresentable scratch projection wrapped around to a smaller write estimate");
+        forecast.members.expected = 12;
         forecast.members.waiting = true;
         job.plan_fill(forecast);
         require(display()[1].detail.find("more") == std::string::npos, "scratch forecast ignored a waiting drive");
@@ -3399,6 +3567,17 @@ void durable_destination_history()
 
 void hardware_profile_retention()
 {
+    // A plan without --temp-dir should find measurements from the same
+    // command with a separate drive, including the change in defaults.
+    grow_controller_test::Arguments options;
+    options.destination_temp = options.destination_temp_for(true);
+    require(options.destination_temp == "off" && options.destination_temp_for(false) == "on",
+        "separate scratch comparison lost the ordinary no-drive baseline");
+    options.destination_temp_set = true;
+    require(options.destination_temp_for(false) == "off", "scratch comparison ignored an explicit restriction");
+    options.destination_temp_set = false;
+    options.temporary_from_policy = true;
+    require(options.destination_temp_for(false) == "off", "scratch comparison changed a saved restriction");
     using Cache = group_grow::ConstructionCache;
     Directory root;
     auto const key = stream_state::digest("host, adapters and drive layout");
@@ -3495,6 +3674,11 @@ void scratch_wait_recovery()
         DashboardFrame frame;
         args.dashboard_job->fill(frame, true);
         require(frame.state == "Waiting" && frame.summary.starts_with("Daily scratch limit"), "missing scratch countdown");
+        frame.add_destination({"other drive", "offline"});
+        auto const actions = dashboard_actions(frame);
+        require(actions.size() == 2 && actions.front().value == frame.summary &&
+            actions.front().detail.find("plotting terminal") != std::string::npos,
+            "a drive warning hid the current scratch wait or suggested stopping the observer");
         return false;
     };
     require(admission.wait_for_scratch(args, limit, poll) && !budget.remaining(), "a control change released credit");
@@ -3557,7 +3741,10 @@ void owner_dashboard_feed()
     healed.waiting(next, "a free disk writer", middle);
     auto const peer = grow_controller_test::ConstructionTarget{fs::path("/farm/b"), 0}.label();
     healed.waiting(peer, "controller RAM", middle);
-    DashboardFrame queued; healed.fill(queued, false);
+    DashboardFrame queued; queued.state = "Waiting for controller RAM"; healed.fill(queued, false);
+    auto const queued_actions = dashboard_actions(queued);
+    require(!queued_actions.empty() && queued_actions.front().value == peer,
+        "a drive warning or an earlier admission wait hid the resource named in the headline");
     require(queued.panels[0].rows[2].detail.starts_with("RAM batch, up to 1 member"),
         "the Operations panel hid the current construction method and batch limit");
     auto const& admissions = queued.rows[DashboardFrame::decisions];
@@ -3621,6 +3808,21 @@ void owner_dashboard_feed()
     DashboardFrame bounded; healed.fill(bounded, false);
     require(bounded.progress == std::pair<uint64_t,uint64_t>{9,12} && !bounded.member_limit_progress,
         "a fixed publication plan lost its measured progress");
+    // The drive returned without the previously repaired middle file. Keep
+    // this run's distinct publication count but report the new audit now.
+    present.members = 6;
+    healed.plan_fill(fixed, {{present}, 0, 9, 2, 6});
+    DashboardFrame missing_again; healed.fill(missing_again, false);
+    require(missing_again.progress == std::pair<uint64_t,uint64_t>{6,9} && missing_again.metrics[2].detail == "2 / 3" &&
+        healed.fill_prediction()->members.expected == 3, "the session total hid a newly missing group");
+    require(!healed.published(3, 0, DashboardJob::LaneFile{0,1}, "/returned/middle", "group-limit"),
+        "the same group was counted twice after a repair");
+    DashboardFrame returned; healed.fill(returned, false);
+    require(returned.progress == std::pair<uint64_t,uint64_t>{9,9} && returned.latest_output == "/returned/middle" &&
+        returned.ledger[0].state == "group-limit" && returned.ledger[0].missing_files == 0 &&
+        returned.ledger[0].missing_members == 0 && returned.ledger[0].members == 9 && returned.ledger[0].files == 3 &&
+        healed.fill_prediction()->members.expected == 0 && healed.progress().fresh == repaired.fresh &&
+        healed.progress().files == repaired.files, "rebuilding a known group left stale inventory, path or remaining work");
     // A file can expose an inherited prefix before the rest of its group is
     // durable. Its original path must still be independently reportable.
     grow_controller_test::FarmingRun partial_farm;
@@ -3628,7 +3830,7 @@ void owner_dashboard_feed()
     drive.directory = "plots"; drive.layout.files = 3; drive.layout.total_members = 9;
     auto& other_drive = partial_farm.state.directories.emplace_back();
     other_drive.directory = "other plots"; other_drive.layout.files = 1; other_drive.layout.total_members = 3;
-    partial_farm.available = {1,1}; partial_farm.lanes.resize(2); partial_farm.lanes[1].dashboard_lane = 1;
+    partial_farm.available = {1,1}; partial_farm.lanes.resize(2); partial_farm.lanes[1].job_lane = 1;
     auto& lane = partial_farm.lanes.front(); lane.ordinal = 1; lane.completed_files = 1;
     lane.completed_members = 3; lane.visible_prefix = 1;
     partial_farm.state.max_groups = 3;
@@ -3649,6 +3851,12 @@ void owner_dashboard_feed()
     DashboardFrame unseen; unseen_job.fill(unseen, false);
     require(!unseen.progress && !unseen.member_limit_progress && !unseen.ledger[0].members && !unseen.ledger[0].files,
         "an unavailable drive provided an unverified denominator or inherited prefix");
+    // Reopening a job removes offline lanes from the scheduler, but the
+    // surviving writer still corrects the charge for its original group.
+    auto const admitted = partial_farm.lanes[1].current_group();
+    partial_farm.select_available();
+    require(partial_farm.lanes.size() == 1 && partial_farm.lanes.front().current_group() == admitted,
+        "a missing peer changed the surviving group's pacing identity");
     DashboardJob progress;
     FillCompletionForecast forecast;
     FillService model{{4, 3, 2, 1, 0}};
@@ -3798,6 +4006,32 @@ void owner_dashboard_feed()
         long_job.members.waiting = false; long_job.paced = true;
         require(long_job.finish_time().empty() && long_job.description().find("selected pace") != std::string::npos,
             "a paced preview promised an unpaced finish");
+        DashboardJob paced;
+        paced.plan_fill(long_job);
+        paced.schedule_fill(long_job.members.expected, 60, 0, "physical disk", 0, false, {}, false);
+        paced.pacing("Pacing");
+        auto const scheduled = paced.fill_prediction()->seconds;
+        paced.pacing("Pacing   Next group in 1 s");
+        require(scheduled && paced.fill_prediction()->seconds == scheduled,
+            "a pacing countdown consumed scheduled plotting time");
+        paced.pacing({});
+        DashboardFrame running;
+        paced.fill(running, false);
+        require(running.summary.ends_with("if pacing allows"), "a paced fill promised an unpaced completion time");
+    }
+    {
+        DashboardJob waiting(std::chrono::steady_clock::now() - std::chrono::seconds(3));
+        waiting.plan_fill(forecast);
+        waiting.published(1, 0);
+        waiting.pacing("Waiting for RAM", DashboardJob::Wait::memory);
+        auto const publication = waiting.fill_prediction();
+        waiting.pacing("Waiting for space", DashboardJob::Wait::scratch);
+        require(publication->seconds && std::string_view(publication->source) == "live-publications" &&
+            waiting.fill_prediction()->seconds == publication->seconds, "a resource wait counted as work on the next publication");
+        waiting.finish_admissions();
+        waiting.published(1, 0);
+        require(waiting.fill_prediction()->members.expected == 8 && waiting.progress().fresh == 2,
+            "ending a resource wait lost publications or reset the forecast target");
     }
     DashboardJob overdue(std::chrono::steady_clock::now() - std::chrono::seconds(20));
     overdue.plan_fill(forecast);
@@ -3805,7 +4039,7 @@ void owner_dashboard_feed()
     require(late && !late->seconds && std::string_view(late->source) == "awaiting-publication" && late->members.expected == 10,
         "elapsed point estimate marked an unpublished fill complete");
     progress.plan_fill(forecast);
-    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 1}});
+    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 0, 1}});
     progress.published(2, 1);
     progress.schedule_fill(2, 2, 1, "physical disk", 0, false, {}, true);
     auto partial = progress.fill_prediction();
@@ -3838,23 +4072,31 @@ void owner_dashboard_feed()
     {
         DashboardJob local;
         local.plan_fill(forecast);
+        local.delivery({}, {}, 1, 512, 10, 8, 0, 0, 0, "cpu");
         local.schedule_fill(10, 60, 0, "generation and delivery", 0, false, {}, false);
-        for (bool shared : {false, true})
+        auto advice = [&](bool shared, bool network)
         {
             DashboardFrame display;
             local.fill(display, shared);
             auto const& overview = display.rows[DashboardFrame::overview];
             require(std::any_of(overview.begin(), overview.end(), [&](auto const& row) {
-                return row.value == (shared ? "Limiting resource   generation and delivery" : "Limiting resource   local generation") &&
-                    row.detail.find(shared ? "transfer times" : "thread allowance") != std::string::npos;
+                return row.value == (network ? "Limiting resource   generation and delivery" : "Limiting resource   local generation") &&
+                    row.detail.find(network ? "transfer times" : "thread allowance") != std::string::npos;
             }), "dashboard recommended a transfer check without a worker pool or lost the shared-job advice");
-        }
+        };
+        advice(false, false);
+        advice(true, true);
+        auto hired = local.hired_member("order", 1);
+        advice(false, true);
+        hired.reset();
+        advice(false, false);
     }
+    for (bool paced : {false, true})
     {
         DashboardJob sharing(std::chrono::steady_clock::now() - std::chrono::seconds(10));
         sharing.plan_fill(forecast);
-        sharing.roster(18, 2, 2, true, true, true, {{"old", "p", "previous", "GPU", "a", 1},
-                                                   {"new", "q", "current", "GPU", "b", 1}});
+        sharing.roster(18, 2, 2, true, true, true, {{"old", "p", "previous", "GPU", "a", 0, 1},
+                                                   {"new", "q", "current", "GPU", "b", 1, 1}});
         auto schedule = [&] { sharing.schedule_fill(10, 20, 10, "compute", 0, false, {}, false, {{1, 0, 0, 0, 0}}); };
         auto describe = [&](std::string const& host) {
             DashboardFrame display;
@@ -3863,20 +4105,32 @@ void owner_dashboard_feed()
                 if (row.value == host) return row.detail;
             return std::string{};
         };
+        require(describe("current").find("CPU up to 1   GPU up to 1") != std::string::npos,
+            "a mixed worker did not show both limits");
         sharing.delivery("old", "p", 2, 100, 10, 4, 2, 3, 0);
         sharing.delivery("new", "q", 2, 100, 10, 4, 2, 3, 0);
         schedule();
         auto detail = describe("current");
         require(detail.find("s/member") != detail.npos && detail.find("Est. 10.0 s saved") != detail.npos,
             "a worker's measured deliveries and projected contribution were missing");
-        sharing.pacing("Pacing");
-        require(describe("current").find("s saved") == detail.npos, "paced work was credited as time saved");
-        sharing.pacing({});
+        if (paced)
+        {
+            sharing.pacing("Pacing");
+            require(describe("current").find("s saved") == detail.npos, "paced work was credited as time saved");
+            sharing.pacing({});
+        }
         sharing.published(4, 0);
+        if (paced)
+        {
+            auto const limited = sharing.progress(true);
+            require(limited.delivery_routes == 2 && !limited.least_delivered && !limited.most_delivered && limited.producer_scope.empty(),
+                "ending a deliberate wait either hid deliveries or admitted them as unpaced calibration");
+            continue;
+        }
         require(sharing.progress().least_delivered == 2 && sharing.progress().most_delivered == 2 &&
             !sharing.progress(true).producer_scope.empty() && sharing.progress().producer_scope.empty(),
             "stable worker deliveries did not reach completed fill observations");
-        sharing.roster(18, 2, 1, true, true, true, {{"new", "q", "current", "GPU", "b", 1}});
+        sharing.roster(18, 2, 1, true, true, true, {{"new", "q", "current", "GPU", "b", 1, 1}});
         sharing.delivery("old", "p", 3, 100, 10, 4, 2, 3, 0);
         sharing.delivery("new", "q", 1, 100, 10, 4, 2, 3, 0);
         schedule();
@@ -3887,6 +4141,59 @@ void owner_dashboard_feed()
         sharing.published(4, 0);
         require(!sharing.progress().least_delivered && !sharing.progress().most_delivered && sharing.progress(true).producer_scope.empty(),
             "worker turnover fabricated a stable whole-fill delivery range");
+    }
+    {
+        DashboardJob mixed(std::chrono::steady_clock::now() - std::chrono::seconds(10));
+        mixed.plan_fill(forecast);
+        mixed.local_producers("cpu, gpu0");
+        mixed.roster(18, 2, 1, true, true, true, {{"id", "i", "remote", "GPU", "a", 0, 1}});
+        auto deliver = [&] {
+            mixed.delivery({}, {}, 2, 100, 10, 4, 2, 3, 0, "gpu0");
+            mixed.delivery("id", "i", 2, 100, 10, 4, 2, 3, 0);
+        };
+        auto detail = [&](std::string const& name) {
+            DashboardFrame display;
+            mixed.fill(display, true);
+            for (auto const& row : display.rows[DashboardFrame::workers])
+                if (row.value == name) return row.detail;
+            return std::string{};
+        };
+        deliver();
+        mixed.published(4, 0);
+        auto schedule = [&] { mixed.schedule_fill(6, 12, 6, "compute", 0, false, {}, false, {{1, 0, 0, 0, 0}}); };
+        schedule();
+        mixed.local_producers("cpu, gpu0");
+        require(mixed.fill_prediction()->schedule_observed && detail("Local gpu0").find("s saved") != std::string::npos,
+            "an unchanged local roster discarded a current estimate");
+        mixed.local_gpu_health("gpu0", "busy", false);
+        mixed.local_producers({});
+        auto const pending = mixed.fill_prediction();
+        require(pending && !pending->schedule_observed && !pending->seconds && pending->members.expected == 6,
+            "a local handoff retained the old schedule or lost published work");
+        mixed.local_gpu_health("gpu0", "busy", false);
+        deliver();
+        require(detail("Local gpu0").starts_with("4 delivered   Not taking new work") &&
+            detail("Local gpu0").find("Share") == std::string::npos && detail("remote").find("100.0%") != std::string::npos,
+            "a retired local GPU kept its health alert or claimed a share of current work");
+        mixed.local_producers("cpu, gpu0");
+        require(detail("remote").find("Share") == std::string::npos, "local restart retained a remote-only window");
+        deliver();
+        require(detail("Local gpu0").find("50.0%") != std::string::npos && detail("remote").find("50.0%") != std::string::npos,
+            "the restarted local GPU did not rejoin the measured worker roster");
+        schedule();
+        mixed.local_gpu_health("gpu0", {}, true);
+        require(!mixed.fill_prediction()->schedule_observed && detail("remote").find("Share") == std::string::npos,
+            "GPU memory pressure kept the schedule or delivery shares from before the device stopped taking work");
+        deliver();
+        schedule();
+        mixed.local_gpu_health("gpu0", "device lost", false);
+        require(mixed.fill_prediction()->schedule_observed && detail("remote").find("100.0%") != std::string::npos,
+            "a late result or a changed GPU diagnostic distorted the remote-only delivery window");
+        mixed.local_gpu_health("gpu0", {}, false);
+        require(!mixed.fill_prediction()->schedule_observed && detail("remote").find("Share") == std::string::npos,
+            "a recovered GPU retained the remote-only schedule or delivery shares");
+        deliver();
+        require(detail("Local gpu0").find("50.0%") != std::string::npos, "a recovered GPU could not contribute again");
     }
     progress.roster(18, 2, 0, false, false, false, {});
     require(!shows_schedule(), "stale schedule retained after a worker change");
@@ -3899,6 +4206,12 @@ void owner_dashboard_feed()
     require(!progress.completed_schedule(), "a different worker roster retained an unmatched forecast");
     {
         DashboardJob farm;
+        auto waiting = [&](std::string detail) {
+            return farm.roster(28, 2, 0, true, true, true, {}, 1, {}, {"No eligible worker", std::move(detail)});
+        };
+        require(!waiting("Format mismatch").empty() && waiting("Format mismatch").empty() &&
+            waiting("Worker paused").find("Worker paused") != std::string::npos,
+            "a new reason for a blocked lease was hidden or an unchanged reason was repeated");
         farm.roster(28, 2, 0, true, true, true, {}, 0, {}, {"No registered workers", "Join the broker"});
         auto busy = farm.hired_member("ab0123456789", 3);
         DashboardFrame working, stopped;
@@ -3939,6 +4252,34 @@ void owner_dashboard_feed()
     require(comparison && comparison->published == 0 && comparison->remaining == 4 && comparison->predicted_seconds == 10 &&
         comparison->actual_seconds && *comparison->actual_seconds == times.last_seconds - comparison->issued_seconds,
         "a partial schedule, inherited output or later grant changed the comparable final publication measurement");
+    for (auto wait : {DashboardJob::Wait::pace, DashboardJob::Wait::scratch, DashboardJob::Wait::memory})
+    {
+        DashboardJob limited;
+        limited.plan_fill(exact);
+        limited.schedule_fill(4, 10, 0, "storage", 0, false, {}, false);
+        limited.published(2, 0);
+        limited.replot_activity(grow_controller_test::replot_activity_row(wait == DashboardJob::Wait::memory ? "waiting-memory" :
+            wait == DashboardJob::Wait::scratch ? "waiting-scratch" : "waiting-pace"));
+        limited.pacing(wait == DashboardJob::Wait::memory ? "Waiting for host RAM   3 GiB needed, 1 GiB free" : "Next group in 1h", wait);
+        DashboardFrame waiting;
+        limited.fill(waiting, false);
+        auto const actions = dashboard_actions(waiting);
+        require(waiting.state == (wait == DashboardJob::Wait::pace ? "Pacing" : "Waiting") &&
+            actions.size() == 1 && actions.front().value == waiting.summary &&
+            (wait != DashboardJob::Wait::memory || (waiting.summary.ends_with("1 GiB free") &&
+                actions.front().detail.find("plotting terminal") != std::string::npos)),
+            "the dashboard confused resource waits with rate limits");
+        limited.pacing({});
+        auto remaining = exact;
+        remaining.members.expected = remaining.members.minimum = 2;
+        remaining.members.maximum = 2;
+        limited.plan_fill(remaining);
+        limited.schedule_fill(2, 5, 0, "storage", 0, false, {}, false);
+        limited.published(2, 0);
+        limited.completed_fill();
+        require(!limited.completed_plan() && !limited.completed_schedule(),
+            "pacing or resource waits counted against the hardware forecast");
+    }
     matched.decision("Earlier", "Selected a destination");
     matched.decision("Storage", "Selected a scratch root");
     DashboardFrame comparisons; matched.fill(comparisons, false);
@@ -3987,7 +4328,28 @@ void owner_dashboard_feed()
     require(recovering.value == "Local gpu0" && recovering.detail == "GPU recovering   device lost",
         "private GPU recovery lost its driver cause after waiting for memory");
     require(gpu_status({}, false).value.empty(), "available GPU retained its previous worker status");
-    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 1}});
+    {
+        DashboardJob restarting;
+        restarting.local_gpu_health("gpu0", "busy", false);
+        restarting.local_producers("gpu0");
+        restarting.roster(28, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 0, 1}},
+            1, {{"Old pool", "connected"}}, {"Old wait", "try later"});
+        restarting.delivery("id", "process", 1, 100, 10, 4, 2, 3, 0);
+        restarting.reset_producers();
+        for (bool shared : {true, false})
+        {
+            DashboardFrame after;
+            restarting.fill(after, shared);
+            auto const& rows = after.rows[DashboardFrame::workers];
+            require(std::none_of(rows.begin(), rows.end(), [](auto const& row) {
+                return row.value == "Old pool" || row.value == "Old wait" || row.value == "Local gpu0" ||
+                       row.value == "Local producers" || row.detail.find("eligible slot") != row.detail.npos;
+            }) && std::any_of(rows.begin(), rows.end(), [](auto const& row) {
+                return row.value == "worker" && row.detail.starts_with("1 delivered");
+            }), "a replaced executor retained its supply or lost delivered work");
+        }
+    }
+    progress.roster(18, 2, 1, true, true, true, {{"id", "process", "worker", "GPU", "endpoint", 0, 1}});
     progress.failed_delivery("id", "process", "insufficient memory");
     DashboardFrame snapshot;
     progress.fill(snapshot, true);
@@ -4045,6 +4407,30 @@ void owner_dashboard_feed()
         attach_status_owner(saved, std::move(frame), probe);
         require(saved.rows[DashboardFrame::workers].size() == delivered.size() + 2,
             "a saved observation fabricated a second live compute probe");
+        StatusDiagnosis paused{"paused", "The other drive is paused.", "bay B", {}, {}, "resume bay-B", true};
+        auto observer = status_dashboard(paused, probe);
+        observer.add(DashboardFrame::overview, "Check this item", "The drive moved", DashboardFrame::Section::waiting);
+        DashboardFrame active;
+        active.add(DashboardFrame::overview, "Check this item", "The drive moved", DashboardFrame::Section::waiting);
+        active.add(DashboardFrame::decisions, "Pacing", "Waiting for the next group", DashboardFrame::Section::waiting);
+        attach_status_owner(observer, std::move(active), probe);
+        auto const problems = dashboard_actions(observer);
+        require(problems.size() == 3 && std::any_of(problems.begin(), problems.end(), [](auto const& row) {
+            return row.value == "resume bay-B";
+        }), "an owner attachment lost the observer's resume action or repeated a warning");
+        FarmingOwnerHealth writer; writer.status = "live"; writer.lock_held = writer.checked = true;
+        for (auto state : {"pacing", "waiting-scratch", "waiting-memory"})
+        {
+            writer.last_state = state;
+            auto const diagnosis = farming_status_diagnosis("ready", {}, {}, "active", "effective", {}, writer, true, false);
+            auto const report = status_dashboard(diagnosis, probe, "Saved output counts");
+            auto const actions = dashboard_actions(report);
+            require(!diagnosis.blocking && diagnosis.status == state && actions.size() == 1 &&
+                actions.front().value == diagnosis.condition && actions.front().detail == diagnosis.next &&
+                report.rows[DashboardFrame::overview].front().value == "Saved output counts" &&
+                DashboardWeb::render(report).find("href=\"#actions\"") != std::string::npos,
+                "a saved status hid the current wait, lost the retry guidance or marked it as blocking");
+        }
         DashboardFrame inventory, heartbeat;
         constexpr size_t count = DashboardFrame::row_limit + 400;
         for (size_t i = 0; i < count; ++i)
@@ -4060,9 +4446,30 @@ void owner_dashboard_feed()
         auto const page = DashboardWeb::render(inventory);
         require(!inventory.omitted_destinations && inventory.ledger.size() == count &&
             inventory.ledger.front().state == "offline" && dashboard_actions(inventory).size() == 1 &&
-            page.find("id=\"drive-" + std::to_string(count) + "\"") != page.npos &&
-            page.find("bay-" + std::to_string(count - 2)) != page.npos,
+            page.find(">" + std::to_string(count) + " · bay-" + std::to_string(count - 2) + "</th>") != page.npos,
             "a partial heartbeat hid drives from the complete read-only map");
+        pos2gpu::BrokerSnapshot sample;
+        sample.summary.workers = sample.summary.queued = count;
+        sample.endpoint = {"127.0.0.1", 18444};
+        for (size_t i = 0; i < count; ++i)
+        {
+            auto& worker = sample.workers.emplace_back();
+            worker.identity = worker.hardware.host = "worker-" + std::to_string(i);
+            worker.endpoint = {"127.0.0.1", 18445};
+            sample.jobs.emplace_back().id = i + 1;
+        }
+        for (bool complete : {false, true})
+        {
+            sample.workers_complete = sample.jobs_complete = complete;
+            auto const roster = pos2gpu::BrokerDashboard{}.render({}, sample);
+            auto const& workers = roster.rows[DashboardFrame::workers];
+            auto const& tasks = roster.rows[DashboardFrame::stages];
+            require(workers.size() == count + !complete && tasks.size() == count + !complete &&
+                workers.back().value == sample.workers.back().hardware.host &&
+                tasks.back().value.starts_with("Task " + std::to_string(count) + " ") &&
+                (complete || (workers.front().value == "Partial worker list" && tasks.front().value == "Partial task list")),
+                "a read-only broker dashboard hid requested rows or the partial inventory notice");
+        }
         DashboardFrame inspected, live_drive;
         inspected.add_destination({"inspected", "missing-outputs"});
         live_drive.add_destination({"running", "active"});
@@ -4115,11 +4522,31 @@ void owner_dashboard_feed()
     require(got && got->rows[DashboardFrame::farm].at(0).value == "one late lookup",
         "busy resources crowded out another dashboard view");
     auto const& rows = got->rows[DashboardFrame::resources];
-    require(rows.size() > 96 && rows.size() < 256 && rows.back().value ==
-        std::to_string(310 - (rows.size() - 1)) + " additional rows on the plotting host",
+    require(rows.size() > 96 && rows.size() < 256 && rows.back().value == sent.rows[DashboardFrame::resources][rows.size() - 1].value &&
+        rows.size() + got->omitted[DashboardFrame::resources] == 310 && dashboard_actions(*got).empty(),
         "bounded packed snapshot lost the total rows omitted by its source or transfer");
     require(got->role == DashboardFrame::Role::general && !got->progress && !got->activity_start && got->ledger.empty(),
         "a legacy-only snapshot acquired Operations data");
+    {
+        DashboardFrame busy; busy.title = "Busy owner";
+        for (size_t i = 0; i < DashboardFrame::row_limit; ++i)
+            busy.add(DashboardFrame::workers, "Worker", "Ready");
+        busy.add(DashboardFrame::workers, "Worker", "GPU recovering", DashboardFrame::Section::waiting);
+        feed.publish(busy);
+        auto snapshot = DashboardFeed::read(job, owner);
+        require(snapshot && snapshot->rows[DashboardFrame::workers].size() == DashboardFrame::row_limit &&
+            snapshot->omitted[DashboardFrame::workers] == 1, "the omission notice displaced a worker reading");
+        auto const actions = dashboard_actions(*snapshot);
+        require(actions.size() == 2 && actions.front().detail == "GPU recovering" && actions.back().value == "Partial snapshot" &&
+            DashboardWeb::render(*snapshot).find("Partial snapshot") != std::string::npos,
+            "a full roster crowded out a worker wait or hid the omission count");
+        busy.rows[DashboardFrame::workers].front().detail = std::string(UINT16_MAX, 'x');
+        feed.publish(busy);
+        snapshot = DashboardFeed::read(job, owner);
+        require(snapshot && snapshot->rows[DashboardFrame::workers].empty() &&
+            snapshot->omitted[DashboardFrame::workers] == DashboardFrame::row_limit + 1 &&
+            dashboard_actions(*snapshot).size() == 1, "the observer reported all clear with an omitted wait");
+    }
     DashboardFeed::Compute selection{"/private/account", "127.0.0.1:18444", "cpu", true, false, true};
     feed.set_compute(selection);
     DashboardFrame rich; rich.title = "Publishing"; rich.summary = "Plot owner";
@@ -4179,7 +4606,8 @@ void owner_dashboard_feed()
     labelled.resource_history = {{Kind::disk_write, "disk0", {}, {{1000, {}}, {2180, 0}, {5950, 31250.5}}},
         {Kind::gpu_activity, "card1", 100, {{5950, 78}}}};
     labelled.job_pools = {{std::string(64, 'a'), "Local owner", "192.0.2.1:18444", "code", true, true},
-        {std::string(64, 'b'), "Enrolled", {}, {}, false, {}}};
+        {std::string(64, 'b'), "Enrolled", {}, {}, false, {}},
+        {std::string(64, 'c'), "Per-job broker", "HOST:18444", {}, false, false}};
     labelled.rows[DashboardFrame::workers][0].section = Section::pools;
     labelled.add(DashboardFrame::workers, "One", {}, Section::workers);
     labelled.add(DashboardFrame::workers, "Two", {}, Section::workers);
@@ -4207,6 +4635,24 @@ void owner_dashboard_feed()
         !dashboard_feed_detail::read_observations(std::span(observations).last(observation_bytes - 1), fallback) &&
         fallback.resource_history.empty() && fallback.title == "Legacy frame",
         "an incomplete resource trailer changed the legacy frame");
+    // Leave exactly enough room for the optional readings alone. The text of
+    // each wait travels separately and must still be recognized by Actions.
+    for (bool pools : {false, true})
+    {
+        DashboardFrame busy;
+        if (pools) busy.job_pools = labelled.job_pools;
+        else busy.resource_history = labelled.resource_history;
+        auto room = std::span(observations).first(dashboard_feed_detail::write_observations(observations, busy));
+        busy.add(DashboardFrame::resources, "Disk", "Writing", Section::storage);
+        busy.add(DashboardFrame::workers, "Worker", "GPU recovering", Section::waiting);
+        busy.add(DashboardFrame::decisions, "Group", "Waiting for storage", Section::waiting);
+        DashboardFrame observer;
+        for (auto tab : {DashboardFrame::resources, DashboardFrame::workers, DashboardFrame::decisions})
+            for (auto const& row : busy.rows[tab]) observer.add(tab, row.value, row.detail);
+        auto const bytes = dashboard_feed_detail::write_observations(room, busy);
+        require(dashboard_feed_detail::read_observations(room.last(bytes), observer) &&
+            dashboard_actions(observer).size() == 2, "optional dashboard readings displaced current waits");
+    }
     auto open_frame = rich; open_frame.progress.reset(); open_frame.member_limit_progress.emplace(4, 12);
     feed.publish(open_frame); got = DashboardFeed::read(job, owner);
     require(got && !got->progress && got->member_limit_progress == open_frame.member_limit_progress && got->elapsed_seconds == 48 &&
@@ -4239,6 +4685,9 @@ void owner_dashboard_feed()
     require(!DashboardFeed::read(job, stale), "stale owner heartbeat supplied a live snapshot");
     stale = owner; stale.local_process_proven = false;
     require(!DashboardFeed::read(job, stale), "remote owner was treated as a proven local dashboard");
+    feed.clear_compute();
+    require(!DashboardFeed::read_compute(job, owner) && !DashboardFeed::read(job, owner) && feed.wants_frame(),
+        "a waiting executor advertised stale compute or dropped the active dashboard reader");
 
     Directory scratch; DashboardFeed shared(multi_observer_job);
     auto const first_path = scratch.path / "first", second_path = scratch.path / "second";

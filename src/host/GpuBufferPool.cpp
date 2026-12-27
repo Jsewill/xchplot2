@@ -101,9 +101,9 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
     validate_plot_parameters(k, strength);
     sycl::queue& q = sycl_backend::queue();
     Sizing result;
-    int const num_section_bits = (k < 28) ? 2 : (k - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     result.total_xs = 1ULL << k;
-    result.cap      = max_pairs_per_section(k, num_section_bits) * (1ULL << num_section_bits);
+    result.cap      = match_phase_capacity(k, num_section_bits);
 
     // The entire pool has three radix columns and two pairs of metadata columns.
     result.storage_bytes = size_t(result.cap) * 3 * sizeof(uint32_t);
@@ -990,14 +990,11 @@ namespace {
 // predicted peak.
 inline size_t streaming_sort_scratch_adjustment(int k)
 {
-    if (k < 18 || k > 28 || (k & 1))
-        throw std::invalid_argument("k must be even in [18, 28]");
+    validate_plot_parameters(k, plot_format::min_strength);
     constexpr size_t cub_baseline_at_k28_bytes = 256ULL << 20;
 
     sycl::queue& q = sycl_backend::queue();
-    int const num_section_bits = (k < 28) ? 2 : (k - 26);
-    size_t const cap_for_k =
-        max_pairs_per_section(k, num_section_bits) * (1ULL << num_section_bits);
+    size_t const cap_for_k = match_phase_capacity(k);
 
     size_t s_pairs = 0;
     launch_sort_pairs_u32_u32(
@@ -1057,8 +1054,6 @@ size_t streaming_pinned_peak_bytes(int k, int strength)
     return streaming_tier_peak_bytes(k, StreamingTier::Pinned, strength);
 }
 
-namespace {
-
 // Host bytes per cap entry, per tier. Table and provenance in the header.
 //
 // Derived by subtracting the fixed term from each measured peak RSS and
@@ -1079,38 +1074,18 @@ namespace {
 // slots as device-visible working buffers. plain / compact / minimal measured
 // identical at n=1 and n=3, so a single-plot calibration silently understates
 // tiny alone — by 2 GiB, on the tier whose users have the least RAM to spare.
-//
-// The fixed term is what does not scale with cap: the CUDA/SYCL context, the
-// binary, and the file writer's compressed-chunk heap. Keeping it separate
-// matters at small k, where it dominates — a pure bytes-per-entry model would
-// predict 81 MB for k=20 against an actual ~1.3 GiB, i.e. wrong in the unsafe
-// direction for a gate.
-constexpr size_t kHostFixedBytes = size_t(1300) << 20;
-
-size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
-{
-    int const num_section_bits = (k < 28) ? 2 : (k - 26);
-    std::uint64_t const cap    = match_phase_capacity(k, num_section_bits);
-    // PoS2 1.0 groups have 2^(k-6) chunks. Boundaries and lengths remain
-    // live alongside compression, plus the compact GSZ index (at most 16 B/chunk).
-    size_t const group_index_bytes = (size_t(1) << (k - 6)) * 32;
-    return size_t(cap) * bytes_per_entry + kHostFixedBytes + group_index_bytes;
-}
-
-}  // namespace
-
 size_t streaming_plain_host_bytes(int k)   { return streaming_host_bytes(k, 24); }
 size_t streaming_compact_host_bytes(int k)
 {
     // The original 52 B/entry parked all of T3 and allocated separate
     // staging for the T2 keys. Compact reuses the merged key slot.
-    auto const cap = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    auto const cap = match_phase_capacity(k);
     return streaming_host_bytes(k, 48) - (cap - compact_t3_park_entries(cap)) * sizeof(uint64_t);
 }
 size_t streaming_minimal_host_bytes(int k, int strength)
 {
     // Minimal copies the coarse T3 offsets to the host for section transfers.
-    int const section_bits = k < 28 ? 2 : k - 26;
+    constexpr int section_bits = plot_format::section_bits;
     return streaming_host_bytes(k, 68) + ((size_t{1} << strength) - 4) * (size_t{1} << section_bits) * sizeof(uint64_t);
 }
 size_t streaming_tiny_host_bytes(int k, int strength)

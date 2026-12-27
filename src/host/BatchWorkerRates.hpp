@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -64,6 +65,49 @@ struct LiveWorker {
     // device-derived prefix.
     std::string label;
 };
+
+// Keep the ticket check, dashboard update and terminal write in order.
+// A worker overtaken before it starts painting must leave the cursor alone.
+class BatchProgressDisplay {
+public:
+    std::unique_lock<std::mutex> begin_paint(std::optional<std::size_t> ticket)
+    {
+        std::unique_lock lock(mutex_);
+        // A dashboard refresh when a worker claims a row does not consume
+        // a retirement ticket or change the terminal cursor.
+        if (ticket) {
+            if (*ticket <= painted_ticket_) return {};
+            painted_ticket_ = *ticket;
+        }
+        return lock;
+    }
+
+    int painted_lines = 0;  // Cursor rewind for the next multi-worker block.
+
+private:
+    std::mutex mutex_;
+    std::size_t painted_ticket_ = 0;
+};
+
+// Seed the tail guard until each worker has completed two plots. T1
+// traverses four keys, T2/T3 each traverse 2^strength keys over 2^k rows.
+// Auto can place workers with unequal lane counts and generation passes.
+// Keep the existing prior for the fastest CPU and scale its peers by the
+// same relative rates used to plan the last completion.
+inline void seed_worker_rates(std::vector<LiveWorker> const& workers, std::span<double> prior,
+                              unsigned k, unsigned strength, bool automatic)
+{
+    double const scale = std::ldexp((4.0 + 2.0 * std::ldexp(1.0, strength)) / 12.0, int(k) - 28);
+    double fastest = 0;
+    for (size_t i = 0; i < workers.size(); ++i) {
+        auto const& w = workers[i].cpu_worker;
+        if (!w.lanes) continue;
+        prior[i] = automatic ? double(cpu::worker_parallelism(k, strength, w.lanes, w.bytes).first) : 1.0;
+        fastest = std::max(fastest, prior[i]);
+    }
+    for (size_t i = 0; i < workers.size(); ++i)
+        prior[i] = workers[i].cpu_worker.lanes ? 40.0 * scale * fastest / prior[i] : 3.0 * scale;
+}
 
 // A worker's measured seconds-per-plot from its own completions, anchored on its
 // first (cold) plot the way the ETA and the governor do — 0 until it has two, so

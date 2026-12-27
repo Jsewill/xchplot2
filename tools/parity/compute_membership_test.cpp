@@ -2,6 +2,7 @@
 #include "compute_pool_fixture.hpp"
 #include <fstream>
 #include <algorithm>
+#include <atomic>
 #include <iostream>
 #include <thread>
 #include <future>
@@ -424,6 +425,38 @@ void pairing_transport()
         require(!server.pairing() && server.peer_node_id() == issuer.node_id, "pairing listener lost mutual TLS on a normal session");
         rejects([&] { client.send(Message::Pairing, {}); });
         client.send(Message::Control, {}); require(server.receive().type == Message::Control, "authenticated control frame did not arrive");
+    }
+    {
+        // Cancel after the request is sent, before an otherwise valid approval
+        // reaches the applicant. No scheduling delays are needed for this race.
+        std::atomic<bool> stopped{false};
+        auto const path = directory.path / "stopped";
+        auto broker = std::async(std::launch::async, [&]
+        {
+            auto policy = listener.accept(2000);
+            require(policy.receive().payload.empty(), "missing enrollment policy query");
+            Writer offer; offer.u8(uint8_t(PairingReply::Policy)); offer.u8(uint8_t(PairingPolicy::Open)); offer.u8(1);
+            policy.send(Message::Pairing, offer.data()); policy.close();
+            auto peer = listener.accept(2000);
+            auto frame = peer.receive(); Reader query(frame.payload);
+            (void)query.string(64);
+            auto request = read_pairing_request(query.bytes(pairing_request_limit), issuer.pool_id);
+            query.finish();
+            auto decision = decide_pairing(issuer, request, true, {}, PairingPolicy::Open);
+            Writer reply(pairing_reply_limit); reply.u8(uint8_t(PairingReply::Decided));
+            reply.bytes(decision); reply.bytes(pool_policy(issuer.tls.membership_directory));
+            stopped.store(true);
+            peer.send(Message::Pairing, reply.data());
+        });
+        Enrollment enrollment{endpoint, "phone", "worker", until()};
+        enrollment.cancelled = [&] { return stopped.load(); };
+        auto client = Channel::connect_pairing(endpoint, issuer.pool_id, until());
+        std::string error;
+        try { (void)enrollment.join(std::move(client), path, {}); }
+        catch (std::runtime_error const& e) { error = e.what(); }
+        broker.get();
+        require(error == "pool enrollment cancelled" && !load_pool(path),
+            "an approval arriving after cancellation installed a pool");
     }
     tls.pairing_listener = false;
     Listener closed({"127.0.0.1", 0}, tls);

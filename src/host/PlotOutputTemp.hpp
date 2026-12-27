@@ -65,7 +65,7 @@ struct PlotOutputTemp {
 #ifdef _WIN32
         int const fd = create_storage_temp(path, 0, permissions);
 #else
-        int const fd = ::mkstemp(path.data());
+        int const fd = temp_file(path.data());
 #endif
         if (fd < 0) throw std::system_error(errno, std::generic_category(), "create temporary file for " + path_text(destination));
 #ifndef _WIN32

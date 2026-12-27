@@ -106,6 +106,16 @@ def farming_plan_rows(body):
     return rows
 
 
+def inspection_path(path):
+    """Use the native long name for fixture I/O while the CLI receives its ordinary spelling."""
+    if os.name != "nt":
+        return path
+    name = str(path.absolute())
+    if name.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
+
+
 def private_record(directory, name):
     return directory / ".xchplot2" / name
 

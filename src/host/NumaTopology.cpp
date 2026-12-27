@@ -19,9 +19,7 @@
 // the right answer for a platform we cannot pin on. Windows is a supported
 // build target (see the _WIN32 branches in GpuBufferPool.cpp), so only the
 // affinity call is walled off — not the header, and not the callers.
-#ifdef __linux__
-#include <sched.h>
-#elif defined(_WIN32)
+#ifdef _WIN32
 #include "host/GroupHarvesterProfile.hpp"
 #endif
 
@@ -164,17 +162,11 @@ static bool set_thread_cpus(std::vector<int> const& cpus)
     return false;
 #else
     int const last = *std::max_element(cpus.begin(), cpus.end());
-    if (last < 0) return false;
-    size_t const count = size_t(last) + 1;
-    auto* mask = CPU_ALLOC(count);
-    if (!mask) return false;
-    auto const bytes = CPU_ALLOC_SIZE(count);
-    CPU_ZERO_S(bytes, mask);
-    for (int c : cpus) if (c >= 0) CPU_SET_S(c, bytes, mask);
+    LinuxCpuMask mask;
+    if (last < 0 || last == INT_MAX || !mask.reset(last + 1)) return false;
+    for (int c : cpus) if (c >= 0) mask.add(c);
     // Linux copies this thread's mask to the native generator's child lanes.
-    bool const pinned = ::sched_setaffinity(0, bytes, mask) == 0;
-    CPU_FREE(mask);
-    return pinned;
+    return mask.apply();
 #endif
 }
 
@@ -182,11 +174,9 @@ std::vector<int> current_thread_cpus()
 {
     std::vector<int> out;
 #ifdef __linux__
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (::sched_getaffinity(0, sizeof(set), &set) != 0) {
-        // A kernel mask larger than cpu_set_t returns EINVAL. procfs exposes
-        // the same per-thread mask without a fixed processor limit.
+    LinuxCpuMask set;
+    if (!set.read()) {
+        // procfs can still expose the per-thread mask if the syscall fails.
         std::ifstream status("/proc/thread-self/status");
         std::string line;
         while (std::getline(status, line)) {
@@ -195,8 +185,8 @@ std::vector<int> current_thread_cpus()
         }
         return out;
     }
-    for (int c = 0; c < CPU_SETSIZE; ++c) {
-        if (CPU_ISSET(c, &set)) out.push_back(c);
+    for (int c = 0; c < set.width(); ++c) {
+        if (set.contains(c)) out.push_back(c);
     }
 #endif
     return out;

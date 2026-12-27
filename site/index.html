@@ -260,7 +260,7 @@
             In this test, an Android emulator generated each member. The computer with the drives assembled
             the files. “Members on disk” shows how much work reached its destination.
           </p>
-          <a href="guide.html#android">See how to connect a phone ↗</a>
+          <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/phone.md#help-a-running-fill">Help a running fill from Android ↗</a>
         </div>
         <figure class="shot">
           <a href="screens/dashboard.png"
@@ -308,15 +308,6 @@
                 >v2 Plot NFT</a
               >, even for self-pooling. Never enter a private key.
             </p>
-            <div class="terminal">
-              <pre id="fill"><code>xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
-              <button hidden data-id="fill" aria-label="Copy fill command">Copy</button>
-            </div>
-            <p class="tip">
-              This keeps existing plots. If no drives are mounted beneath the folder, it fills the folder
-              itself. Use
-              <code>--compute off</code> if you want local plotting only.
-            </p>
             <details>
               <summary>Preview the drives first <span>Optional</span></summary>
               <p>
@@ -324,10 +315,20 @@
                 the exact path can also qualify.
               </p>
               <div class="terminal">
-                <pre id="preview"><code>xchplot2 plan /mnt/farm</code></pre>
+                <pre id="preview"><code>xchplot2 fill /mnt/farm --no-replot --plan-only</code></pre>
                 <button hidden data-id="preview" aria-label="Copy preview command">Copy</button>
               </div>
             </details>
+            <p class="tip">
+              <code>--no-replot</code> keeps existing plots and prevents a saved replot from resuming.
+              <strong>If no drives are mounted beneath the folder,
+              it fills the folder itself.</strong> To require mounted drives, replace the path with
+              <code>--discover-drives /mnt/farm</code>. Add <code>--compute off</code> to plot locally.
+            </p>
+            <div class="terminal">
+              <pre id="fill"><code>xchplot2 fill /mnt/farm --no-replot -f FARMER_KEY -c POOL_ADDRESS --tui</code></pre>
+              <button hidden data-id="fill" aria-label="Copy fill command">Copy</button>
+            </div>
           </div>
         </article>
         <article>
@@ -337,8 +338,8 @@
           </div>
           <div class="instructions">
             <p>
-              Join while the fill runs. Select your compute pool if prompted, then leave the worker running.
-              It needs no plotting keys.
+              Join while the fill runs. Leave the worker running. It needs no plotting keys.
+              To change a saved pool, add <code>--tui</code> when you join again.
             </p>
             <div class="terminal">
               <pre id="join"><code>xchplot2 compute join</code></pre>
@@ -396,11 +397,14 @@
         <div class="endnote">
           <div>
             <h3>How fast is your machine?</h3>
-            <p>Run <code>xchplot2 bench</code> locally to measure full-size plots without farming keys.</p>
+            <p>
+              Measure full-size plots without farming keys. Run <code>xchplot2 bench</code> for the
+              default GPU or <code>xchplot2 bench --devices cpu</code> for the CPU.
+            </p>
           </div>
           <a
             class="outline"
-            href="https://github.com/Jsewill/xchplot2/blob/main/guides/verify-and-bench.md#benchmark-a-device"
+            href="https://github.com/Jsewill/xchplot2/blob/main/guides/verify-and-bench.md"
             >Benchmark guide <span aria-hidden="true">↗</span></a
           >
         </div>
@@ -428,9 +432,13 @@
           <details>
             <summary>How was it checked?</summary>
             <p>
-              We verified a desktop CPU plot with <code>xchplot2 verify --full</code>. Your browser made the
-              same plot from the same inputs and matched its SHA-256 digest.
+              Your file matches the SHA-256 digest of a verified desktop CPU plot made from the same inputs.
+              To check the proofs yourself, save the file and run this in your download folder.
             </p>
+            <div class="terminal">
+              <pre id="try-verify"><code>xchplot2 verify practice.gplot --full --devices cpu</code></pre>
+              <button hidden data-id="try-verify" aria-label="Copy verification command">Copy</button>
+            </div>
             <code id="try-digest"></code>
           </details>
         </div>
@@ -440,9 +448,9 @@
         </div>
         <div class="try-tip">
           <p>
-            This sample can’t be farmed. For full-size k28 speed on your computer,
-            <a href="https://github.com/Jsewill/xchplot2/releases/latest">install xchplot2</a> and run
-            <code>xchplot2 bench</code>.
+            This sample can’t be farmed. To time full-size k28 plots,
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives">install xchplot2</a>.
+            Run <code>xchplot2 bench</code> for the default GPU or add <code>--devices cpu</code> for the CPU.
           </p>
           <a href="plotter/licenses.txt">Licenses</a>
         </div>

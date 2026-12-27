@@ -17,6 +17,7 @@ pub(super) struct Pool {
     broker: String,
     id: String,
     note: String,
+    pub forwarding: Option<&'static str>,
     // A process handle belongs only to an isolated broker we launched.
     process: Option<Mutex<Process>>,
     state: Mutex<State>,
@@ -24,9 +25,21 @@ pub(super) struct Pool {
 }
 struct State {
     verified: BTreeSet<String>,
+    last_verified: String,
     result: Value,
     started: Instant,
     approved: bool,
+}
+
+impl State {
+    fn result_for(&self, phone: Option<&str>) -> Value {
+        // Paired phones can take turns without another approval. Keep the
+        // check controls and any error visible even if the worker changes.
+        if self.result["stage"] == "verified" && phone.is_some_and(|id| id != self.last_verified) {
+            return json!({});
+        }
+        self.result.clone()
+    }
 }
 
 fn number(v: &Value) -> Result<u64> {
@@ -39,6 +52,78 @@ fn workers(v: &Value) -> Result<&[Value]> {
         .map(Vec::as_slice)
         .ok_or_else(|| "Waiting for the phone broker.".into())
 }
+
+// The broker counts deliveries from every paired phone. A phone can
+// disconnect and reconnect during the test, so compare the assignments too.
+fn delivery_bytes(before: &Value, after: &Value, k: u8, count: u32) -> Result<u64> {
+    const CHANGED: &str =
+        "The worker changed. Keep just one phone lending until verification finishes.";
+    let [phone] = workers(before)? else {
+        return Err(CHANGED.into());
+    };
+    let [current] = workers(after)? else {
+        return Err(CHANGED.into());
+    };
+    if current["identity"] != phone["identity"] || current["instance"] != phone["instance"] {
+        return Err(CHANGED.into());
+    }
+    fn jobs(snapshot: &Value) -> Result<&[Value]> {
+        snapshot["jobs"]
+            .as_array()
+            .filter(|_| snapshot["truncated"] == false)
+            .map(Vec::as_slice)
+            .ok_or_else(|| {
+                "Incomplete task history. Restart the phone session and try again.".into()
+            })
+    }
+    let mut previous = 0;
+    for job in jobs(before)? {
+        previous = previous.max(number(&job["id"])?);
+    }
+    let mut remaining = u64::from(count);
+    for job in jobs(after)? {
+        if number(&job["id"])? <= previous || job["kind"] == "encode" {
+            continue;
+        }
+        if job["worker_identity"] != phone["identity"]
+            || job["worker_instance"] != phone["instance"]
+            || job["kind"] != "generate-cpu"
+            || job["k"] != k
+        {
+            return Err(CHANGED.into());
+        }
+        remaining = remaining
+            .checked_sub(number(&job["work_units"])?)
+            .ok_or(CHANGED)?;
+    }
+    let first = &before["validated_deliveries"];
+    let last = &after["validated_deliveries"];
+    if remaining != 0
+        || number(&last["generation_members"])?.checked_sub(number(&first["generation_members"])?)
+            != Some(u64::from(count))
+    {
+        return Err(
+            "Could not confirm every member. Keep the phone connected and try again.".into(),
+        );
+    }
+    number(&last["payload_bytes"])?
+        .checked_sub(number(&first["payload_bytes"])?)
+        .ok_or_else(|| "The broker restarted. Pair again.".into())
+}
+fn slots(worker: &Value) -> Option<(u64, u64)> {
+    worker["capacity"]["slots"]
+        .as_u64()
+        .zip(worker["reserved"]["slots"].as_u64())
+}
+fn busy(worker: &Value) -> bool {
+    slots(worker).is_some_and(|(slots, used)| used > 0 && used >= slots)
+}
+fn accepting(worker: &Value) -> bool {
+    worker["generation_compatible"] == true
+        && worker["admission"] == "accepting"
+        && worker["capacity"]["cpus"].as_u64().is_some_and(|n| n > 0)
+        && slots(worker).is_some_and(|(slots, used)| used < slots)
+}
 fn ready(worker: &Value, checked: bool) -> bool {
     let hw = &worker["hardware"];
     let Some(offered) = hw["partition"]["host_bytes"].as_u64() else {
@@ -48,13 +133,12 @@ fn ready(worker: &Value, checked: bool) -> bool {
         return false;
     };
     checked
-        && worker["admission"] == "accepting"
+        && accepting(worker)
         && offered > 512 * MIB
         && offered > standing
         && worker["capacity"]["host_bytes"]
             .as_u64()
             .is_some_and(|v| v >= offered - standing)
-        && worker["capacity"]["cpus"].as_u64().is_some_and(|n| n > 0)
         && worker["reserved"]["slots"] == 0
 }
 
@@ -75,9 +159,11 @@ impl Pool {
             broker: String::new(),
             id: String::new(),
             note: String::new(),
+            forwarding: None,
             process: None,
             state: Mutex::new(State {
                 verified: BTreeSet::new(),
+                last_verified: String::new(),
                 result: json!({}),
                 started: Instant::now(),
                 approved: false,
@@ -87,6 +173,10 @@ impl Pool {
         if let Some(address) = existing {
             pool.broker = address.to_string();
             pool.note="Use the existing pool's approval screen. Closing this page leaves that pool running.".into();
+            // The phone page can be on Wi-Fi even when the broker is local.
+            if *address.ip() == super::LOCAL {
+                pool.forwarding = Some("127.0.0.1 refers to the Android device. Pairing requires USB or emulator port forwarding. For direct Wi-Fi, restart the phone session with --broker set to the pool's LAN address and port.");
+            }
         } else if !groups {
             pool.note =
                 "Practice plots are available. This build does not host Android workers.".into();
@@ -140,6 +230,11 @@ impl Pool {
                     "off",
                     "--pairing",
                     "on",
+                    "--max-workers",
+                    "1",
+                    // Keep all recent assignments within one status listing.
+                    "--max-tasks",
+                    "128",
                 ],
             )
             .spawn()
@@ -183,12 +278,14 @@ impl Pool {
 
     pub fn info(&self) -> Value {
         json!({"broker":self.broker,"pool":self.id.get(..12).unwrap_or(""),"identity":self.id,
-            "note":self.note,"managed":self.process.is_some()})
+            "note":self.note,"managed":self.process.is_some(),"forwarding":self.forwarding})
     }
 
     fn compute(&self, engine: &Engine, args: &[&str]) -> Result<Value> {
         if !self.alive() {
-            return Err("The test broker is unavailable. Restart xchplot2 phone.".into());
+            return Err(
+                "The test broker is unavailable. Restart the phone session on the computer.".into(),
+            );
         }
         let mut command = vec!["compute"];
         command.extend_from_slice(args);
@@ -228,17 +325,31 @@ impl Pool {
             .collect())
     }
 
-    pub fn dashboard(&self, engine: &Engine) -> Result<Value> {
+    pub fn dashboard(&self, engine: &Engine) -> Value {
         let mut info = self.info();
-        if self.process.is_none() {
-            return Ok(info);
+        if self.process.is_some() {
+            if let Err(error) = self.status(engine, &mut info) {
+                // The lab still owns its broker and can cancel the local
+                // check even when the broker cannot report its workers.
+                info["note"] = json!(error);
+                info["result"] = self.state.lock().unwrap().result.clone();
+            }
         }
+        info
+    }
+
+    fn status(&self, engine: &Engine, info: &mut Value) -> Result<()> {
         let snapshot = self.snapshot(engine)?;
-        let pending = self.pending(engine)?;
         let workers = workers(&snapshot)?;
+        let pending = if workers.is_empty() {
+            self.pending(engine)?
+        } else {
+            Vec::new()
+        };
         let one = if let [one] = workers { Some(one) } else { None };
+        let phone = one.and_then(|w| w["identity"].as_str());
         let state = self.state.lock().unwrap();
-        let mut result = state.result.clone();
+        let mut result = state.result_for(phone);
         if result["stage"] == "working" {
             result["elapsed"] = json!(state.started.elapsed().as_secs());
             result["active"] =
@@ -250,9 +361,7 @@ impl Pool {
                         && job["k"] == result["k"]
                         && job["state"] == "running"));
         }
-        let checked = one
-            .and_then(|w| w["identity"].as_str())
-            .is_some_and(|id| state.verified.contains(id));
+        let checked = phone.is_some_and(|id| state.verified.contains(id));
         info["count"] = json!(workers.len());
         info["approved"] = json!(state.approved);
         info["result"] = result;
@@ -260,8 +369,10 @@ impl Pool {
         info["delivered"] = snapshot["validated_deliveries"]["generation_members"].clone();
         info["checked"] = json!(checked);
         info["large"] = json!(one.is_some_and(|w| ready(w, checked)));
-        info["accepting"] = json!(one.is_some_and(|w| w["admission"] == "accepting"));
-        Ok(info)
+        info["incompatible"] = json!(one.is_some_and(|w| w["generation_compatible"] != true));
+        info["busy"] = json!(one.is_some_and(busy));
+        info["accepting"] = json!(one.is_some_and(accepting));
+        Ok(())
     }
 
     pub fn decide(&self, engine: &Engine, decision: &str, request: &str) -> Result<()> {
@@ -285,15 +396,21 @@ impl Pool {
         if !matches!(k, 18 | 22 | 28) {
             return Err("Choose k18, k22 or k28.".into());
         }
-        engine.room(k)?;
         let snapshot = self.snapshot(engine)?;
         let [w] = workers(&snapshot)? else {
             return Err("Start lending on just one phone first.".into());
         };
-        if w["admission"] != "accepting" {
+        if w["generation_compatible"] != true {
+            return Err("The phone and computer use different plotters. Install the matching Android app and start lending again.".into());
+        }
+        if busy(w) {
+            return Err("The phone is finishing another task. Wait for it to become ready.".into());
+        }
+        if !accepting(w) {
             return Err("Wait for the phone to be ready.".into());
         }
-        let mut state = self.state.lock().unwrap();
+        engine.room(k)?;
+        let state = self.state.lock().unwrap();
         let id = w["identity"].as_str().ok_or("Cannot identify the phone.")?;
         if w["instance"].as_str().is_none() {
             return Err("Reconnect the Android worker.".into());
@@ -301,20 +418,25 @@ impl Pool {
         if k == 28 && !ready(w, state.verified.contains(id)) {
             return Err("Pass a small check first. Then stop lending, choose Auto k28 and start lending again.".into());
         }
+        // A cancellation after launch must survive until the check thread runs.
         self.cancel.store(false, Ordering::Relaxed);
-        state.started = Instant::now();
-        state.result = json!({"stage":"working","k":k});
         Ok(snapshot)
     }
 
     pub fn complete(&self, engine: &Engine, k: u8, before: Value) {
+        // Only publish a running check once the thread has actually started.
+        {
+            let mut state = self.state.lock().unwrap();
+            state.started = Instant::now();
+            state.result = json!({"stage":"working","k":k});
+        }
         let result = self.test(engine, k, &before);
         let mut state = self.state.lock().unwrap();
         match result {
             Ok(test) => {
-                state
-                    .verified
-                    .insert(before["workers"][0]["identity"].as_str().unwrap().into());
+                let phone = before["workers"][0]["identity"].as_str().unwrap();
+                state.verified.insert(phone.into());
+                state.last_verified = phone.into();
                 println!(
                     "[phone] Android k{k} matched. {} full proofs verified.",
                     test["proofs"]
@@ -378,23 +500,7 @@ impl Pool {
         let seconds = (start.elapsed().as_secs_f64() * 100.).round() / 100.;
         self.state.lock().unwrap().result = json!({"stage":"checking","k":k});
         let after = self.snapshot(engine)?;
-        let first = &before["validated_deliveries"];
-        let last = &after["validated_deliveries"];
-        if workers(&after)?.len() != 1
-            || after["workers"][0]["instance"] != before["workers"][0]["instance"]
-            || after["workers"][0]["identity"] != before["workers"][0]["identity"]
-            || number(&last["generation_members"])?
-                .checked_sub(number(&first["generation_members"])?)
-                != Some(u64::from(count))
-        {
-            return Err(
-                "The worker changed. Keep just one phone lending until verification finishes."
-                    .into(),
-            );
-        }
-        let transferred = number(&last["payload_bytes"])?
-            .checked_sub(number(&first["payload_bytes"])?)
-            .ok_or("The broker restarted. Pair again.")?;
+        let transferred = delivery_bytes(before, &after, k, count)?;
         let mut file = File::open(path.join("out/member.gplot")).map_err(|e| e.to_string())?;
         let mut hash = Sha256::new();
         let mut block = vec![0; 1024 * 1024];
@@ -425,10 +531,94 @@ impl Pool {
 mod tests {
     use super::*;
     #[test]
+    fn forwarding_depends_on_the_broker_address() {
+        extern "C" fn not_cancelled() -> bool {
+            false
+        }
+        extern "C" fn no_room(_: *const std::ffi::c_char) -> u64 {
+            0
+        }
+        let engine = Engine::new(not_cancelled, no_room, "phone").unwrap();
+        let lan = Ipv4Addr::new(192, 168, 1, 20);
+        let local = Ipv4Addr::LOCALHOST;
+        let info = |page, broker| {
+            Pool::start(&engine, page, Some(SocketAddrV4::new(broker, 18444)), true).info()
+        };
+        let forwarded = info(lan, local);
+        assert_eq!(forwarded["broker"], "127.0.0.1:18444");
+        let note = forwarded["forwarding"].as_str().unwrap();
+        assert!(note.contains("port forwarding") && note.contains("--broker"));
+        assert_eq!(info(local, local), forwarded);
+        assert!(info(local, lan)["forwarding"].is_null());
+        assert!(info(lan, lan)["forwarding"].is_null());
+    }
+
+    #[test]
+    fn switching_paired_phones_hides_the_previous_phones_verification() {
+        let mut state = State {
+            verified: BTreeSet::from(["first".into(), "second".into()]),
+            last_verified: "second".into(),
+            result: json!({"stage":"verified","k":18}),
+            started: Instant::now(),
+            approved: true,
+        };
+        assert_eq!(state.result_for(Some("first")), json!({}));
+        assert_eq!(state.result_for(None), state.result);
+        assert_eq!(state.result_for(Some("second")), state.result);
+        for stage in ["working", "checking", "failed"] {
+            state.result = json!({"stage":stage});
+            assert_eq!(state.result_for(Some("first")), state.result);
+        }
+    }
+
+    #[test]
+    fn check_only_credits_the_phone_that_generated_all_members() {
+        let before = json!({"workers":[{"identity":"phone","instance":"run"}],
+            "truncated":false,"jobs":[{"id":7,"worker_identity":"previous"}],
+            "validated_deliveries":{"generation_members":3,"payload_bytes":30}});
+        let mut after = before.clone();
+        after["jobs"] = json!([
+            {"id":9,"kind":"generate-cpu","k":18,"worker_identity":"phone","worker_instance":"run","work_units":1},
+            {"id":7,"worker_identity":"previous"},
+            {"id":8,"kind":"generate-cpu","k":18,"worker_identity":"phone","worker_instance":"run","work_units":2}
+        ]);
+        after["validated_deliveries"] = json!({"generation_members":6,"payload_bytes":98});
+        assert_eq!(delivery_bytes(&before, &after, 18, 3).unwrap(), 68);
+        for (field, value) in [
+            ("worker_identity", json!("other")),
+            ("worker_instance", json!("restarted")),
+            ("work_units", json!(1)),
+            ("k", json!(22)),
+        ] {
+            let mut changed = after.clone();
+            changed["jobs"][2][field] = value;
+            assert!(delivery_bytes(&before, &changed, 18, 3).is_err());
+        }
+        after["truncated"] = json!(true);
+        assert!(delivery_bytes(&before, &after, 18, 3).is_err());
+    }
+
+    #[test]
+    fn wait_for_an_open_slot_before_starting_another_check() {
+        let mut w = json!({"admission":"accepting","generation_compatible":true,
+            "capacity":{"cpus":2,"slots":1},"reserved":{"slots":1}});
+        assert!(busy(&w) && !accepting(&w) && !ready(&w, true));
+        w["reserved"]["slots"] = json!(0);
+        assert!(!busy(&w) && accepting(&w));
+        w["capacity"]["cpus"] = json!(0);
+        assert!(!accepting(&w));
+        w["capacity"] = json!({"cpus":2});
+        assert!(!accepting(&w));
+    }
+    #[test]
     fn k28_requires_a_verified_worker_with_the_full_reviewed_allowance() {
         let mut w = json!({"admission":"accepting","hardware":{"partition":{"host_bytes":3258974208u64},"standing_host_bytes":37688902},
-            "capacity":{"host_bytes":3221285306u64,"cpus":2},"reserved":{"slots":0}});
+            "capacity":{"host_bytes":3221285306u64,"cpus":2,"slots":1},"reserved":{"slots":0}});
         assert!(!ready(&w, false));
+        assert!(!ready(&w, true));
+        w["generation_compatible"] = json!(false);
+        assert!(!ready(&w, true));
+        w["generation_compatible"] = json!(true);
         assert!(ready(&w, true));
         w["capacity"]["host_bytes"] = json!(3221285305u64);
         assert!(!ready(&w, true));

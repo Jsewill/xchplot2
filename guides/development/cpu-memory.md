@@ -11,18 +11,18 @@ For GPU workers, see [reducing memory use in GPU plotting](gpu-memory.md).
 
 ## How much memory to allow
 
-These are per-worker allowances in MiB, rounded up. The direct layout
+These are k28 strength-2 allowances per worker in MiB, rounded up. The direct layout
 stores the match values alongside each row. The dense layout groups
 rows that share part of a match value. Packing takes CPU time, but
 smaller rows can let more threads work at the same time.
 
 | Threads | Direct (MiB) | Dense (MiB) |
 |---:|---:|---:|
-| 1 | 4,475 | 3,864 |
-| 4 | 4,601 | 3,890 |
-| 8 | 4,649 | 3,924 |
-| 16 | 4,734 | 3,994 |
-| 24 | 4,779 | 4,063 |
+| 1 | 4,475 | 3,821 |
+| 4 | 4,601 | 3,838 |
+| 8 | 4,649 | 3,873 |
+| 16 | 4,734 | 3,942 |
+| 24 | 4,779 | 4,011 |
 
 For k28, **replay** packs the first table more tightly. If the second
 table won't fit alongside it, the worker rebuilds the first table
@@ -36,14 +36,28 @@ the dense or direct layout.
 | 3,052 MiB | 16 | 3 |
 | 3,456 MiB | 16 | 2 |
 | 3,552 MiB | 24 | 2 |
-| 3,840 MiB | 16 | 1 |
+| 3,720 MiB | 12 | 1 |
+| 3,808 MiB | 16 | 1 |
 
 Each thread needs space for partially filled blocks and a temporary index.
 At 3,456 MiB, limiting the team to 16 threads makes room for half a
-member at a time. At 3,840 MiB the same trade-off saves another pass.
+member at a time. At 3,720 MiB, 12 threads can finish in one pass.
+At 3,808 MiB, up to 16 threads can do that.
 Once dense tables allow as many threads, the worker prefers those.
 The scheduler avoids requesting a larger batch just to fill spare RAM
 when that would force the worker to repeat generation.
+
+With automatic CPU workers, the planner estimates when the last member
+will finish. It compares whole members, using each worker's thread count
+and the number of passes its RAM allowance permits. On two four-core
+sockets sharing 6,912 MiB, for example, it can run two members in turn on
+one socket. For a batch of four, it can assign three single-pass members
+to one socket while the other generates one member in three passes.
+
+Each worker keeps its share while it waits to start. After two completions
+on a worker, the scheduler uses its measured rate to decide whether to give
+it more work near the end of the batch. An explicit worker count still
+takes priority when it fits.
 
 The allowance covers generation, sorting and worker overhead. The OS,
 other programs, transfers, group assembly and RAM-backed output also
@@ -57,7 +71,7 @@ one synthetic CPU plot. The benchmark removes the output afterward.
 xchplot2 bench -d cpu --cpu-workers 1 --max-host-ram 4GiB -k 28 -s 2 -n 1 --warmup 0 -o /mnt/plots
 ```
 
-Change `4GiB` to `3840MiB`, `3584MiB`, `3456MiB` or `3GiB` to try the smaller layouts.
+Change `4GiB` to `3808MiB`, `3720MiB`, `3584MiB`, `3456MiB` or `3GiB` to try the smaller layouts.
 With CPU-only `bench` and `batch`, `--max-host-ram min` selects one
 worker at its smallest supported allowance.
 Add `--phase-timing on` to see `tables=direct`, `tables=dense` or
@@ -97,6 +111,12 @@ its metadata and retained X bits. That reduces the second table from
 13 to 11 bytes per row, plus the counts. One side of a match can read
 metadata directly. The other side reconstructs the slot from the counts
 and the four saved bits, including when several rows share one slot.
+
+With multiple passes, the CPU worker reads the compact rows it needs
+directly. It reuses memory between passes, releasing enough pages to
+store the sorted fragments that must survive until the final merge.
+This reduces [page allocation work](../measurements/processors.md#december-26-cpu-memory-reuse)
+at the same RAM limit.
 
 A smaller window sometimes costs another pass. The useful comparison is
 time to a published member at a given memory limit. More workers can
@@ -277,13 +297,25 @@ all 50 full-proof checks. [Reproduce the comparison](../../contrib/pos2-referenc
 The worker stores each initial X value in four bytes and rebuilds its
 match slot when needed. Rows in the first match table share two prefix
 bytes with their neighbors. Each row then needs only five bytes of its
-own. At 3,840 MiB all four sections of the second table fit, so the
-worker can generate every fragment in one pass.
+own. The worker indexes the second table with four-bit counts. Each
+count of 15 continues in the next slot, so long runs retain every row.
+The temporary index reserves about 65 MiB at k28. When several match
+keys share a rebuilt region, the worker reuses the first half of its
+memory as soon as those keys finish. With 12 threads, all four sections
+fit within a 3,720 MiB worker allowance. The saved
+plot has the same contents regardless of how many passes it took.
 
 With a smaller allowance the first pass produces half of the final
 fragments. The worker sorts them and stores the differences between
 neighbors. If enough room remains, the second pass finishes the other
 half. Otherwise two more passes each produce one quarter.
+
+In a partial pass, one section of the second table is only read
+from the left. The worker reads its nine-byte rows in place, saving
+a full copy into the eleven-byte indexed layout. Between passes it
+reserves space for the sorted result, then reuses the remaining
+memory for the next tables. This reduces the number of pages the
+operating system has to allocate again.
 
 The writer sorts only the last pass. As it prepares each output window,
 it merges in the earlier fragments, preserving repeated values. Each
@@ -305,10 +337,10 @@ A full k28 run under 2 GiB remains unproven.
 
 ### What remains to measure
 
-The dense [memory model](../../src/host/CpuPlotMemory.hpp) puts matching
-at **3,890 MiB** and sorting at **3,832 MiB** for this worker, rounded up
-with worker overhead. These phases run in sequence. Both must fit.
-Dropping to one thread saves only 26 MiB on the overall allowance.
+The dense [memory model](../../src/host/CpuPlotMemory.hpp) allows
+**3,838 MiB** for this four-thread worker, including worker overhead.
+Matching and sorting run in sequence. Both must fit.
+Dropping to one thread saves only 17 MiB on the overall allowance.
 These are allocation estimates. Measure the whole process separately,
 including any network buffers and assembly running in it.
 

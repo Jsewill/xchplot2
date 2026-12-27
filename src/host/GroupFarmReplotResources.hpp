@@ -85,6 +85,7 @@ struct ReplotSupervision
     uint64_t controller_ram_bytes = 0, adapter_ram_bytes = 0, adapter_cpu_threads = 0, adapter_timeout_us = 0;
     std::vector<std::filesystem::path> source_roots;
     bool allow_missing_roots = false;
+    bool supervision_only = false;
 };
 class ReplotResourcesUnavailable : public std::runtime_error
 {
@@ -425,6 +426,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     using namespace resource_detail;
     validate(profile); auto const& native = profile.native;
     NativeRequest result; result.host = profile_detail::host_name();
+    result.supervision_only = supervision.supervision_only;
     result.compute_enabled = !args.pool_broker.empty();
     require(result.compute_enabled || (!args.automatic_compute && !args.compute_session && !args.pool_offer_ram &&
         !args.pool_offer_cpus && !args.pool_offer_vram && !args.pool_codec_ram), "compute service/client options have no reviewed broker scope");
@@ -447,9 +449,10 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     require(result.cpu_threads && result.cpu_threads <= cpus, "migration construction workers exceed available CPU capacity");
     result.batch_members = std::min(args.batch, native.max_batch_members);
     result.gpu_bytes = gpu_bytes; result.gpu_identity = std::move(gpu_identity);
-    result.standing_gpu_bytes = args.backend == "gpu" && !result.compute_enabled ? native.standing_gpu_bytes : 0;
+    result.standing_gpu_bytes = args.backend == "gpu" && !result.compute_enabled && !result.supervision_only ? native.standing_gpu_bytes : 0;
     result.gpu_binding_verified = !result.gpu_identity.empty();
-    require((result.compute_enabled && !gpu_bytes) || (args.backend == "cpu" && !gpu_bytes) || (args.backend == "gpu" && gpu_bytes && result.gpu_binding_verified),
+    require(((result.compute_enabled || result.supervision_only || args.backend == "cpu") && !gpu_bytes) ||
+            (args.backend == "gpu" && gpu_bytes && result.gpu_binding_verified),
             "migration backend requires exact bounded CPU or physically identified GPU execution");
     result.construction_us = native.max_construction_us; result.verification_us = native.max_verification_us;
     // New policies install a conservative worker affinity before solver fanout.
@@ -497,7 +500,7 @@ inline NativeRequest replot_native_request(pos2gpu::GroupOptions const& args, Pr
     result.source_resources = mappings(std::move(supervision.source_roots), native.source_resources);
     (void)replot_milliseconds(result.construction_us);
     Stage check; check.name = "native-execution-binding";
-    bind_native_stage(profile, result, 0, check, true, false);
+    if (!result.supervision_only) bind_native_stage(profile, result, 0, check, true, false);
     // Proof envelopes are checked only for batches selected by the saved policy.
     // A completed earlier sample cannot charge proof work to the remaining suffix.
     bind_native_stage(profile, result, 0, check, false, false);

@@ -161,6 +161,7 @@ pub fn guided(ctx: &ContextHost) -> Result<()> {
     match choice {
         1 => status(ctx, Some(&id), true),
         2 | 6 => process(
+            ctx,
             &Node::open(ctx)?,
             &store,
             &record,
@@ -180,9 +181,16 @@ pub fn guided(ctx: &ContextHost) -> Result<()> {
             super::hire::resume(ctx, &id, false, Some(&route))
         }
         4 => {
-            println!(
-                "Accepted work still needs to be settled. Stopping does not submit a transaction."
-            );
+            if buyer {
+                println!(
+                    "If the buyer is running, pause it with Ctrl+C. Leave the provider running."
+                );
+                println!(
+                    "The provider may automatically settle accepted work and return unused funds."
+                );
+            } else {
+                println!("Pause earn with Ctrl+C first. Review the payout and any refund after stopping.");
+            }
             if !guide::confirm("Stop this order?")? {
                 return Ok(());
             }
@@ -231,7 +239,7 @@ fn list(
             let order = r.order();
             let unit = order.unit();
             let asset = order.offer().asset;
-            let accepted = r.completed.len() as u64 * order.group_price()?;
+            let accepted = r.authorized()?;
             let pending_reply = r
                 .local
                 .as_ref()
@@ -285,9 +293,10 @@ fn list(
                 continue;
             }
             println!(
-                "\n{} · {role} · {state} · {:?}",
+                "\n{} · {role} · {state} · {:?} · {}",
                 short(order_id),
-                order.payment
+                order.payment,
+                order.offer().plot_format
             );
             println!(
                 "  {} accepted  {}/{} · {} per {unit} · {} authorized of {}",
@@ -298,6 +307,13 @@ fn list(
                 asset.display(accepted),
                 asset.display(order.total()?)
             );
+            if order.members() > 1 {
+                println!(
+                    "  {} members per file · {} per member",
+                    order.members(),
+                    asset.display(order.offer().price)
+                );
+            }
             println!(
                 "  Delivery by {} · refunds from {}",
                 when(order.deliver_by),
@@ -316,7 +332,7 @@ fn list(
                         buyer.destination.path.display(),
                         buyer.delivered_receipts
                     );
-                    if let Some(m) = r.assigned {
+                    if let Some(m) = r.assigned.filter(|_| r.available(time)) {
                         println!(
                             "  Waiting for group {} · collection {} · member {}",
                             short(m.group),
@@ -334,7 +350,13 @@ fn list(
                 }
                 let id = short(order_id);
                 if !r.cancelled && (r.available(time) || pending_reply) {
-                    println!("  Continue with {command} resume {id}");
+                    if r.assigned.is_some() && buyer.handoff.is_none() && !pending_reply {
+                        println!(
+                            "  If the same fill still needs this member, run {command} resume {id}"
+                        );
+                    } else {
+                        println!("  Continue with {command} resume {id}");
+                    }
                     if order.is_fill() && !r.finished() {
                         println!("  If the farm has moved on, stop buying work with {command} cancel {id}");
                     }
@@ -357,6 +379,15 @@ fn list(
                 for (index, invoice) in node.lookup(&invoices(&r)?)?.into_iter().enumerate() {
                     if invoice.payments.is_empty() {
                         println!("  Invoice {} · no confirmed deposit found", index + 1);
+                    }
+                    if r.local.is_some()
+                        && order.payment == Payment::Escrow
+                        && [&invoice.payments, &invoice.allowances]
+                            .iter()
+                            .any(|entries| entries.len() > 1 && entries.iter().any(|d| !d.spent))
+                    {
+                        println!("  Several deposits on this invoice. Check each coin. Do not pay again.");
+                        println!("  For a fresh duplicate, review undo with --coin. Use refund to check when other deposits can be returned.");
                     }
                     for (deposit, allowance) in invoice
                         .payments
@@ -386,9 +417,10 @@ fn list(
             id.is_none(),
             "No matching order. Check the ID, --network and --profile."
         );
-        println!("No orders in this profile. Try xchplot2 market demo.");
+        println!("No orders in this profile. Try {command} demo.");
     } else if !check_chain && !brief {
-        println!("\nLocal records only. Use market status --chain to check payments.");
+        let filter = id.map(|s| format!(" {s}")).unwrap_or_default();
+        println!("\nLocal records only. Use {command} status{filter} --chain to check payments.");
     }
     Ok(orders)
 }
@@ -404,6 +436,7 @@ pub enum Submission {
 // A restart re-enters here. process() recognizes an existing pending spend
 // and never raises its fee automatically.
 pub fn confirm_prepaid(
+    ctx: &ContextHost,
     node: &Node,
     store: &Store,
     record: &mut Record,
@@ -412,14 +445,12 @@ pub fn confirm_prepaid(
     let coin = record.deposit.context("Missing provider deposit")?;
     let id = short(record.id()?);
     let order = record.order();
-    let expected = order
-        .group_price()?
-        .checked_mul(record.completed.len() as u64)
-        .context("Provider payout is too large")?;
+    let expected = record.authorized()?;
     let asset = order.offer().asset;
     let ticket = Ticket::new(order, 0)?;
     if first_check {
         process(
+            ctx,
             node,
             store,
             record,
@@ -486,6 +517,7 @@ pub fn settle(ctx: &ContextHost, args: Settle, purpose: Purpose) -> Result<()> {
     );
     let coin = args.coin.as_deref().map(parse_id).transpose()?;
     process(
+        ctx,
         &Node::open(ctx)?,
         &store,
         &record,
@@ -659,6 +691,7 @@ fn action<'a>(
 }
 
 pub fn process(
+    ctx: &ContextHost,
     node: &Node,
     store: &Store,
     record: &Record,
@@ -821,7 +854,10 @@ pub fn process(
     }
     for (quote, deadline) in spends {
         let tx = node.submit(&quote.bundle, deadline)?;
-        println!("Submitted {tx}. Check confirmation with xchplot2 market status {id} --chain.");
+        println!(
+            "Submitted {tx}. Check confirmation with {} status {id} --chain.",
+            ctx.command()
+        );
     }
     Ok(())
 }

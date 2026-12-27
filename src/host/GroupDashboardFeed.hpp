@@ -378,10 +378,33 @@ inline size_t write_farm_observations(std::span<char> space, DashboardFrame cons
     auto remaining_ms = [now](auto expires) -> uint64_t {
         return expires > now ? std::chrono::ceil<std::chrono::milliseconds>(expires - now).count() : 0;
     };
-    std::vector<FarmActivity> activity;
-    for (auto const& o : frame.farm_observations)
+    // Reserve room for slow readers and gaps before quiet sources can fill
+    // the page. Write the selected records in owner order, including the
+    // original text-row references and the corresponding activity indices.
+    auto const count = std::min(frame.farm_observations.size(), DashboardFrame::farm_source_limit);
+    std::array<bool, DashboardFrame::farm_source_limit> selected{};
+    size_t remaining = data.size();
+    bool has_activity = false;
+    for (auto priority : DashboardFrame::FarmObservation::priorities) for (size_t i = 0; i < count; ++i)
     {
-        if (footer.sources == DashboardFrame::farm_source_limit) break;
+        auto const& o = frame.farm_observations[i];
+        auto const& w = o.window;
+        if (o.priority() != priority || o.source.empty() ||
+            o.source.size() > UINT16_MAX || o.scope.size() > UINT16_MAX) continue;
+        auto const active = (w.filtered_plots && w.filter_expires > now) || (w.forecast_plots && w.forecast_expires > now);
+        auto const extra = active ? sizeof(FarmActivity) + (has_activity ? 0 : sizeof(FarmActivityFooter)) : 0;
+        auto const numbers = w.completions ? farm_fields.size() * sizeof(uint64_t) : 0;
+        auto const bytes = sizeof(FarmHeader) + numbers + o.source.size() + o.scope.size() + extra;
+        if (bytes > remaining) continue;
+        selected[i] = true;
+        remaining -= bytes;
+        has_activity |= active;
+    }
+    std::vector<FarmActivity> activity;
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (!selected[i]) continue;
+        auto const& o = frame.farm_observations[i];
         auto const& w = o.window;
         FarmActivity a{}; a.source = footer.sources;
         if (w.filtered_plots && (a.filter_ms = remaining_ms(w.filter_expires))) a.filtered = w.filtered_plots;
@@ -392,19 +415,14 @@ inline size_t write_farm_observations(std::span<char> space, DashboardFrame cons
                 uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - o.sampled_at).count()) : 0;
             a.in_ms = w.forecast_in_ms ? *w.forecast_in_ms - std::min(*w.forecast_in_ms, age) : UINT64_MAX;
         }
-        auto const records = activity.size() + bool(a.filtered || a.forecast);
-        auto const extra = records ? sizeof(FarmActivityFooter) + records * sizeof(FarmActivity) : 0;
-        auto const numbers = w.completions ? farm_fields.size() * sizeof(uint64_t) : 0;
-        if (o.source.empty() || o.source.size() > UINT16_MAX || o.scope.size() > UINT16_MAX ||
-            sizeof(FarmHeader) + numbers + o.source.size() + o.scope.size() + extra > data.size()) continue;
         if (a.filtered || a.forecast) activity.push_back(a);
         FarmHeader h{o.deadline_ns.value_or(0), uint16_t(o.source.size()), uint16_t(o.scope.size()),
             o.fallback_row && *o.fallback_row < rows.size() && *o.fallback_row < 256 &&
                 rows[*o.fallback_row].section == Section::lookups ? uint16_t(*o.fallback_row) : uint16_t(UINT16_MAX),
             uint16_t(w.counts_known | (w.deadline_known << 1) | (w.incomplete << 2) | (w.log_observed << 3) |
-                (w.lookup_pressure ? (*w.lookup_pressure ? 48 : 16) : 0) | (numbers ? 64 : 0))};
+                (w.lookup_pressure ? (*w.lookup_pressure ? 48 : 16) : 0) | (w.completions ? 64 : 0))};
         put(&h, sizeof(h)); put(o.source.data(), o.source.size()); put(o.scope.data(), o.scope.size());
-        if (numbers) for (auto field : farm_fields) put(&(w.*field), sizeof(uint64_t));
+        if (w.completions) for (auto field : farm_fields) put(&(w.*field), sizeof(uint64_t));
         ++footer.sources;
     }
     footer.omitted = total(frame.farm_observations.size() - footer.sources, frame.omitted_farm_observations);
@@ -521,11 +539,18 @@ inline size_t write_observations(std::span<char> space, DashboardFrame const& fr
     auto data = space.first(space.size() - sizeof(footer));
     auto put = [&](void const* value, size_t size)
     { std::memcpy(data.data(), value, size); data = data.subspan(size); };
+    // A wait without its section looks like an ordinary reading to Actions.
+    // Reserve those runs before writing optional pools, graphs and labels.
+    size_t wait_bytes = 0;
+    for (auto const& rows : frame.rows)
+        for (size_t i = 0; i < std::min<size_t>(rows.size(), 256); ++i)
+            if (rows[i].section == Section::waiting && (!i || rows[i - 1].section != Section::waiting))
+                wait_bytes += sizeof(SectionRun);
     for (auto const& p : frame.job_pools)
     {
         if (footer.pools == DashboardFrame::Pool::limit) break;
         if (!farming_update_digest(p.id) || p.name.size() > 64 || p.policy.size() > 16 || p.endpoint.size() > 320 ||
-            sizeof(PoolHeader) + p.id.size() + p.name.size() + p.policy.size() + p.endpoint.size() > data.size()) continue;
+            sizeof(PoolHeader) + p.id.size() + p.name.size() + p.policy.size() + p.endpoint.size() + wait_bytes > data.size()) continue;
         PoolHeader h{uint16_t(p.endpoint.size()), uint8_t(p.name.size()), uint8_t(p.policy.size()),
             uint8_t(unsigned(p.advertised) | (p.pairing ? (*p.pairing ? 6 : 2) : 0)), 0};
         put(&h, sizeof(h));
@@ -537,7 +562,7 @@ inline size_t write_observations(std::span<char> space, DashboardFrame const& fr
         if (footer.series == max_series) break;
         size_t const n = s.samples.size();
         if (!n || n > DashboardFrame::resource_samples || s.target.empty() || s.target.size() > UINT8_MAX ||
-            sizeof(SeriesHeader) + s.target.size() + n * (sizeof(uint64_t) + sizeof(double)) > data.size()) continue;
+            sizeof(SeriesHeader) + s.target.size() + n * (sizeof(uint64_t) + sizeof(double)) + wait_bytes > data.size()) continue;
         SeriesHeader h{s.scale.value_or(0), 0, uint16_t(s.target.size()), uint8_t(s.kind), uint8_t(n)};
         for (size_t i = 0; i < n; ++i) if (s.samples[i].value) h.known |= uint32_t(1) << i;
         put(&h, sizeof(h)); put(s.target.data(), s.target.size());
@@ -559,7 +584,9 @@ inline size_t write_observations(std::span<char> space, DashboardFrame const& fr
             while (end < count && rows[end].section == section) ++end;
             auto const code = tab == DashboardFrame::resources ?
                 std::find(resource_sections.begin(), resource_sections.end(), section) - resource_sections.begin() : uint8_t(section);
-            if (code > 0 && code <= uint8_t(Section::published))
+            if (section == Section::waiting) wait_bytes -= sizeof(SectionRun);
+            if (code > 0 && code <= uint8_t(Section::published) &&
+                (section == Section::waiting || sizeof(SectionRun) + wait_bytes <= data.size()))
             {
                 SectionRun const run{uint8_t(tab), uint8_t(first), uint8_t(end - 1), uint8_t(code)};
                 put(&run, sizeof(run)); ++footer.runs;
@@ -850,6 +877,11 @@ public:
         catch (...) {} // An unavailable observer cannot interrupt construction.
     }
     bool wants_frame() const { return endpoint_ && endpoint_->interested(); }
+    void clear_compute()
+    {
+        compute_ = {};
+        publish({});
+    }
     void set_compute(Compute const& value)
     {
         compute_ = {};
@@ -959,13 +991,23 @@ public:
             {
                 at->next = now + std::chrono::seconds(1);
                 auto endpoint = std::make_unique<Endpoint>();
-                if (endpoint->attach(key)) at->endpoint = std::move(endpoint);
+                if (endpoint->attach(key))
+                {
+                    // The publisher samples once per second, only while a
+                    // reader is attached. Give it time to replace an idle page.
+                    at->next = now + std::chrono::seconds(2);
+                    at->endpoint = std::move(endpoint);
+                }
             }
             Page page;
             if (!at->endpoint || !at->endpoint->transfer(page, false)) return {};
             auto const wall = farming_owner_detail::now_ms();
-            if (!matches(page, key) || page.used > page.data.size() || !page.title[0] || page.at_ms > wall) return {};
-            if (wall - page.at_ms > 5000) { at->endpoint.reset(); return {}; }
+            if (!matches(page, key) || page.used > page.data.size() || page.at_ms > wall || wall - page.at_ms > 5000)
+            {
+                if (now >= at->next) at->endpoint.reset();
+                return {};
+            }
+            if (!page.title[0]) return {};
             DashboardFrame frame;
             auto const end = page.data.size() - sizeof(ComputeRecord);
             if (page.used <= end)
@@ -991,16 +1033,10 @@ public:
                 auto const observations_end = dashboard_feed_detail::read_observations(tail, frame);
                 (void)dashboard_feed_detail::read_farm_observations(tail.first(tail.size() - observations_end), frame, wall - page.at_ms);
             }
-            for (size_t i = 0; i < page.totals.size(); ++i) if (page.totals[i] > frame.rows[i].size())
-            {
-                if (frame.rows[i].size() == 256)
-                {
-                    frame.rows[i].pop_back();
-                    if (i == DashboardFrame::farm) for (auto& o : frame.farm_observations)
-                        if (o.fallback_row == frame.rows[i].size()) o.fallback_row.reset();
-                }
-                frame.add(DashboardFrame::View(i), std::to_string(page.totals[i] - frame.rows[i].size()) + " additional rows on the plotting host");
-            }
+            // Use the same omission counters as the owner. A synthetic text
+            // row can displace a wait and leaves Actions reporting all clear.
+            for (size_t i = 0; i < page.totals.size(); ++i)
+                frame.omitted[i] = page.totals[i] - frame.rows[i].size();
             auto const age = wall - page.at_ms;
             if (auto& sample = frame.pool_generation; sample && age)
             {

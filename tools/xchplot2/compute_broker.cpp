@@ -12,14 +12,21 @@
 
 #ifdef XCHPLOT2_GROUP_COMMANDS
 #include "group_commands.hpp"
+#include "host/Cancel.hpp"
 #include "host/ComputeSession.hpp"
+#include "host/ShellArgument.hpp"
 #endif
 
 namespace
 {
+#ifdef XCHPLOT2_GROUP_COMMANDS
+bool broker_stopped() noexcept { return pos2gpu::cancel_requested(); }
+#else
 std::atomic<bool> stopping{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 void stop(int) { stopping.store(true, std::memory_order_relaxed); }
+bool broker_stopped() noexcept { return stopping.load(std::memory_order_relaxed); }
+#endif
 unsigned number(std::string_view value, std::string const& option)
 {
     unsigned result = 0;
@@ -36,7 +43,7 @@ void help(bool all)
     std::cout <<
         "Schedule shared compute tasks for plotting jobs\n"
 #ifdef XCHPLOT2_GROUP_COMMANDS
-        "Usage: xchplot2 compute broker [OPTIONS]\n"
+        "Usage: " << pos2gpu::shell_program() << " compute broker [OPTIONS]\n"
         "  --directory DIR      saved compute setup directory\n"
         "  --listen HOST:PORT   override the saved broker port (default 18444)\n"
         "  --interface NAME     sharing/discovery interface; repeat for more\n"
@@ -150,7 +157,7 @@ int run_broker(int argc, char** argv, std::optional<group_grow::pool::ServiceSta
     if (identity || interfaces_set) options.tls.share_on(interfaces);
     if (options.listen.host.empty() || !options.listen.port)
         throw std::runtime_error("broker needs saved pool membership, or --listen and explicit TLS credentials");
-    stopping.store(false);
+#ifndef XCHPLOT2_GROUP_COMMANDS
 #ifdef _WIN32
     if (std::signal(SIGINT, stop) == SIG_ERR || std::signal(SIGTERM, stop) == SIG_ERR)
 #else
@@ -158,6 +165,8 @@ int run_broker(int argc, char** argv, std::optional<group_grow::pool::ServiceSta
     if (sigaction(SIGINT, &action, nullptr) || sigaction(SIGTERM, &action, nullptr))
 #endif
         throw std::runtime_error("cannot install broker shutdown handlers");
+#endif
+    if (broker_stopped()) return 0;
     if (output.details())
         std::cerr << "Broker limits: " << options.max_workers << " workers, " << options.max_owners << " owners, "
             << options.max_tasks << " task records; lease " << options.lease_ms << " ms\n";
@@ -195,11 +204,11 @@ int run_broker(int argc, char** argv, std::optional<group_grow::pool::ServiceSta
 #endif
     if (!output.quiet)
     {
-        std::cout << "Network-compute broker listening on " << endpoint.host << ':' << endpoint.port << '\n';
+        std::cout << "Network-compute broker listening on " << group_grow::pool::endpoint_text(endpoint) << '\n';
         if (allow_pairing) std::cout << "Enrollment policy: " << group_grow::pool::pairing_policy_name(group_grow::pool::saved_broker_policy(*identity)) << '\n';
         std::cout << std::flush;
     }
-    server.serve(stopping, [&]
+    server.serve_until(broker_stopped, [&]
     {
         if (!startup) return;
         group_grow::pool::BrokerListener listener{server.local_endpoint(), discover, interfaces};

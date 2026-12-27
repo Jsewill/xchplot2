@@ -400,13 +400,45 @@ void gsz_admission(fs::path const& root)
         auto result = engine.append(Members(sparse).subspan(member, 1));
         if (!encodable)
         {
-            require(member + 1 > 16 && !result.accepted && engine.committed_member_count() == member &&
+            require(member + 1 > 16 && !result.accepted && result.unencodable_members == member + 1 &&
+                engine.committed_member_count() == member &&
                 contents(rejected) == before, "unencodable exact GSZ candidate changed committed state");
             engine.finish(); rejected_gsz = true; break;
         }
         require(result.accepted, "encodable sparse staged group was rejected before exact sizing");
     }
     require(rejected_gsz, "sparse exact GSZ rejection was not exercised");
+
+    // The index changes width at 24 members. A single addition can fail
+    // even though a larger batch from the identical prefix is encodable.
+    auto const extended = root / "gsz-extended.gplot";
+    auto const whole = root / "gsz-whole.gplot";
+    auto const width = engine.committed_member_count();
+    require(width < 24, "sparse GSZ boundary moved beyond the wider index");
+    direct(extended, Members(sparse).subspan(0, width), cfg);
+    direct(whole, Members(sparse).subspan(0, 24), cfg);
+    cfg.memory_limit_bytes = std::max(cfg.memory_limit_bytes, Engine::memory_bytes(18, cfg, 24));
+    auto const fresh = root / "gsz-fresh.gplot";
+    {
+        Engine incremental(fresh.string(), cfg, false, initial_identity()); incremental.confirm_identity();
+        before = contents(fresh);
+        auto const refused = incremental.append(Members(sparse).subspan(0, width + 1));
+        require(!refused.accepted && refused.unencodable_members == width + 1 && !incremental.identity().pending &&
+                contents(fresh) == before, "fresh index rejection started a transaction");
+        require(incremental.append(Members(sparse).subspan(0, 24)).accepted,
+                "fresh index rejection prevented retry with a wider batch");
+    }
+    require(contents(fresh) == contents(whole), "fresh GSZ retry changed canonical bytes");
+    {
+        Engine incremental(extended.string(), cfg, true); incremental.confirm_identity();
+        before = contents(extended);
+        auto const refused = incremental.append(Members(sparse).subspan(width, 1));
+        require(!refused.accepted && refused.unencodable_members == width + 1 && !incremental.identity().pending &&
+                contents(extended) == before, "index rejection changed the ordinary group");
+        require(incremental.append(Members(sparse).subspan(width, 24 - width)).accepted,
+                "index rejection prevented retry with a wider batch");
+    }
+    require(contents(extended) == contents(whole), "wider GSZ retry changed canonical bytes");
 
     // Dense sources can prove a GSZ interval while their rebased member bridge
     // still exceeds the codec's delta width. Both the live fast path and resume

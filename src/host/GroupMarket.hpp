@@ -70,7 +70,7 @@ struct Controller;
 struct Request;
 extern "C" Controller* xchplot2_market_open(char const*);
 extern "C" void xchplot2_market_close(Controller*);
-extern "C" bool xchplot2_market_waiting(Controller const*);
+extern "C" bool xchplot2_market_waiting(Controller const*, uint8_t const*, uint8_t, uint8_t, uint8_t, uint16_t, uint16_t);
 extern "C" Request* xchplot2_market_claim(Controller const*, uint8_t const*, uint8_t, uint8_t, uint8_t, uint16_t, uint8_t*);
 extern "C" int32_t xchplot2_market_poll(Request*, char*, size_t, uint64_t*);
 extern "C" bool xchplot2_market_release(Request*, bool);
@@ -114,7 +114,11 @@ public:
         }
     }
     bool active() const { return bool(live_); }
-    bool waiting() const { return live_ && xchplot2_market_waiting(live_.get()); }
+    bool waiting(PlotGroupParams const& params, uint16_t first, uint16_t count) const
+    {
+        return live_ && xchplot2_market_waiting(live_.get(), params.get_plot_group_id().span().data(),
+            uint8_t(params.get_k()), uint8_t(params.get_strength()), uint8_t(params.get_meta_group()), first, count);
+    }
     Claim claim(PlotGroupParams const& params, uint16_t index) const
     {
         if (!live_) return {};

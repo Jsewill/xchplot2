@@ -18,11 +18,11 @@ HostRamSpillInputs native_streaming_host_inputs(int k, StreamingTier tier, unsig
     case StreamingTier::Tiny:    inputs.host_required = streaming_tiny_host_bytes(k); break;
     default: throw std::invalid_argument("Unsupported native CUDA streaming tier");
     }
-    int const section_bits = k < 28 ? 2 : k - 26;
+    constexpr int section_bits = plot_format::section_bits;
     if (tier == StreamingTier::Tiny) inputs.host_required += streaming_match_index_growth(k, strength);
     if (tier == StreamingTier::Minimal)
         inputs.host_required += ((uint64_t{1} << strength) - 4) * (uint64_t{1} << section_bits) * sizeof(uint64_t);
-    inputs.cap_entries = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    inputs.cap_entries = match_phase_capacity(k);
     inputs.tier_compact = tier == StreamingTier::Compact;
     inputs.tier_minimal = tier == StreamingTier::Minimal;
     if (packed) {
@@ -109,7 +109,7 @@ NativeStreamingWorkspace::NativeStreamingWorkspace(int k, int strength, Streamin
     if (tier == StreamingTier::Minimal || tier == StreamingTier::Tiny) {
         scratch_.t2_tile_count = minimal_t2_tile_count(k);
         scratch_.gather_tile_count = 4;
-        scratch_.t3_input_slice_count = 1 << (k < 28 ? 2 : k - 26);
+        scratch_.t3_input_slice_count = plot_format::sections;
         scratch_.tiny_mode = tier == StreamingTier::Tiny;
     }
 }

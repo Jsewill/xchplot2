@@ -29,23 +29,29 @@ function(pos2_grow_identity target upstream_dir)
     set(local_sources)
     foreach(name CpuPlotMemory.hpp CpuTableStorage.hpp CpuTables.hpp GroupPlotter.cpp GroupPlotter.hpp GroupOptions.hpp GroupGpu.hpp GroupConstructionCache.hpp GroupDashboard.hpp DashboardAppearance.hpp DashboardPreferences.hpp GroupDashboardStyle.hpp ConfigFile.hpp GroupDashboardFeed.hpp ComputePoolChoice.hpp GroupHardwareTelemetry.hpp GroupFarmService.hpp GroupComputeSettings.hpp GroupEngine.hpp GroupCodec.hpp GroupMembers.hpp GroupPacked.hpp
                  CpuPlotTuning.hpp CpuReplay.hpp SortedBin.hpp NumaTopology.hpp NumaTopology.cpp HostCgroup.hpp
+                 HostMemory.hpp JoiningThread.hpp FileReservation.hpp ShellArgument.hpp
+                 PlotParameters.hpp PlotNames.hpp GroupOutputIndex.hpp PlotFileWriterParallel.hpp PlotOutputTemp.hpp
+                 BatchPlotter.hpp BatchGpuSelection.hpp BenchStats.hpp GpuPlotter.hpp GpuPipeline.hpp GpuReplay.hpp
+                 MultiGpuPipelineParallel.hpp VramBudget.hpp PoolSizing.hpp ResidentSizing.hpp MatchSizing.hpp
                  GroupStaging.hpp GroupStorage.hpp GroupStorageTopology.hpp GroupVolumeCapacity.hpp GroupFilePlacement.hpp
                  GroupMergerfsFile.hpp GroupMounts.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp
-                 GroupScratch.hpp GroupScratchBudget.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
+                 GroupScratch.hpp GroupScratchBudget.hpp GroupScratchHistory.hpp GroupWriter.hpp GroupCheckpointPolicy.hpp GroupPolicy.hpp GroupFarming.hpp GroupFarmState.hpp
                  GroupDashboardWeb.hpp GroupFillForecast.hpp
-                 GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp
+                 GroupFarmPreview.hpp GroupFarmUpdate.hpp GroupFarmProgress.hpp GroupFarmControlState.hpp GroupFarmControl.hpp GroupFarmParent.hpp
                  GroupFarmOwner.hpp GroupFarmMembership.hpp GroupFarmMetadata.hpp GroupMarket.hpp GroupFarmMigration.hpp GroupFarmRetirement.hpp
                  GroupFarmFile.hpp GroupFarmInventory.hpp GroupFarmCoverage.hpp GroupFarmResources.hpp GroupFarmReplotResources.hpp
+                 GroupLocalFarmingService.hpp GroupFarmFilterReader.hpp GroupFarmFilterSchedule.hpp GroupFarmFilterScope.hpp GroupFarmSignage.hpp
                  GroupFarmAdapters.hpp GroupFarmAdapterProcess.hpp GroupHarvesterProfile.hpp GroupCalibrationProcess.hpp
                  GroupPlotterLimits.hpp GroupFarmOptions.hpp GroupFarmDestinations.hpp GroupFarmSelection.hpp
                  GroupFarmPace.hpp GroupFarmAdmission.hpp GroupFarmReplotReview.hpp GroupFarmReplotCopies.hpp GroupFarmReplotWorkloads.hpp
                  GroupFarmReplotCapacity.hpp GroupFarmReplotSources.hpp
+                 ComputeAddress.hpp ComputeNetwork.hpp ComputeIdentity.hpp ComputeSession.hpp
                  GroupFarmComputeResources.hpp GroupCheckpoint.hpp GroupConstructionIdentity.hpp GroupFormat.hpp GroupFile.hpp GroupPublication.hpp GroupNativeIdentity.hpp WindowsFile.hpp Random.hpp Json.hpp Utf8.hpp ComputeThreads.hpp ComputeGenerationWindow.hpp)
         list(APPEND local_sources "${host_dir}/${name}")
     endforeach()
     list(APPEND local_sources "${repo_dir}/tools/xchplot2/group_options.cpp"
         "${repo_dir}/tools/xchplot2/group_commands.cpp" "${repo_dir}/tools/xchplot2/group_commands.hpp"
-        "${repo_dir}/tools/xchplot2/pace_options.hpp"
+        "${repo_dir}/tools/xchplot2/pace_options.hpp" "${repo_dir}/tools/xchplot2/size_options.hpp"
         "${repo_dir}/tools/xchplot2/device_options.hpp" "${repo_dir}/tools/xchplot2/runtime_options.hpp"
         "${host_dir}/PlotRuntimeOptions.hpp"
         "${repo_dir}/contrib/pos2-inline-aes.patch"
@@ -59,8 +65,9 @@ function(pos2_grow_identity target upstream_dir)
         list(APPEND local_sources "${repo_dir}/contrib/pos2-arm-cuda.patch")
     endif()
     if(grow_NETWORK OR XCHPLOT2_BUILD_GROUP_POOL)
-        foreach(name ComputeAddress.hpp ComputeNetwork.hpp ComputeNetwork.cpp ComputePool.hpp ComputePool.cpp
-                     ComputeWorker.hpp ComputeWorker.cpp ComputeCompatibility.cpp SharedSnapshot.hpp GroupRemoteCodec.hpp GroupFarmComputeResources.hpp)
+        foreach(name ComputeNetwork.cpp ComputePool.hpp ComputePool.cpp ComputeIdentity.cpp ComputeSession.cpp
+                     ComputeDiscovery.hpp ComputeDiscovery.cpp ComputeWorker.hpp ComputeWorker.cpp
+                     ComputeCompatibility.cpp SharedSnapshot.hpp GroupRemoteCodec.hpp)
             list(APPEND local_sources "${host_dir}/${name}")
         endforeach()
         list(APPEND local_sources "${repo_dir}/cmake/ComputePool.cmake")
@@ -83,7 +90,18 @@ function(pos2_grow_identity target upstream_dir)
         endif()
         string(APPEND identity
             "gpu:${XCHPLOT2_BACKEND}:${XCHPLOT2_AES_ROUND}:${ACPP_TARGETS}:${XCHPLOT2_BUILD_CUDA}:${CMAKE_CUDA_ARCHITECTURES}:${XCHPLOT2_INSTRUMENT_MATCH}\n")
+    else()
+        # The CPU reference consumes the shared device declarations through
+        # the controller and batch options, without the GPU producer sources.
+        foreach(name AsyncErrorLog.hpp DeviceIds.hpp GpuDeviceList.hpp GpuPci.hpp)
+            list(APPEND local_sources "${repo_dir}/src/gpu/${name}")
+        endforeach()
     endif()
+    if(NOT grow_NETWORK)
+        list(APPEND local_sources "${repo_dir}/tools/xchplot2/group_reference.cpp")
+    endif()
+    # Desktop producer sources already include the shared host headers.
+    list(REMOVE_DUPLICATES local_sources)
     foreach(source IN LISTS local_sources)
         file(SHA256 "${source}" digest)
         file(RELATIVE_PATH name "${repo_dir}" "${source}")

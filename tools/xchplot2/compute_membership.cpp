@@ -1,6 +1,7 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/ShellArgument.hpp"
 #include <iostream>
 
 namespace
@@ -11,7 +12,7 @@ std::filesystem::path path(std::string const& value)
 { return std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str())); }
 void help(std::string const& command)
 {
-    std::cout << "Usage: xchplot2 compute " << command;
+    std::cout << "Usage: " << pos2gpu::shell_program() << " compute " << command;
     if (command == "revoke") std::cout << " NODE";
     else if (command == "renew-sign") std::cout << " REQUEST REPLACEMENT";
     else if (command != "members") std::cout << " FILE";

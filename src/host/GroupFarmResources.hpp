@@ -152,6 +152,9 @@ struct NativeRequest
     bool compute_offer_owned = false;
     std::shared_ptr<group_grow::WorkerIdentityReservation> compute_worker_reservation;
     std::vector<std::string> output_resources, scratch_resources, source_resources;
+    // After the last receipt, the controller may inspect the farm without
+    // starting the reviewed producer or its GPU runtime.
+    bool supervision_only = false;
 
     uint64_t generation_kind() const { return backend == "cpu" ? compute_generate_cpu : compute_generate_gpu; }
 };
@@ -497,9 +500,14 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
             "selected whole-file membership exceeds reviewed construction and verification phase bounds");
     require(request.cpu_affinity_lanes && request.cpu_threads <= request.cpu_affinity_lanes,
             "native request has no valid inherited CPU affinity scope");
-    require(request.standing_gpu_bytes == (request.backend == "gpu" && !request.compute_enabled ? n.standing_gpu_bytes : 0) &&
-            (profile.adaptive || request.backend != "gpu" || request.compute_enabled || request.standing_gpu_bytes),
-            "GPU migration requires a reviewed standing native GPU residency bound");
+    if (request.supervision_only)
+        require(!building && !verifying && !request.compute_enabled && !request.gpu_bytes &&
+                !request.standing_gpu_bytes && !request.verification_gpu_bytes,
+                "a supervision-only migration cannot run a producer or proof worker");
+    else
+        require(request.standing_gpu_bytes == (request.backend == "gpu" && !request.compute_enabled ? n.standing_gpu_bytes : 0) &&
+                (profile.adaptive || request.backend != "gpu" || request.compute_enabled || request.standing_gpu_bytes),
+                "GPU migration requires a reviewed standing native GPU residency bound");
     auto mappings = [&](std::vector<std::string> const& actual, std::vector<std::string> const& saved, char const* mismatch)
     {
         std::set<size_t> expected, observed;
@@ -522,7 +530,7 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
     }
     stage.new_farming.clear(); stage.proof_reserve.clear(); stage.construction.clear(); stage.verification.clear(); stage.supervision.clear();
     stage.background = n.compute_services;
-    if (profile.adaptive)
+    if (profile.adaptive && !request.supervision_only)
     {
         // One independently capped RPC child and its parser remain reserved
         // while construction runs. No resident credit is taken for the child.
@@ -656,7 +664,8 @@ inline void bind_native_stage(AssessmentPreparation const& preparation, NativeRe
     // scoped generation cap. host_threads does not cap those existing threads,
     // so every GPU-session phase retains the whole inherited CPU-set envelope.
     auto concurrent_cpu = [&](uint64_t child)
-    { return !profile.adaptive && request.backend == "gpu" && !request.compute_enabled ? request.cpu_affinity_lanes : std::min(request.cpu_affinity_lanes, add(child, 1)); };
+    { return !profile.adaptive && request.backend == "gpu" && !request.compute_enabled && !request.supervision_only ?
+        request.cpu_affinity_lanes : std::min(request.cpu_affinity_lanes, add(child, 1)); };
     if (building) coverage(stage.construction, concurrent_cpu(request.cpu_threads), add(request.ram_bytes, request.controller_ram_bytes), request.gpu_bytes, true, true);
     if (verifying)
     {
@@ -2489,36 +2498,64 @@ inline std::optional<uint64_t> process_cpu_ns()
     if (::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &value) || value.tv_sec < 0 || value.tv_nsec < 0 || value.tv_nsec >= 1000000000) return {};
     return add(multiply(uint64_t(value.tv_sec), 1000000000), uint64_t(value.tv_nsec));
 }
-inline std::optional<std::string> process_affinity_scope(cpu_set_t const& allowed, pid_t process)
+inline std::optional<std::string> process_affinity_scope(pos2gpu::LinuxCpuMask const& allowed, pid_t process)
 {
     auto const path = "/proc/" + std::to_string(process) + "/task";
     DIR* directory = ::opendir(path.c_str()); if (!directory) return {};
     struct Close { DIR* value; ~Close() { ::closedir(value); } } close{directory};
-    size_t count = 0; cpu_set_t scope; CPU_ZERO(&scope);
+    size_t count = 0;
+    pos2gpu::LinuxCpuMask scope, actual;
+    if (!scope.reset(allowed.width()) || !actual.reset(allowed.width())) return {};
     for (;;)
     {
         errno = 0; auto const* entry = ::readdir(directory);
         if (!entry)
         {
-            if (errno || !count || !CPU_COUNT(&scope)) return {};
+            if (errno || !count || !scope.count()) return {};
             std::string result;
-            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) if (CPU_ISSET(cpu, &scope)) result += std::to_string(cpu) + ',';
+            for (int cpu = 0; cpu < scope.width(); ++cpu) if (scope.contains(cpu))
+            {
+                if (!allowed.contains(cpu)) return {};
+                result += std::to_string(cpu) + ',';
+            }
             return result;
         }
         std::string_view name(entry->d_name); if (name == "." || name == "..") continue;
         if (++count > 4096) return {};
         pid_t id = 0; auto const parsed = std::from_chars(name.data(), name.data() + name.size(), id);
         if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size() || id <= 0) return {};
-        cpu_set_t actual; CPU_ZERO(&actual);
-        if (::sched_getaffinity(id, sizeof(actual), &actual)) { if (errno == ESRCH) continue; return {}; }
-        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) if (CPU_ISSET(cpu, &actual))
-        { if (!CPU_ISSET(cpu, &allowed)) return {}; CPU_SET(cpu, &scope); }
+        if (!actual.read(id)) { if (errno == ESRCH) continue; return {}; }
+        if (actual.width() != scope.width()) return {};
+        CPU_OR_S(scope.bytes(), scope.data(), scope.data(), actual.data());
     }
 }
-inline bool process_affinity_within(cpu_set_t const& allowed)
+inline bool process_affinity_within(pos2gpu::LinuxCpuMask const& allowed)
 { return process_affinity_scope(allowed, ::getpid()).has_value(); }
-inline std::optional<std::string> proof_affinity(SupervisedProcess const& process, cpu_set_t const& allowed)
+inline std::optional<std::string> proof_affinity(SupervisedProcess const& process, pos2gpu::LinuxCpuMask const& allowed)
 { return process.pid > 0 && process.generation ? process_affinity_scope(allowed, process.pid) : std::optional<std::string>{}; }
+inline bool linux_cpu_counters(pos2gpu::LinuxCpuMask const& allowed, std::istream& input, CpuObservation& value)
+{
+    pos2gpu::LinuxCpuMask found;
+    if (!found.reset(allowed.width())) return false;
+    auto remaining = allowed.count();
+    char buffer[4096];
+    for (int lines = 0; lines <= allowed.width() && input.getline(buffer, sizeof(buffer)); ++lines)
+    {
+        std::string_view line(buffer); if (!line.starts_with("cpu")) break;
+        if (line.size() < 5 || line[3] == ' ') continue;
+        auto const space = line.find(' ', 3); if (space == line.npos) break;
+        int id = 0; auto const parsed = std::from_chars(line.data() + 3, line.data() + space, id);
+        if (parsed.ec != std::errc{} || parsed.ptr != line.data() + space || id < 0 || !allowed.contains(id)) continue;
+        if (found.contains(id)) break;
+        std::istringstream fields(std::string(line.substr(space))); uint64_t values[10]{}; size_t count = 0;
+        while (count < 10 && fields >> values[count]) ++count;
+        if (count < 4) break;
+        for (size_t i = 0; i < std::min<size_t>(8, count); ++i) value.total = add(value.total, values[i]);
+        value.idle = add(value.idle, add(values[3], values[4])); found.add(id);
+        if (!--remaining) return true;
+    }
+    return false;
+}
 inline std::optional<uint64_t> proof_cpu_ns(SupervisedProcess const& process)
 {
     clockid_t clock; timespec value{};
@@ -2631,33 +2668,19 @@ public:
             if (!child_before || !child_after) throw ProcessObservationUnavailable();
             child_anon_ = std::min(*child_before, *child_after);
         }
-        cpu_set_t allowed, found; CPU_ZERO(&allowed); CPU_ZERO(&found);
-        if (!::sched_getaffinity(0, sizeof(allowed), &allowed) && CPU_COUNT(&allowed))
+        pos2gpu::LinuxCpuMask allowed;
+        if (allowed.read() && allowed.count())
         {
-            CpuObservation value; value.at = now; value.processors = uint64_t(CPU_COUNT(&allowed));
+            CpuObservation value; value.at = now; value.processors = allowed.count();
             long const hz = ::sysconf(_SC_CLK_TCK); if (hz > 0) value.units_per_second = uint64_t(hz);
-            for (int id = 0; id < CPU_SETSIZE; ++id) if (CPU_ISSET(id, &allowed)) cpu_scope += std::to_string(id) + ',';
+            for (int id = 0; id < allowed.width(); ++id) if (allowed.contains(id)) cpu_scope += std::to_string(id) + ',';
             value.scope = cpu_scope;
             bool const before_scope = process_affinity_within(allowed);
             auto const child_scope_before = proof ? proof_affinity(*proof, allowed) : std::optional<std::string>{};
             value.before_wall = Clock::now(); value.own_before_ns = process_cpu_ns();
             auto const child_cpu_before = proof ? proof_cpu_ns(*proof) : std::optional<uint64_t>{};
-            std::ifstream input("/proc/stat"); char buffer[4096];
-            for (size_t lines = 0; lines <= CPU_SETSIZE + 1 && input.getline(buffer, sizeof(buffer)); ++lines)
-            {
-                std::string_view line(buffer); if (!line.starts_with("cpu")) break;
-                if (line.size() < 5 || line[3] == ' ') continue;
-                auto const space = line.find(' ', 3); if (space == line.npos) break;
-                unsigned id = 0; auto const parsed = std::from_chars(line.data() + 3, line.data() + space, id);
-                if (parsed.ec != std::errc{} || parsed.ptr != line.data() + space || id >= CPU_SETSIZE || !CPU_ISSET(int(id), &allowed)) continue;
-                if (CPU_ISSET(int(id), &found)) break;
-                std::istringstream fields(std::string(line.substr(space))); uint64_t values[10]{}; size_t count = 0;
-                while (count < 10 && fields >> values[count]) ++count;
-                if (count < 4) break;
-                for (size_t i = 0; i < std::min<size_t>(8, count); ++i) value.total = add(value.total, values[i]);
-                value.idle = add(value.idle, add(values[3], values[4])); CPU_SET(int(id), &found);
-                if (CPU_EQUAL(&allowed, &found)) { cpu = value; break; }
-            }
+            std::ifstream input("/proc/stat");
+            if (linux_cpu_counters(allowed, input, value)) cpu = value;
             own_scope = before_scope && process_affinity_within(allowed);
             auto const child_cpu_after = proof ? proof_cpu_ns(*proof) : std::optional<uint64_t>{};
             value.own_after_ns = process_cpu_ns(); value.after_wall = Clock::now();

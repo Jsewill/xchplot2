@@ -70,6 +70,10 @@ header nav {
   font-size: 12px;
   overflow: visible;
 }
+.lesson p code {
+  display: inline-block;
+  max-width: 100%;
+}
 .lesson .terminal {
   padding: 6px 9px;
   margin: 6px 0 10px;
@@ -89,13 +93,13 @@ header nav {
 }
 #practice {
   break-before: page;
-  padding-bottom: 28px;
+  padding-bottom: 12px;
 }
 #android {
-  padding-top: 28px;
+  padding-top: 12px;
 }
 .phone-shot {
-  width: 265px;
+  width: 250px;
 }
 .shot figcaption {
   font-size: 13px;

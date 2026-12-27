@@ -39,7 +39,7 @@
 #       --build-arg ACPP_TARGETS=generic \
 #       --build-arg WITH_LEVEL_ZERO_BACKEND=ON \
 #       --build-arg XCHPLOT2_BUILD_CUDA=OFF \
-#       --build-arg INSTALL_CUDA_HEADERS=1 \
+#       --build-arg INSTALL_CUDA_HEADERS=0 \
 #       .
 #
 # ── CPU-only (native C++ plotting; OpenMP backend for kernel tests) ─────────────────────
@@ -48,7 +48,7 @@
 #       --build-arg BASE_RUNTIME=docker.io/ubuntu:24.04 \
 #       --build-arg ACPP_TARGETS=omp \
 #       --build-arg XCHPLOT2_BUILD_CUDA=OFF \
-#       --build-arg INSTALL_CUDA_HEADERS=1 \
+#       --build-arg INSTALL_CUDA_HEADERS=0 \
 #       .
 #   podman run --rm -v $PWD/plots:/out xchplot2:cpu plot --devices cpu -k 28 -n 1 ...
 #   No GPU needed at build or runtime.
@@ -97,9 +97,8 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # Common toolchain. AdaptiveCpp 25.10 wants LLVM ≥ 16 + clang + libclang;
 # Ubuntu 24.04 ships llvm-18. Boost.Context, libnuma, libomp are AdaptiveCpp
-# runtime deps. INSTALL_CUDA_HEADERS=1 pulls the CUDA Toolkit *headers* on
-# non-NVIDIA bases — required because AdaptiveCpp's libkernel/half.hpp
-# transitively includes cuda_fp16.h on every build path.
+# runtime deps. CPU, Intel and AMD builds use CudaHalfShim.hpp without a
+# CUDA Toolkit. Custom builds can request CUDA headers explicitly.
 #
 # libclang-rt-18-dev ships compiler-rt's builtins archive
 # (libclang_rt.builtins-x86_64.a) into the llvm-18 resource dir. AdaptiveCpp's

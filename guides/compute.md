@@ -26,6 +26,10 @@ before you start.
 2. **On the worker**, run `xchplot2 compute join`. Select the intended pool if prompted. Leave the command running. The worker needs no plotting keys.
 3. **On the plotting machine**, press **Enter** on an empty line, then **3** for **Workers**. If the dashboard is already open, press **3**.
 
+The worker reuses its saved pool on later runs. To switch, stop the
+foreground worker with **Ctrl-C** and run `xchplot2 compute join --tui`.
+If you know the pool ID, use `xchplot2 compute join --pool ID`.
+
 Check the job on the plotting machine.
 
 | What you see | What it means |
@@ -35,7 +39,9 @@ Check the job on the plotting machine.
 | Published members in **1 Operations** | The job has finished writing a file containing those members. |
 
 If the worker sees no pool, run `xchplot2 compute join --broker HOST:PORT`
-using the address shown by the broker. If the worker registers but delivers
+using the broker's LAN address and TCP port. If the broker requires a
+[private invitation](#set-enrollment-policy), include the invitation file on
+the first join. If the worker registers but delivers
 nothing, check [whether work is available](scheduling.md#read-gpu-scheduling-decisions)
 and [whether the plotting machine can reach the worker](compute-network.md).
 
@@ -73,8 +79,14 @@ private location. Read-only plans, completed jobs with no work ready and
 
 ## Select pools and set enrollment policies
 
-Use `compute create --name storage-a` to choose the name workers see during
-discovery. Open **Workers** in the plotting dashboard to see registrations
+When creating a pool, use `compute create --name storage-a` to choose the
+name workers see during discovery. The default is the machine name, including
+for pools created by a fill. To reuse the pool, omit `--name` or supply the
+saved name shown by `compute status`. A different name on the command line
+or in `[compute.create]` stops setup before any settings or services change.
+Use a separate `--directory DIR` to create a new pool.
+
+Open **Workers** in the plotting dashboard to see registrations
 and validated deliveries. A foreground worker also reports work it accepts
 and results it sends. When a fill's broker goes offline, the worker waits
 for another connection. LAN discovery can find the next fill in the same
@@ -205,11 +217,19 @@ physical receiving interface, resource request and output width. A fresh
 delivery on that route must confirm the cached interval. Plot activity shows
 the sample count and age when the estimate uses earlier deliveries.
 
-Private invitation files also support unattended enrollment. On the creator,
-run `xchplot2 compute invite worker-b.invite --name worker-b`. Transfer that
-file privately to the worker and run `xchplot2 compute join worker-b.invite`.
-Add `--background` to persist the worker. Issue a separate file for each
-machine and delete transferred copies after enrollment.
+`compute create --broker-policy invite` and `compute create --discovery off`
+both require a private invitation for each new worker. You can also use an
+invitation for unattended enrollment. On the machine that created the pool,
+run `xchplot2 compute invite worker-b.invite --name worker-b`. Include the
+same `--directory DIR` if you chose a custom setup. Transfer the file privately
+to the worker, then run `xchplot2 compute join worker-b.invite` there.
+
+If discovery is off on either machine, include the broker's reachable address
+and TCP port, for example
+`xchplot2 compute join worker-b.invite --broker 192.168.1.10:18444`.
+An enrolled worker can replace the file with `--pool ID`. Add `--background`
+to persist the worker. Issue a separate file for each machine and delete
+transferred copies after enrollment.
 
 Use `compute create` to start a persistent broker that workers can reach
 between jobs. Use `compute create --no-start` on a new host to choose
@@ -251,7 +271,10 @@ address and authentication fails, the enrollment is saved.
 Retry with `--pool ID --broker HOST:PORT` when the broker is reachable.
 To withdraw a source, use
 `compute plotting remove-pool POOL_ID`. Each accepted lease finishes with its
-original worker. The credentials and plotter identity are retained. An explicit
+original worker. If the change requires restarting the built-in broker or
+redistributing RAM, `fill` finishes active groups first. A worker-only job
+still needs a selected pool to generate its remaining members.
+The credentials and plotter identity are retained. An explicit
 `--compute-broker HOST:PORT` on a plotting job pins that job to one broker
 in the primary enrollment.
 
@@ -276,7 +299,8 @@ On a worker, `compute join --offer-ram 8G` caps that launch. A background join
 remembers its launch options across service restarts. A later join can change
 the offer within the machine-wide ceilings set by `compute configure`.
 
-A k28 CPU worker can finish in one pass with 3,840 MiB for generation.
+A k28 CPU worker can finish in one pass with 3,720 MiB for generation
+on up to 12 threads, or 3,808 MiB on up to 16 threads.
 When RAM is tight it automatically switches to two or three passes. Allow at least
 [3,052 MiB for generation](development/cpu-memory.md#can-one-k28-member-fit-in-3-gib)
 plus room for the worker service, transfers and any other members held
@@ -382,8 +406,9 @@ A worker registers with up to 128 brokers by default. Save another limit with
 `compute configure --max-brokers N`, or override it with
 `compute join --max-brokers N` (1..4096) for the current lending session.
 A background worker reuses that override when its service restarts.
-Each registration reserves transport RAM. With discovery enabled, workers can
-register with fewer brokers than their saved ceiling to leave room for generation. An explicit
+Each registration reserves transport RAM. Automatic discovery can use fewer
+connections to keep room for a k28 strength-2 member and avoid extra CPU
+passes. A smaller worker can still accept jobs that fit. An explicit
 `compute join --max-brokers N` requests that transport capacity at startup
 and reports an error if the offered RAM cannot hold it.
 Status reports deferred brokers when the limit is
@@ -413,9 +438,21 @@ Received bytes include retry traffic and local executor transfers.
 
 | What to inspect | Command with example addresses |
 |---|---|
-| Local status for scripts | `xchplot2 compute status --json` |
+| Pool and worker status for scripts | `xchplot2 compute status --json` |
 | Broker dashboard | `xchplot2 compute status --broker 192.168.1.10:18444 --tui` |
 | Worker dashboard | `xchplot2 compute status --worker 192.168.1.12:18445 --tui` |
+
+**Did a worker finish anything?** Check **Sent since worker start**.
+Add `-v` for CPU and GPU counts and work still in flight. A worker counts
+results as it sends them. The broker counts validated deliveries, and
+`fill` counts durable members once it publishes the file. Each process
+starts its own counters at zero. A worker can serve several jobs or pools.
+
+In `--json`, `workers[].progress` includes sent members, chunks, payload
+bytes, unfinished work and failures. A worker that doesn't report progress
+returns `null`. If `worker_routes_partial` or `broker_routes_partial` is
+true, the report covers only part of the known routes. Check a missing
+service directly with `--worker HOST:PORT` or `--broker HOST:PORT`.
 
 For a standalone broker, use `compute status --broker auto --tui`. It looks
 up brokers for the selected enrollment using its saved route and LAN
@@ -479,19 +516,26 @@ select the services to query. By default, status checks selected plotting pools 
 broker addresses for the worker's selected pool. Worker controls use that
 pool's routes. Both can discover additional addresses when LAN discovery is on.
 Use `compute status --pool ID` to query an inactive enrollment explicitly.
-`--limit` bounds each broker section (default 128, maximum 4096). Task pages
-show active work before finished and expired tasks. Increase the limit to
-include more history.
+`--limit` sets the number of rows per broker section, including in the TUI
+(default 128, maximum 4096). Task pages show active work first. If a list
+is partial, let it refresh or rerun with a higher limit. For example,
+`xchplot2 compute status --broker auto --tui --limit 512` shows up to 512
+workers and 512 tasks per broker. Queue totals always cover the whole broker.
 `--timeout-ms` bounds network queries, including hostname resolution
 (default 5000). A timed-out operating system lookup can finish in the
 background. Each process allows up to four such lookups at once. JSON
 includes errors and truncation indicators. Live pages can change while being read.
 
+If a worker connects but stays idle, run `xchplot2 compute status --json`
+on the plotting computer. The output includes the local `plot_format`.
+For each worker, `generation_compatible` tells you whether the two builds
+can generate members together. A worker with only `codec_compatible` can
+still help encode chunks if it offers that task. Both checks are separate
+from available RAM, supported devices and free slots.
+
 Discovery advertisements are untrusted hints. Status and work connections
-require mutual TLS in the enrolled pool. Builds can collaborate when their
-wire protocol and explicit task, generation, codec and representation contracts
-agree. Source-build identity is diagnostic provenance. Generation and codec
-eligibility are checked separately; incompatible work is not scheduled.
+require mutual TLS in the enrolled pool. The broker checks each task against
+the worker's advertised capabilities and the plotting computer's requirements.
 Compatible releases can be rolled through workers without rebuilding every
 machine together. A wire-protocol change requires upgrading brokers, workers
 and plotting hosts together. This version uses compute protocol 8. Drain

@@ -31,7 +31,8 @@ COPY . .
 RUN cmake -S . -B build-tests -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DXCHPLOT2_BACKEND=cuda \
         "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH}" \
- && cmake --build build-tests --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" --target xchplot2 \
+ && CARGO_BUILD_JOBS=${CMAKE_BUILD_PARALLEL_LEVEL} cmake --build build-tests \
+        --target xchplot2 \
         aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench \
         xs_parity xs_bench t1_parity t2_parity t3_parity t1_debug \
         plot_file_parity \

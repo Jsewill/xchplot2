@@ -171,7 +171,7 @@ inline TablePages table_page_advice(unsigned k)
         std::getline(std::ifstream("/sys/kernel/mm/transparent_hugepage/enabled"), modes)) {
         if (modes.find("[always]") != modes.npos) return TablePages::prefer_small;
 #ifdef MADV_HUGEPAGE
-        if (k == 28 && modes.find("[madvise]") != modes.npos) {
+        if (plot_format::k28_layout(k) && modes.find("[madvise]") != modes.npos) {
             // One Xs table is the first large allocation. On a fragmented
             // host even a single trial can stall thousands of page faults.
             std::ifstream buddy("/proc/buddyinfo");
@@ -192,7 +192,7 @@ inline TablePages table_page_advice(unsigned k)
 inline Layout cache_layout(Layout layout, unsigned strength, uint64_t ram_bytes, uint64_t cache_bytes,
     uint64_t l2_bytes = 0)
 {
-    if (layout.k != 28 || layout.dense || !cache_bytes) return layout;
+    if (!plot_format::k28_layout(layout.k) || layout.dense || !cache_bytes) return layout;
     Layout wider(layout.k, layout.lanes, true);
     uint64_t const per_lane = uint64_t(wider.right_tile) * 16 + uint64_t(wider.heads) * sizeof(uint32_t);
     // Direct indexing reserves one slot per target, then more slots for
@@ -247,7 +247,7 @@ public:
     ScopedPlotPlacement(unsigned k, unsigned strength, unsigned grant, uint64_t ram_bytes, bool fixed_threads)
         : strength_(strength), layout(k, grant)
     {
-        if (k == 28 && layout.peak_bytes(strength) > ram_bytes)
+        if (plot_format::k28_layout(k) && layout.peak_bytes(strength) > ram_bytes)
             layout = Layout::low_memory(grant);
         auto resize = [&](unsigned width) { return layout.dense ? Layout::low_memory(width) : Layout(k, width); };
         uint64_t peak = layout.peak_bytes(strength);
@@ -280,7 +280,7 @@ public:
             layout.pages = requested_.pages;
         }
 #if defined(__linux__) && defined(_SC_LEVEL3_CACHE_SIZE)
-        if (k == 28) {
+        if (plot_format::k28_layout(k)) {
             auto const cache = ::sysconf(_SC_LEVEL3_CACHE_SIZE);
             uint64_t l2 = 0;
 #ifdef _SC_LEVEL2_CACHE_SIZE
@@ -291,17 +291,18 @@ public:
 #endif
         started_ = Clock::now();
     }
-    void finish() const
+    void finish(unsigned lanes) const
     {
         auto const elapsed = Clock::now() - started_;
-        if (profile_) {
+        // A helper refused by the host says nothing about the placement.
+        if (profile_ && lanes == layout.lanes) {
             std::lock_guard lock(profile_->mutex);
             bool const applied = requested_ == Placement{affinity_.has_value(), layout.pages};
             profile_->trials.observe(sequence_, applied ? elapsed : Clock::duration::max());
         }
         if (plot_runtime_options().phase_timing)
             std::fprintf(stderr, "[cpu-tables] k=%u strength=%u lanes=%u affinity=%s table_pages=%s tables=%s generation_ms=%.3f\n",
-                layout.k, strength_, layout.lanes, affinity_ ? "physical" : "inherited",
+                layout.k, strength_, lanes, affinity_ ? "physical" : "inherited",
                 layout.pages == TablePages::prefer_small ? "small" : layout.pages == TablePages::prefer_large ? "prefer-large" : "system",
                 layout.dense ? "dense" : "direct", std::chrono::duration<double, std::milli>(elapsed).count());
     }

@@ -10,10 +10,14 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use tempfile::{Builder, TempDir};
+
+pub(super) const VERIFY_SECONDS: u64 = 240;
+
 impl Engine {
-    pub fn new(cancelled: Cancelled, available: Available) -> Result<Self> {
+    pub fn new(cancelled: Cancelled, available: Available, label: &'static str) -> Result<Self> {
+        let prefix = format!("xchplot2-{label}-");
         let mut dir = Builder::new();
-        dir.prefix("xchplot2-phone-");
+        dir.prefix(&prefix);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -25,8 +29,12 @@ impl Engine {
         } else {
             dir.tempdir()
         }
-        .map_err(|e| format!("Cannot create a private phone session. {e}"))?;
-        Self::with_root(root, cancelled, available, "phone")
+        .map_err(|e| {
+            format!(
+                "Cannot create a private {label} session. Choose a writable temporary folder. {e}"
+            )
+        })?;
+        Self::with_root(root, cancelled, available, label)
     }
 
     pub fn room(&self, k: u8) -> Result<()> {
@@ -63,7 +71,7 @@ impl Engine {
                 "32",
                 "--json",
             ],
-            240,
+            VERIFY_SECONDS,
             cancel,
         )?;
         let v: Value =
@@ -115,21 +123,26 @@ fn local_plot(engine: &Engine, k: u8, group: &str) -> Result<TempDir> {
     Ok(work)
 }
 
-pub(super) fn offline(args: &[&str], cancelled: Cancelled, available: Available) -> Result<()> {
+pub(super) fn offline(
+    program: &str,
+    args: &[&str],
+    cancelled: Cancelled,
+    available: Available,
+) -> Result<()> {
     let keep = match args {
         [] => None,
         ["--keep", name] if name.ends_with(".gplot") => Some(Path::new(name)),
-        ["-h" | "--help" | "--help-all"] => {
-            println!("Usage: xchplot2 practice [--keep FILE.gplot]\n\nMake one small CPU plot and check full proofs offline. The test file is\nremoved automatically unless you choose a new filename with --keep.\nNo wallet, keys or GPU required. Practice plots cannot be farmed.");
+        _ if super::help_requested(args) => {
+            println!("Usage: {program} practice [--keep FILE.gplot]\n\nMake one small CPU plot and check full proofs offline. The test file is\nremoved automatically unless you choose a new filename with --keep.\nNo wallet, keys or GPU required. Practice plots cannot be farmed.");
             return Ok(());
         }
         _ => {
-            return Err(
-                "Run xchplot2 practice, or use --keep FILE.gplot to save the test file.".into(),
-            )
+            return Err(format!(
+                "Run {program} practice, or use --keep FILE.gplot to save the test file."
+            ))
         }
     };
-    let engine = Engine::new(cancelled, available)?;
+    let engine = Engine::new(cancelled, available, "practice")?;
     engine.room(18)?;
     println!("Making a small practice plot on your CPU…");
     // Match the public browser example so users can compare the two files.
@@ -169,27 +182,34 @@ pub(super) struct Practice {
 }
 
 impl Practice {
-    pub fn prepare(engine: &Engine) -> Result<Self> {
-        let mut jobs = json!({});
-        let mut references = BTreeMap::new();
+    pub fn prepare(engine: &Engine, existing_pool: bool) -> Result<Self> {
+        let mut practice = Self {
+            jobs: json!({}),
+            references: BTreeMap::new(),
+        };
         for k in [18, 20, 22] {
-            // Don't lock users out of a small check when the desktop is busy.
-            if let Err(e) = engine.room(k) {
-                if references.is_empty() {
+            // Keep smaller checks if a larger one fails. Pairing with a
+            // running pool needs no local practice file at all.
+            if let Err(e) = practice.prepare_size(engine, k) {
+                if engine.closing() || (!existing_pool && practice.references.is_empty()) {
                     return Err(e);
                 }
-                eprintln!("[phone] {e}");
+                eprintln!("[phone] Browser practice at k{k} is unavailable. {e}");
                 break;
             }
-            let group = nonce(32)?;
-            let work = local_plot(engine, k, &group)?;
-            let path = work.path();
-            let data = fs::read(path.join("out/member.gplot"))
-                .map_err(|e| format!("Cannot read the local k{k} practice file. {e}"))?;
-            jobs[k.to_string()] = json!({"group":group,"bytes":data.len()});
-            references.insert(k, data);
         }
-        Ok(Self { jobs, references })
+        Ok(practice)
+    }
+
+    fn prepare_size(&mut self, engine: &Engine, k: u8) -> Result<()> {
+        engine.room(k)?;
+        let group = nonce(32)?;
+        let work = local_plot(engine, k, &group)?;
+        let data = fs::read(work.path().join("out/member.gplot"))
+            .map_err(|e| format!("Cannot read the local k{k} practice file. {e}"))?;
+        self.jobs[k.to_string()] = json!({"group":group,"bytes":data.len()});
+        self.references.insert(k, data);
+        Ok(())
     }
 
     pub fn size(&self, k: u8) -> Option<usize> {
@@ -221,5 +241,28 @@ impl Practice {
         });
         println!("[phone] k{k} matched. {proofs} full proofs verified. Phone reported generation{timing}.");
         Ok(json!({"k":k,"bytes":data.len(),"digest":digest,"proofs":proofs,"ms":elapsed}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn only_existing_pools_can_pair_without_a_practice_file() {
+        extern "C" fn not_cancelled() -> bool {
+            false
+        }
+        extern "C" fn no_room(_: *const std::ffi::c_char) -> u64 {
+            0
+        }
+        let engine = Engine::new(not_cancelled, no_room, "phone").unwrap();
+        assert!(Practice::prepare(&engine, false).is_err());
+        let practice = Practice::prepare(&engine, true).unwrap();
+        assert_eq!(practice.jobs, json!({}));
+        assert_eq!(practice.size(18), None);
+        engine.stop.store(true, Ordering::Relaxed);
+        assert!(Practice::prepare(&engine, true).is_err());
     }
 }

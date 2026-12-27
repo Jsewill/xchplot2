@@ -103,12 +103,16 @@ struct FarmOptionScope
     explicit FarmOptionScope(std::string_view command) : status_command(command == "status"),
         action(command == "pause" || command == "drain" || command == "resume" || command == "retire"),
         status(status_command) {}
-    bool status_command, action, status, live = false, replot = false;
+    bool status_command, action, status, live = false, replot = false, replot_disabled = false;
     bool metadata_only = false, assess_jobs = false, calibrate = false, calibration_worker = false, inventory = false;
 
     void select(std::string_view key)
     {
-        if (key == "--replot" || key == "--replot-inventory" || key == "--no-replot") replot = key != "--no-replot";
+        if (key == "--replot" || key == "--replot-inventory" || key == "--no-replot")
+        {
+            replot_disabled = key == "--no-replot";
+            replot = !replot_disabled;
+        }
         if (key == "--status" || key == "--no-status") status = status_command || key == "--status";
         else if (key == "--live" || key == "--no-live") live = key == "--live";
         else if (key == "--metadata-only" || key == "--no-metadata-only") metadata_only = key == "--metadata-only";
@@ -144,9 +148,10 @@ struct FarmOptionScope
                 key == "--live" || key == "--no-live" || key == "--timeout-ms" || (live && (key == "--compute" ||
                 key == "--compute-directory" || key == "--compute-broker" || key == "--harvester" || key == "--farm-adapter" ||
                 key == "--chia-root" || key == "--chia-executable")));
-            bool const action_input = action && (key == "--destination" || key == "--policy-only" || key == "--no-policy-only");
+            bool const action_input = action && (key == "--destination" || key == "--exclude-destination" ||
+                key == "--policy-only" || key == "--no-policy-only");
             if (!status_input && !action_input && key != "--from-plan" && key != "-F" && key != "--manifest")
-                return action ? "farm control accepts only one job selector, --destination, --policy-only and display or memory controls" :
+                return action ? "farm control accepts one job selector, --destination, --policy-only, display or memory controls and, for resume or retire, --exclude-destination" :
                     "farm status accepts a job selector, display or memory controls, and explicit --live query inputs";
         }
         if (inspection())
@@ -168,11 +173,21 @@ struct FarmOptionScope
         return nullptr;
     }
 };
+// Keep defaults that depend on the resolved job separate from explicit
+// flags. A positional file may still turn out to be a saved plan.
+struct GroupCommandDefaults
+{
+    std::string config_path, save_plan, replay_inventory;
+    std::optional<uint64_t> replot_delete_ahead;
+    std::vector<std::pair<std::string, std::string>> resume_checks;
+    bool replot_disabled = false;
+    bool inherited_chia_paths = false;
+};
 GroupOptions parse_group_options(int argc, char** argv, std::string_view command = {},
-    std::optional<uint64_t> configured_delete_ahead = {});
-GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string> const&);
+    GroupCommandDefaults const& defaults = {});
+GroupOptions group_batch_options(BatchOptions const&, std::vector<std::string>, size_t devices_position = 0);
 int run_group_command(std::string_view program, std::string_view command, std::vector<std::string> const&, std::chrono::steady_clock::time_point started,
-    std::optional<uint64_t> configured_delete_ahead, std::string const& config_path);
+    GroupCommandDefaults const& defaults);
 int run_compute_broker(int argc, char** argv);
 int run_compute_worker(int argc, char** argv, std::string_view program = "xchplot2");
 int run_compute_pool_command(int argc, char** argv);

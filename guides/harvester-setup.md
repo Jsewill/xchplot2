@@ -125,6 +125,11 @@ Profiles with a measured membership range use schema 3. Profiles that also
 carry filesystem-specific storage measurements use schema 4. Use a build
 that supports the profile schema to read it or its saved plans.
 
+Reader measurements apply to the plot format used for calibration.
+Older measurements without a format label apply to `pos2-1.0`.
+If a profile reports a different format, repeat the calibration with
+compatible plots or omit the profile to use automatic estimates.
+
 ### Build a resource profile
 
 For a local setup, start with the controller, selected Chia services and source

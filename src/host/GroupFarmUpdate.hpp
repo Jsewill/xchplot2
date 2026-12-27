@@ -445,11 +445,26 @@ struct FarmingUpdateRecord
     std::string body, digest;
 };
 
+// Even a superseded request must have a durable result before its
+// original destination bindings can be retired.
+inline bool unfinished_farming_updates(std::span<FarmingUpdateRecord const> records)
+{
+    return std::any_of(records.begin(), records.end(), [](auto const& record)
+        { return !record.receipt || !farming_update_terminal(record.receipt->status); });
+}
+
 // Request locks cover every available native member in one stable order. A
 // coordinator may apply next() only while it additionally owns all members'
 // construction locks. A disconnected subset can accept intent, never policy.
 class FarmingUpdateMailbox
 {
+public:
+    struct Migration
+    {
+        std::filesystem::path authority;
+        std::string preparing_review_digest;
+    };
+private:
     struct Replica
     {
         std::shared_ptr<FarmingMetadataDirectory> metadata;
@@ -460,8 +475,7 @@ class FarmingUpdateMailbox
     uint64_t memory_;
     bool acquired_ = false;
     bool terminal_ = false;
-    bool migration_ = false;
-    std::filesystem::path migration_authority_;
+    std::optional<Migration> migration_;
     std::vector<std::unique_ptr<Replica>> replicas_;
     std::vector<FarmingControlNativeBinding> control_bindings_;
     mutable uint64_t floor_ = 0;
@@ -481,7 +495,12 @@ class FarmingUpdateMailbox
     }
     static std::string checked(std::string body) { body += stream_state::digest(body) + '\n'; return body; }
     void check() const { for (auto const& replica : replicas_) replica->metadata->check(); }
-    void require_writer() const { require(locked(), "farming update operation requires every available request lock"); check(); }
+    void require_writer() const
+    {
+        require(locked(), "farming update operation requires every available request lock"); check();
+        for (auto const& replica : replicas_)
+            require(!replica->metadata->relocation, "publish the reviewed farming binding before changing controls");
+    }
     void cleanup_partials()
     {
         require_writer();
@@ -533,7 +552,7 @@ class FarmingUpdateMailbox
             "cannot inspect farming update allocation units");
         return space.f_frsize;
     }
-    void admit(Replica const& replica, uint64_t bytes, std::optional<uint64_t> control_headroom = {}) const
+    void admit(Replica const& replica, FarmingPlanReader& reader, uint64_t bytes, std::optional<uint64_t> control_headroom = {}) const
     {
         uint64_t const updates = farming_update_allocation(replica.metadata->path);
         uint64_t used = grow_add(replica.metadata->allocation(), updates);
@@ -566,7 +585,7 @@ class FarmingUpdateMailbox
                 "invalid farming update source allocation");
             auto const allocation = std::max(uint64_t(info.st_size), uint64_t(info.st_blocks) * 512);
             used = grow_add(used, allocation); largest_plan = std::max(largest_plan, allocation); ++plans;
-            auto const source = load_farming_state(path, memory_);
+            auto const& source = reader.read(path, stream_state::stamp(info));
             require(source.job_id == state_.job_id, "farming update source job changed");
             reserved = std::max(reserved, source.manifest_reserved_bytes);
             if (source.version >= 8)
@@ -609,23 +628,27 @@ class FarmingUpdateMailbox
     void publish(std::string const& name, std::string const& body)
     {
         auto const contents = checked(body);
+        FarmingPlanReader plans(memory_);
         for (auto const& replica : replicas_)
         {
             auto const path = replica->metadata->path / name;
             if (farm_metadata_detail::present(path))
             { require(read_farming_state(path, memory_).body == body, "conflicting immutable farming update record"); continue; }
-            admit(*replica, contents.size());
+            admit(*replica, plans, contents.size());
             replica->metadata->check(); stream_state::atomic_save(path, contents, false); replica->metadata->check();
         }
     }
     bool committed(std::string const& id) const
     {
+        FarmingPlanReader plans(memory_);
         for (auto const& replica : replicas_)
             for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
             {
                 auto const path = replica->metadata->path / name;
                 if (!farm_metadata_detail::present(path)) continue;
-                if (load_farming_state(path, memory_).applied_update == id) return true;
+                auto const& source = plans.read(path);
+                require(source.job_id == state_.job_id, "farming update source job changed");
+                if (source.applied_update == id) return true;
             }
         return false;
     }
@@ -661,6 +684,7 @@ class FarmingUpdateMailbox
         auto const body = farming_control_state_text(value), contents = checked(body);
         require(contents.size() <= grow_add(farming_control_size_bound(state_), 65), "farming control snapshot exceeds its allocation bound");
         (void)parse_farming_controls(state_, body, memory_);
+        FarmingPlanReader plans(memory_);
         for (size_t i = 0; i < replicas_.size(); ++i)
         {
             auto const& replica = replicas_[i]; auto const path = replica->metadata->path / "grow-farm.update.controls";
@@ -680,9 +704,9 @@ class FarmingUpdateMailbox
             };
             unchanged();
             if (expected[i] && read_farming_state(path, memory_).body == body) continue;
-            auto const headroom = replica->metadata->separate_record_volume() || replica->metadata->root == migration_authority_ ||
+            auto const headroom = replica->metadata->separate_record_volume() || (migration_ && replica->metadata->root == migration_->authority) ||
                 (migration_ && reclaim_before_construction) ? 0 : state_.headroom;
-            admit(*replica, contents.size(), headroom); replica->metadata->check();
+            admit(*replica, plans, contents.size(), headroom); replica->metadata->check();
             auto const staged = stage_farming_state(path, contents, false);
             require(farming_update_allocation(replica->metadata->path) <= state_.update_reserved_bytes,
                 "staged farming controls exceed their reserved update metadata allowance");
@@ -699,31 +723,70 @@ class FarmingUpdateMailbox
         }
         return stream_state::digest(body);
     }
+    std::set<std::string> pending_ids(std::vector<FarmingUpdateRecord> const& saved) const
+    {
+        std::set<std::string> ids;
+        for (auto const& record : saved)
+            if ((!record.receipt || !farming_update_terminal(record.receipt->status)) && record.file.update.id != state_.applied_update)
+                ids.insert(record.file.update.id);
+        for (auto const& record : saved)
+            for (auto const& id : record.file.update.supersedes) ids.erase(id);
+        return ids;
+    }
 public:
+    // Repeated controller wake-up checks can read hundreds of copies of
+    // the same policy twice a second. Keep only evidence of the last plan
+    // independently checked on each member of this particular observation.
+    // Never use this to apply an update, inspect a job, or authorize a write.
+    class Poll
+    {
+        friend class FarmingUpdateMailbox;
+        std::string job_;
+        std::vector<std::pair<std::filesystem::path, stream_state::Stamp>> heads_;
+    public:
+        explicit Poll(FarmingState const& state) : job_(state.job_id), heads_(state.directories.size()) {}
+    };
+
     FarmingUpdateMailbox(FarmingState const& state, std::optional<bool> legacy, bool acquire, uint64_t memory = UINT64_MAX,
         std::span<std::filesystem::path const> runtime_paths = {}, std::span<FarmingControlNativeBinding const> control_bindings = {},
-        bool migration = false, std::filesystem::path migration_authority = {},
+        std::optional<Migration> migration = {},
         std::map<std::filesystem::path, std::shared_ptr<FarmingMetadataDirectory>> const& reviewed = {}) :
-        state_(state), memory_(memory), migration_(migration), migration_authority_(std::move(migration_authority)), control_bindings_(control_bindings.begin(), control_bindings.end())
+        state_(state), memory_(memory), migration_(std::move(migration)), control_bindings_(control_bindings.begin(), control_bindings.end())
+    { open(legacy, acquire, runtime_paths, reviewed, nullptr); }
+    FarmingUpdateMailbox(FarmingState const& state, std::optional<bool> legacy, Poll* poll, uint64_t memory,
+        std::span<std::filesystem::path const> runtime_paths = {}) : state_(state), memory_(memory)
+    {
+        require(!poll || (poll->job_ == state.job_id && poll->heads_.size() == state.directories.size()),
+            "a farming poll can only observe the same ordinary job");
+        open(legacy, false, runtime_paths, {}, poll);
+    }
+private:
+    void open(std::optional<bool> legacy, bool acquire, std::span<std::filesystem::path const> runtime_paths,
+        std::map<std::filesystem::path, std::shared_ptr<FarmingMetadataDirectory>> const& reviewed, Poll* poll)
     {
         if (!control_bindings_.empty()) (void)farming_control_source_shape(state_, control_bindings_);
         std::map<std::string, std::filesystem::path> ordered;
-        require(runtime_paths.empty() || runtime_paths.size() >= state.directories.size(), "farming update runtime bindings are incomplete");
-        require(reviewed.empty() || (!acquire && !migration),
-            "reviewed farming metadata is restricted to read-only ordinary controls");
-        bool const has_members = std::any_of(state.directories.begin(), state.directories.end(), farming_member);
-        terminal_ = !has_members;
+        require(runtime_paths.empty() || runtime_paths.size() >= state_.directories.size(), "farming update runtime bindings are incomplete");
+        // A relocation holds request locks from the last preflight through
+        // handoff. Until the binding is published it may only read records.
+        require(reviewed.empty() || (!migration_ && (!acquire || !control_bindings_.empty())),
+            "reviewed farming metadata requires read-only ordinary controls or a relocation handoff");
+        terminal_ = std::none_of(state_.directories.begin(), state_.directories.end(), farming_member);
         if (terminal_) return;
-        for (size_t i = 0; i < state.directories.size(); ++i)
+        for (size_t i = 0; i < state_.directories.size(); ++i)
         {
-            auto const& directory = state.directories[i];
-            if (has_members && !farming_member(directory)) continue;
+            auto const& directory = state_.directories[i];
+            if (!farming_member(directory)) continue;
             require(!directory.directory_identity.empty() && directory.directory_identity.size() <= 256 &&
                 ordered.emplace(directory.directory_identity, runtime_paths.empty() ? file_io::native_path(directory.directory) : runtime_paths[i]).second,
                 "invalid farming update member identity");
         }
+        FarmingStateReader plans;
+        std::set<std::string> checked_plans;
+        size_t index = 0;
         for (auto const& [identity, root] : ordered)
         {
+            auto* observed = poll ? &poll->heads_[index++] : nullptr;
             if (!std::filesystem::is_directory(root)) continue;
             auto const at = reviewed.find(root);
             auto metadata = at == reviewed.end() ? nullptr : at->second;
@@ -736,22 +799,58 @@ public:
             {
                 auto source = metadata->path / "grow-farm.plan";
                 if (!farm_metadata_detail::present(source)) source = metadata->path / "grow-farm.plan.next";
-                auto const saved = load_farming_state(source, memory_);
-                require(saved.job_id == state.job_id, "farming update member belongs to another job");
+                auto const stamp = stream_state::stamp(source);
+                check_farming_state_size(stamp.bytes, memory_);
+                // A mount change or plan replacement forces a full read.
+                // Filesystems with coarse timestamps also use full reads.
+                if (!observed || observed->first != source || observed->second != stamp ||
+                    !stamp.inode || (!stamp.mtime_ns && !stamp.ctime_ns))
+                {
+                    auto const& file = plans.read(source, memory_, stamp);
+                    if (checked_plans.insert(file.digest).second)
+                    {
+                        auto const saved = parse_farming_state(file.body, memory_);
+                        require(saved.job_id == state_.job_id, "farming update member belongs to another job");
+                    }
+                    require(stream_state::stamp(source) == file.stamp, "farming plan changed while loading");
+                    if (observed) *observed = {std::move(source), stamp};
+                }
             }
-            else require(farm_metadata_detail::present(metadata->path / "grow-replot.plan") ||
-                farm_metadata_detail::present(metadata->path / "grow-replot.plan.next"), "migration controls require its durable private journal");
+            else if (!farm_metadata_detail::present(metadata->path / "grow-replot.plan") &&
+                !farm_metadata_detail::present(metadata->path / "grow-replot.plan.next"))
+            {
+                // All direct-job reviews are saved before staging the first
+                // journal one drive at a time. A matching review alone cannot
+                // vote or receive controls until publication catches up.
+                auto const& digest = migration_->preparing_review_digest;
+                require(!digest.empty() && !farm_metadata_detail::present(metadata->path / "grow-farm.plan") &&
+                    !farm_metadata_detail::present(metadata->path / "grow-farm.plan.next") &&
+                    !farm_metadata_detail::present(metadata->path / "grow-farm.update.controls") &&
+                    !farm_metadata_detail::present(metadata->path / "grow-farm.update.controls.next") &&
+                    read_farming_state(metadata->path / "grow-replot.review", memory_).digest == digest,
+                    "migration controls require a matching review and its durable private journal");
+                continue;
+            }
             auto replica = std::make_unique<Replica>(); replica->metadata = std::move(metadata);
             replicas_.push_back(std::move(replica));
         }
-        if (migration_ && !migration_authority_.empty())
+        if (migration_ && !migration_->authority.empty())
         {
-            auto metadata = std::make_unique<FarmingMetadataDirectory>(migration_authority_, false);
+            auto metadata = std::make_unique<FarmingMetadataDirectory>(migration_->authority, false);
             require(metadata->root_pin && (farm_metadata_detail::present(metadata->path / "grow-replot.plan") ||
                 farm_metadata_detail::present(metadata->path / "grow-replot.plan.next")), "migration controls require their controller authority");
             auto replica = std::make_unique<Replica>(); replica->metadata = std::move(metadata); replicas_.push_back(std::move(replica));
         }
-        require(!replicas_.empty(), "no available matching farming member can retain an update");
+        if (replicas_.empty())
+        {
+            require(!migration_, "The replot controller and its saved destinations are unavailable. "
+                "Reconnect the original controller directory and retry.");
+            auto message = std::string("No current drive for this saved job is available. ");
+            if (ordered.size() < state_.directories.size())
+                message += "Retired drives keep their history but cannot coordinate the job. ";
+            throw std::runtime_error(message + "Reconnect a current drive, for example " +
+                file_io::path_text(ordered.begin()->second) + ", and retry from that directory.");
+        }
         if (acquire)
         {
             acquired_ = true;
@@ -770,8 +869,9 @@ public:
             if (!acquired_) for (auto const& replica : replicas_) if (replica->lock >= 0)
             { file_io::close_file(replica->lock); replica->lock = -1; }
         }
-        check(); if (acquired_) cleanup_partials(); read_floor();
+        check(); if (acquired_ && reviewed.empty()) cleanup_partials(); read_floor();
     }
+public:
     bool locked() const { return acquired_; }
     bool terminal() const { return terminal_; }
     bool complete() const
@@ -786,44 +886,49 @@ public:
         return farm_metadata_detail::present(path) ? path : replicas_.front()->metadata->path / "grow-farm.plan.next";
     }
     uint64_t floor() const { read_floor(); return floor_; }
-    FarmingControlState control_state(std::vector<std::optional<stream_state::Stamp>>* stamps = nullptr) const
+    FarmingControlState control_state(std::vector<std::optional<stream_state::Stamp>>* stamps = nullptr,
+        uint64_t limit = UINT64_MAX, uint64_t* peak = nullptr) const
     {
         check();
+        limit = std::min(limit, memory_);
+        FarmingControlBudget budget(state_, limit, control_bindings_);
         FarmingControlState result;
         result.job_id = state_.job_id; result.fingerprint = state_.fingerprint;
         result.native_members = farming_control_native_members(state_);
         result.native_binding = farming_control_native_digest(state_);
         result.source_revision = state_.policy_revision; result.source_policy = farming_policy_digest(state_);
         if (stamps) stamps->clear();
+        FarmingStateReader snapshots;
         std::set<std::string> merged;
-        uint64_t read_bound = 0;
+        auto const read_bound = grow_add(budget.maximum(), 65);
         for (auto const& replica : replicas_)
         {
             auto const path = replica->metadata->path / "grow-farm.update.controls";
             if (!farm_metadata_detail::present(path)) { if (stamps) stamps->push_back({}); continue; }
-            if (!read_bound) read_bound = grow_add(farming_control_handoff_size_bound(state_, control_bindings_), 65);
-            require(stream_state::stamp(path).bytes <= read_bound, "farming control snapshot exceeds its read bound");
-            FarmingStateFile file;
+            FarmingStateFile const* file;
             for (unsigned attempt = 0; ; ++attempt)
             {
                 auto const before = stream_state::stamp(path);
-                try { file = read_farming_state(path, memory_); break; }
+                require(before.bytes <= read_bound, "farming control snapshot exceeds its read bound");
+                budget.observe(0, before.bytes > 65 ? before.bytes - 65 : 0);
+                try { file = &snapshots.read(path, limit, before); break; }
                 catch (std::runtime_error const&)
                 {
                     if (attempt >= 2 || stream_state::stamp(path) == before) throw;
                 }
             }
-            // read_farming_state verifies every replica's bytes and stamp.
             // Identical snapshots have the same causal history. Merge each
             // once per observation, retaining all stamps for publication.
-            if (merged.insert(file.digest).second)
+            if (merged.insert(file->digest).second)
             {
-                auto const incoming = parse_farming_controls(state_, file.body, memory_, control_bindings_);
-                result = merge_farming_controls(state_, result, incoming);
+                auto const incoming = parse_farming_controls(state_, file->body, budget, control_bindings_);
+                result = merge_farming_controls(state_, result, incoming, &budget);
             }
-            if (stamps) stamps->push_back(file.stamp);
+            if (stamps) stamps->push_back(file->stamp);
         }
-        check(); return result;
+        check();
+        if (peak) *peak = budget.peak();
+        return result;
     }
     std::string submit_control(std::string_view action, std::vector<std::string> const& destinations = {},
         bool reclaim_before_construction = false)
@@ -847,8 +952,12 @@ public:
                 [&](auto const& directory) { return directory.directory_identity == identity && farming_member(directory); });
             if (member != state_.directories.end() && (actor.empty() || identity < actor)) actor = identity;
         }
-        if (actor.empty() && migration_ && !migration_authority_.empty())
-            for (auto const& directory : state_.directories) if (actor.empty() || directory.directory_identity < actor) actor = directory.directory_identity;
+        // The first connected member publishes its own sequence first. The
+        // controller can be one write behind it after interruption. Never
+        // issue another command in an absent member's name.
+        if (actor.empty() && migration_)
+            throw std::runtime_error("No reviewed destination is connected to save this control. "
+                "Reconnect one original destination and retry. To stop a waiting fill now, press Ctrl-C on the controller.");
         require(!actor.empty(), "no active native member can retain farming control intent");
         require(action == "pause" || action == "drain" || action == "resume" || action == "retire", "invalid local farming control action");
         auto const desired = farming_update_control(action);
@@ -975,17 +1084,12 @@ public:
     std::vector<FarmingUpdateRecord> pending() const
     {
         auto saved = records();
-        std::set<std::string> replaced;
-        for (auto const& record : saved)
-            replaced.insert(record.file.update.supersedes.begin(), record.file.update.supersedes.end());
-        std::erase_if(saved, [&](auto const& record)
-        {
-            return (record.receipt && farming_update_terminal(record.receipt->status)) || replaced.contains(record.file.update.id) ||
-                record.file.update.id == state_.applied_update;
-        });
+        auto const ids = pending_ids(saved);
+        std::erase_if(saved, [&](auto const& record) { return !ids.contains(record.file.update.id); });
         return saved;
     }
-    bool actionable() const { return complete() && !pending().empty(); }
+    bool has_pending(std::vector<FarmingUpdateRecord> const& saved) const { return !pending_ids(saved).empty(); }
+    bool actionable() const { return complete() && has_pending(records()); }
     void finish(std::string const& id, std::string_view status, std::string_view reason = {}, std::string_view successor = {})
     {
         require_writer();
@@ -1062,10 +1166,11 @@ public:
         auto const contents = checked(out.str());
         // Complete-member request locks exclude every publisher. No request or
         // result is removed until every native member durably acknowledges it.
+        FarmingPlanReader plans(memory_);
         for (auto const& replica : replicas_)
         {
             auto const path = replica->metadata->path / "grow-farm.update.floor";
-            admit(*replica, contents.size()); replica->metadata->check();
+            admit(*replica, plans, contents.size()); replica->metadata->check();
             stream_state::atomic_save(path, contents); replica->metadata->check();
         }
         floor_ = ceiling; legacy_floor_ = !old_pending;
@@ -1213,12 +1318,15 @@ public:
         uint64_t union_bytes = grow_add(body.size(), farming_update_receipt_bytes);
         for (auto const& record : saved) union_bytes = grow_add(union_bytes, grow_add(record.body.size(), farming_update_receipt_bytes));
         require(union_bytes < memory_ / 32, "farming update union exceeds --max-host-ram");
-        for (auto const& replica : replicas_)
         {
-            auto const required = grow_add(farming_update_aligned(body.size() + 65, alignment(*replica)),
-                grow_add(farming_update_aligned(farming_update_receipt_bytes, alignment(*replica)),
-                    farming_update_aligned(farming_update_receipt_bytes, alignment(*replica))));
-            admit(*replica, required);
+            FarmingPlanReader plans(memory_);
+            for (auto const& replica : replicas_)
+            {
+                auto const required = grow_add(farming_update_aligned(body.size() + 65, alignment(*replica)),
+                    grow_add(farming_update_aligned(farming_update_receipt_bytes, alignment(*replica)),
+                        farming_update_aligned(farming_update_receipt_bytes, alignment(*replica))));
+                admit(*replica, plans, required);
+            }
         }
         converge(saved); publish(request_name(update.id), body); finish(update.id, "accepted");
         if (complete()) resolve_superseded(records());

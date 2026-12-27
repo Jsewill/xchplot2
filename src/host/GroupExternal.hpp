@@ -11,9 +11,12 @@
 #include "host/GroupNativeIdentity.hpp"
 #include <charconv>
 #include <cstdio>
+#include <initializer_list>
 #include <iostream>
+#include <numeric>
 #include <sstream>
 #include <syncstream>
+#include <utility>
 #ifdef __linux__
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -58,6 +61,7 @@ struct IOContext
     Config const* runtime = nullptr;
     ScratchWriteBudget* scratch_writes = nullptr;
     std::atomic<uint64_t>* device_writes = nullptr;
+    std::atomic<uint64_t>* group_writes = nullptr;
 };
 inline bool io_profile()
 {
@@ -146,6 +150,8 @@ struct ExternalConfig
     std::shared_ptr<DiskIoGovernor> io_governor;
     std::shared_ptr<DiskIoGovernor> bandwidth;
     bool striped = false;
+    std::shared_ptr<ScratchWriteBudget::Forecast> write_forecast;
+    std::shared_ptr<ScratchWriteBudget::RetainedSpace> retained_space;
 };
 
 class ExternalEngine
@@ -216,10 +222,19 @@ public:
     static Inspection inspect_retired_published(std::string const& path, std::string const& directory,
         PublishedTarget const& published, uint64_t memory_limit_bytes = UINT64_MAX,
         std::span<ConstructionPathBinding const> path_bindings = {});
-    static uint64_t memory_bytes(uint8_t k, Config const& config, ExternalConfig const& external,
+    // Reprice the same layout at different RAM and codec grants without
+    // retaining temporary directory lists or runtime ownership for every drive.
+    struct MemoryLayout
+    {
+        uint64_t checkpoint_bytes, queue_bytes;
+        size_t roots;
+        bool extra_readers, striped;
+        MemoryLayout(ExternalConfig const& external);
+    };
+    static uint64_t memory_bytes(uint8_t k, Config const& config, MemoryLayout const& external,
                                  uint16_t batch_members = 1);
     enum class MemoryPhase { staging, packing, publication };
-    static uint64_t phase_memory_bytes(uint8_t k, Config const& config, ExternalConfig const& external,
+    static uint64_t phase_memory_bytes(uint8_t k, Config const& config, MemoryLayout const& external,
                                        MemoryPhase phase, uint16_t batch_members = 1);
     static uint64_t read_buffer_bytes(uint8_t k, Config const& config, ExternalConfig const& external);
     static uint64_t metadata_bytes(uint8_t k, ExternalConfig const& external);
@@ -421,7 +436,8 @@ private:
                                bool final = false, MemberBatchHash const* hash = nullptr);
     void commit_runs(std::vector<Summary>& summaries, uint64_t peak, bool final, PhaseTimer& encoding);
     void discard_input(Run& run, bool refresh = false);
-    bool staging_slot();
+    using ScratchRequest = std::initializer_list<std::pair<uint64_t, uint16_t>>;
+    bool staging_slots(size_t needed, ScratchRequest incoming);
     uint64_t prepared_segments() const;
     void release_prepared() noexcept;
     void release_contributions() noexcept;
@@ -443,7 +459,8 @@ private:
             disk_workers_.push_back(std::make_unique<OrderedWriter>([] {}));
     }
     static uint64_t checkpoint_buffer_bytes(ExternalConfig const& external);
-    static uint64_t phase_base_memory_bytes(uint8_t k, Config const& config, ExternalConfig const& external,
+    static uint64_t read_buffer_bytes(uint8_t k, Config const& config, MemoryLayout const& external);
+    static uint64_t phase_base_memory_bytes(uint8_t k, Config const& config, MemoryLayout const& external,
                                             MemoryPhase phase, uint16_t batch_members);
     static uint64_t packing_index_bytes(Config const& config)
     { return std::clamp<uint64_t>(config.window_bytes, 65536, 1024 * 1024); }
@@ -451,6 +468,8 @@ private:
                                  PublishedTarget const* published = nullptr, ConstructionInspectionLimits const* inspection = nullptr,
                                  std::span<ConstructionPathBinding const> path_bindings = {}, RetiredOwner const& owner = {});
     static std::string bound_path(std::string const& saved, std::span<ConstructionPathBinding const> path_bindings, bool storing = false);
+    static Root read_scratch_root(std::istream& in, bool durable, std::string const& token,
+        std::span<ConstructionPathBinding const> bindings);
     static bool checkpoint_destination(std::string const& saved, std::string const& target,
         std::span<ConstructionPathBinding const> bindings, std::string const& retired_token = {});
     static Inspection inspect_receipt(std::string const& path, std::string const& holder, uint64_t memory_limit_bytes,
@@ -524,7 +543,8 @@ private:
     external_detail::IOContext scratch_context(char const* role, ExecutionIO* service, Segment const& segment)
     {
         return {role, &path_, service, io_limit(), &config_, config_.scratch_writes.get(),
-                scratch_written_.empty() ? nullptr : scratch_written_.at(segment.root)};
+                scratch_written_.empty() ? nullptr : scratch_written_.at(segment.root),
+                external_.write_forecast ? &external_.write_forecast->written : nullptr};
     }
     template<class Counters, class Sample> static void add_io(Counters& to, Sample const& from)
     {
@@ -559,7 +579,13 @@ private:
     void write_summary(std::span<Summary const> summaries);
     std::vector<Summary> take_summary();
     void check_summary_source(Run const& run) const;
+    bool scratch_may_fit(ScratchRequest incoming, bool compact = false) const;
     bool reserve(Run& run, uint64_t bytes, char const* role = "contribution");
+    void release_space(size_t root, uint64_t bytes)
+    {
+        roots_[root].used -= bytes;
+        if (bytes && config_.scratch_writes) config_.scratch_writes->release_space(bytes);
+    }
     void discard(Run const& run);
     void incoming_regions(Members members, uint64_t chunk, std::vector<size_t>& cursors,
                           std::vector<FragmentRegion>& regions) const;
@@ -629,6 +655,7 @@ inline void write(int fd, uint64_t offset, std::span<uint8_t const> bytes, Stats
         if (n < 0 && error == EINTR) continue;
         require(n > 0, "external construction write failed: " + std::string(std::strerror(error)));
         if (context.device_writes) context.device_writes->fetch_add(uint64_t(n), std::memory_order_relaxed);
+        if (context.group_writes) context.group_writes->fetch_add(uint64_t(n), std::memory_order_release);
         if (stats) stats->written_bytes += uint64_t(n);
         if (context.runtime && context.runtime->progress)
             context.runtime->progress->written_bytes.fetch_add(uint64_t(n), std::memory_order_relaxed);
@@ -636,7 +663,7 @@ inline void write(int fd, uint64_t offset, std::span<uint8_t const> bytes, Stats
         offset += uint64_t(n); bytes = bytes.subspan(size_t(n));
     }
 }
-inline void reserve_file(int fd, uint64_t bytes, IOContext context = {})
+inline void reserve_file(int fd, uint64_t bytes, Stats* stats = nullptr, IOContext context = {})
 {
 #if defined(__linux__) || defined(_WIN32)
     auto permit = context.governor ? context.governor->acquire(fd, 0,
@@ -652,7 +679,7 @@ inline void reserve_file(int fd, uint64_t bytes, IOContext context = {})
         {
             if (pos2gpu::reserve_private_file(fd, bytes, [&](uint64_t offset, auto data, size_t count) {
                 if (context.runtime) context.runtime->check_running();
-                write(fd, offset, {data, count}, nullptr, context);
+                write(fd, offset, {data, count}, stats, context);
             })) return;
         }
         catch (std::system_error const& failure)
@@ -664,7 +691,7 @@ inline void reserve_file(int fd, uint64_t bytes, IOContext context = {})
     }
     throw std::runtime_error("cannot physically reserve external construction space: " + std::string(std::strerror(error)));
 #else
-    (void)fd; (void)bytes; (void)context;
+    (void)fd; (void)bytes; (void)stats; (void)context;
     throw std::runtime_error("external construction requires supported native physical allocation");
 #endif
 }
@@ -864,6 +891,7 @@ inline std::string ExternalEngine::bound_path(std::string const& saved, std::spa
     size_t depth = 0;
     for (auto const& binding : path_bindings)
     {
+        if (binding.scratch_candidate) continue;
         auto const root = comparable(storing ? binding.current_root : binding.saved_root);
         require(file_io::is_absolute_path(file_io::native_path(binding.saved_root)) && file_io::is_absolute_path(file_io::native_path(binding.current_root)),
             "external path binding roots must be absolute");
@@ -884,6 +912,42 @@ inline std::string ExternalEngine::bound_path(std::string const& saved, std::spa
         return file_io::path_text(relative == "." ? root : root / relative);
 #endif
     return file_io::path_text((root / relative).lexically_normal());
+}
+inline ExternalEngine::Root ExternalEngine::read_scratch_root(std::istream& in, bool durable, std::string const& token,
+    std::span<ConstructionPathBinding const> bindings)
+{
+    using namespace external_detail;
+    Root root;
+    root.path = bound_path(get_string(in), bindings);
+    root.directory = get<FileIdentity>(in); root.parent = get<FileIdentity>(in);
+    root.capacity = get<uint64_t>(in); root.alignment = get<uint64_t>(in); root.peak = get<uint64_t>(in);
+    if (durable) { root.directory_identity = get_native_identity(in); root.parent_identity = get_native_identity(in); }
+    require(root.alignment && root.peak <= root.capacity && root.capacity <= uint64_t(INT64_MAX), "invalid external scratch alignment/peak");
+
+    if (bindings.empty()) return root;
+    file_io::Stat present{};
+    if (!file_io::inspect_link(root.path, &present) || (errno != ENOENT && errno != ENOTDIR)) return root;
+    auto const name = file_io::native_path(root.path).filename();
+    if (file_io::path_text(name) != ".xchplot2-external-" + token) return root;
+    // A changed device number requires durable evidence. Both callers still
+    // bind the original directory and parent before reading any run files.
+    auto candidate_directory = [&](auto const& path, FileIdentity saved, file_io::DurableIdentity const& identity)
+    {
+        return !file_io::inspect_link(path, &present) && file_io::is_directory(present.st_mode) &&
+            uint64_t(present.st_ino) == saved.inode &&
+            (uint64_t(present.st_dev) == saved.device || file_io::has_durable_identity(identity));
+    };
+    for (auto const& binding : bindings) if (binding.scratch_candidate)
+    {
+        if (!candidate_directory(binding.current_root, root.parent, root.parent_identity)) continue;
+        auto const candidate = file_io::native_path(binding.current_root) / name;
+        if (!candidate_directory(candidate, root.directory, root.directory_identity)) continue;
+        if (!binding.directory_identity.empty() &&
+            farming_directory_identity(file_io::native_path(binding.current_root)) != binding.directory_identity) continue;
+        root.path = file_io::path_text(candidate);
+        break;
+    }
+    return root;
 }
 inline bool ExternalEngine::checkpoint_destination(std::string const& saved, std::string const& target,
     std::span<ConstructionPathBinding const> bindings, std::string const& retired_token)
@@ -1071,8 +1135,17 @@ inline uint64_t ExternalEngine::metadata_bytes(uint8_t k, ExternalConfig const& 
     return multiply(2, grow_add(checkpoint_buffer_bytes(external),
         multiply(PlotGroupFile::getChunkCountForK(k), sizeof(uint64_t))));
 }
+inline ExternalEngine::MemoryLayout::MemoryLayout(ExternalConfig const& external)
+    : checkpoint_bytes(checkpoint_buffer_bytes(external)),
+      queue_bytes(external.striped ? scratch_queue_bytes(external) : 0),
+      roots(external.scratch.size()), extra_readers(external.packing_inputs > external.fan_in), striped(external.striped)
+{
+    require(external.fan_in >= 2 && external.fan_in <= max_runs && (!external.packing_inputs ||
+        (external.packing_inputs >= external.fan_in && external.packing_inputs <= max_runs)),
+        "invalid external memory admission");
+}
 inline uint64_t ExternalEngine::memory_bytes(uint8_t k, Config const& config,
-                                           ExternalConfig const& external, uint16_t batch_members)
+                                           MemoryLayout const& external, uint16_t batch_members)
 {
     return std::max({phase_memory_bytes(k, config, external, MemoryPhase::staging, batch_members),
         phase_memory_bytes(k, config, external, MemoryPhase::packing, batch_members),
@@ -1085,7 +1158,7 @@ inline uint64_t ExternalEngine::checkpoint_buffer_bytes(ExternalConfig const& ex
     return grow_add(1024 * 1024, grow_add(paths, multiply(descriptor_limit(external), 768)));
 }
 inline uint64_t ExternalEngine::phase_memory_bytes(uint8_t k, Config const& config,
-    ExternalConfig const& external, MemoryPhase phase, uint16_t batch_members)
+    MemoryLayout const& external, MemoryPhase phase, uint16_t batch_members)
 {
     uint64_t const base = phase_base_memory_bytes(k, config, external, phase, batch_members);
     if (phase == MemoryPhase::publication) return base;
@@ -1094,8 +1167,13 @@ inline uint64_t ExternalEngine::phase_memory_bytes(uint8_t k, Config const& conf
 }
 inline uint64_t ExternalEngine::read_buffer_bytes(uint8_t k, Config const& config, ExternalConfig const& external)
 {
+    if (external.packing_inputs <= external.fan_in && !external.striped) return config.window_bytes;
+    return read_buffer_bytes(k, config, MemoryLayout(external));
+}
+inline uint64_t ExternalEngine::read_buffer_bytes(uint8_t k, Config const& config, MemoryLayout const& external)
+{
     uint64_t const original = config.window_bytes;
-    if (external.packing_inputs <= external.fan_in && !external.striped) return original;
+    if (!external.extra_readers && !external.striped) return original;
     // A larger retained reader set needs large sequential refills. The
     // ordinary pool shares up to eight I/O windows across those readers.
     // Cache size is runtime workspace, not a checkpoint setting. Preserve
@@ -1111,19 +1189,16 @@ inline uint64_t ExternalEngine::read_buffer_bytes(uint8_t k, Config const& confi
     {
         // Keep two sequential extents per spindle in flight when the engine
         // can afford them. Limit the cache's share of the common RAM grant.
-        uint64_t const target = std::min(multiply(original, std::min<uint64_t>(64, 4 * external.scratch.size())),
+        uint64_t const target = std::min(multiply(original, std::min<uint64_t>(64, 4 * external.roots)),
             config.memory_limit_bytes / 8);
-        extra = grow_add(std::max(extra, target - std::min(target, original)), scratch_queue_bytes(external));
+        extra = grow_add(std::max(extra, target - std::min(target, original)), external.queue_bytes);
     }
     return grow_add(original, std::min(extra, spare));
 }
 inline uint64_t ExternalEngine::phase_base_memory_bytes(uint8_t k, Config const& config,
-    ExternalConfig const& external, MemoryPhase phase, uint16_t batch_members)
+    MemoryLayout const& external, MemoryPhase phase, uint16_t batch_members)
 {
-    require(k >= 18 && k <= 28 && !(k & 1) && config.window_bytes && external.fan_in >= 2 &&
-        external.fan_in <= max_runs && (!external.packing_inputs ||
-        (external.packing_inputs >= external.fan_in && external.packing_inputs <= max_runs)),
-        "invalid external memory admission");
+    require(pos2gpu::supported_plot_k(k) && config.window_bytes, "invalid external memory admission");
     require(phase == MemoryPhase::staging || phase == MemoryPhase::packing || phase == MemoryPhase::publication,
         "invalid external memory phase");
     bool const staging = phase == MemoryPhase::staging;
@@ -1133,7 +1208,7 @@ inline uint64_t ExternalEngine::phase_base_memory_bytes(uint8_t k, Config const&
     // of the grant, including descriptor-vector capacity and parser temporaries.
     // Staging owns one cached or operation-local candidate summary. Exact sizing
     // counts canonical index bits in a scalar; durable summaries remain in scratch.
-    uint64_t const metadata = multiply(checkpoint_buffer_bytes(external), 8);
+    uint64_t const metadata = multiply(external.checkpoint_bytes, 8);
     if (phase == MemoryPhase::publication) return metadata;
     uint64_t const digest_memory = member_digest_words * sizeof(uint64_t) + 4096;
     // Aggregate reader buffers, gathered payload, codec and canonical index
@@ -1153,7 +1228,7 @@ inline uint64_t ExternalEngine::phase_base_memory_bytes(uint8_t k, Config const&
     // the old allocation alive beside its doubled replacement.
     uint64_t const index_memory = multiply(3, grow_add(packing_index_bytes(config), sizeof(uint64_t)));
     uint64_t const packing_tasks = grow_add(multiply(lanes, packing_window),
-        grow_add(index_memory, grow_add(PackingCheckpointHistory::memory_bytes(), multiply(external.scratch.size(), sizeof(uint8_t)))));
+        grow_add(index_memory, grow_add(PackingCheckpointHistory::memory_bytes(), multiply(external.roots, sizeof(uint8_t)))));
     uint64_t const tasks = staging ? std::max({planning_window, multiply(lanes, contribution_window), packing_tasks}) : packing_tasks;
     return grow_add(grow_add(config.codec_bytes, ParallelEncoder::memory_bytes(config.workers, !config.cpu_scheduler)), grow_add(grow_add(grow_add(multiply(config.window_bytes, 2 * lanes), tasks), std::max(config.window_bytes, uint64_t(max_runs * sizeof(Packet)))),
         grow_add(grow_add(metadata, digest_memory),
@@ -1462,7 +1537,7 @@ inline void ExternalEngine::load()
     auto const checkpoint_header = read_checkpoint_header(in); bool const durable = checkpoint_header.durable;
     producer_build_ = checkpoint_header.identity.producer_build; legacy_checkpoint_ = checkpoint_header.legacy;
     require(checkpoint_destination(get_string(in), path_, config_.path_bindings), "external checkpoint destination mismatch");
-    token_ = get_string(in); require(token_.size() == 64, "invalid external ownership token");
+    token_ = get_string(in); require(replot_digest(token_), "invalid external ownership token");
     auto const saved_target = get<FileIdentity>(in); if (durable) target_identity_ = get_native_identity(in);
     require(bind_identity(publication::path(path_), false, saved_target, target_identity_) == target_, "external destination inode changed");
     auto const work = get<FileIdentity>(in); if (durable) work_native_identity_ = get_native_identity(in);
@@ -1486,11 +1561,9 @@ inline void ExternalEngine::load()
     for (size_t i = 0; i < roots_.size(); ++i)
     {
         config_.check_running();
-        auto& root = roots_[i]; root.path = bound_path(get_string(in), config_.path_bindings);
-        root.directory = get<FileIdentity>(in); root.parent = get<FileIdentity>(in);
-        root.capacity = get<uint64_t>(in); root.alignment = get<uint64_t>(in); root.peak = get<uint64_t>(in);
-        if (durable) { root.directory_identity = get_native_identity(in); root.parent_identity = get_native_identity(in); }
-        require(root.capacity <= external_.scratch[i].capacity_bytes && root.alignment &&
+        auto& root = roots_[i];
+        root = read_scratch_root(in, durable, token_, config_.path_bindings);
+        require(root.capacity <= external_.scratch[i].capacity_bytes &&
             file_io::native_path(root.path).parent_path() == external_.scratch[i].directory,
             "external scratch grant or directory changed");
         root.directory = bind_identity(root.path, true, root.directory, root.directory_identity, &live_identities_);
@@ -1772,6 +1845,17 @@ inline ExternalEngine::ExternalEngine(std::string path, Config config, ExternalC
         identity_.old_members = terminal_members_ ? committed_member_count() : 0; identity_.target_members = members_;
         identity_.pending_peak_bytes = grow_add(final_bound_, metadata_bytes(h.k, external_));
         if (phase_ == Phase::done) { identity_.bytes = output_bytes_; identity_.header.group_size = members_; }
+        // Adopt the recovered occupancy only after the checkpoint has passed
+        // validation. Historical peaks did not necessarily overlap this run.
+        if (auto const& retained = external_.retained_space)
+        {
+            require((resume || !retained->bytes) && retained->budget == config_.scratch_writes, "scratch accounting changed");
+            uint64_t used = 0;
+            for (auto const& root : roots_) used = grow_add(used, root.used);
+            retained->resume(used);
+        }
+        else if (config_.scratch_writes) for (auto const& root : roots_)
+            if (root.used) config_.scratch_writes->reserve_space(root.used);
     }
     catch (...)
     {
@@ -1786,6 +1870,12 @@ inline ExternalEngine::~ExternalEngine()
 {
     release_contributions();
     release_prepared();
+    if (external_.write_forecast) external_.write_forecast->finish();
+    // A serial recovery audit closes before the writer takes its turn.
+    if (auto const& retained = external_.retained_space)
+        for (auto const& root : roots_) retained->bytes += root.used;
+    else if (config_.scratch_writes) for (auto const& root : roots_)
+        if (root.used) config_.scratch_writes->release_space(root.used);
     if (fd_ < 0) return;
     if (created_ && !initialized_)
     {
@@ -1849,7 +1939,8 @@ inline void ExternalEngine::confirm_identity()
         require(!file_io::unlink_file(path.c_str()), "cannot discard uncommitted external segment");
         if (orphan.root < roots_.size())
         {
-            auto& root = roots_[orphan.root]; root.used -= orphan.reserved; sync_directory(root.path, io_context("directory", &execution_scratch_));
+            release_space(orphan.root, orphan.reserved);
+            sync_directory(roots_[orphan.root].path, io_context("directory", &execution_scratch_));
         }
     }
     orphans_.clear();
@@ -1893,6 +1984,42 @@ template<class Operation> inline void ExternalEngine::scratch_segments(Run& run,
     }
     for (auto& batch : batches) if (batch.pending.valid())
     { batch.pending.get(); add_io(stats_, batch.stats); add_io(execution_scratch_, batch.io); }
+}
+inline bool ExternalEngine::scratch_may_fit(ScratchRequest incoming, bool compact) const
+{
+    // Each run owns whole segments, each with a header. Across different
+    // filesystems only a common divisor of their allocation units is certain.
+    // reserve() still checks placement, descriptor limits and disk availability.
+    uint64_t alignment = 0, payload = 0, available = 0;
+    for (auto const& root : roots_)
+    {
+        uint64_t const room = (root.capacity - (compact ? 0 : root.used)) / root.alignment * root.alignment;
+        uint64_t const extent = std::min(room, external_.segment_bytes / root.alignment * root.alignment);
+        if (extent <= segment_header_bytes) continue;
+        alignment = std::gcd(alignment, root.alignment);
+        payload = std::max(payload, extent - segment_header_bytes);
+        available += std::min(room, UINT64_MAX - available);
+    }
+    if (!payload) return false;
+    auto fits = [&](uint64_t bytes, uint16_t count)
+    {
+        uint64_t const segments = bytes / payload + (bytes % payload != 0);
+        uint64_t const minimum = aligned(grow_add(bytes, multiply(segments, segment_header_bytes)), alignment);
+        uint64_t const needed = multiply(count, minimum);
+        if (needed > available) return false;
+        available -= needed;
+        return true;
+    };
+    if (compact)
+    {
+        // Adjacent runs keep every packet when merged. At best they can
+        // share one run's segment overhead. The old summary also stays live.
+        uint64_t retained = 0;
+        for (auto const& run : runs_) retained = grow_add(retained, run.bytes);
+        if (!fits(retained, 1) || !fits(summary_run_.bytes, 1)) return false;
+    }
+    for (auto const& [bytes, count] : incoming) if (!fits(bytes, count)) return false;
+    return true;
 }
 inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
 {
@@ -1978,7 +2105,7 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
             segment.identity = capture_identity(file.fd, path, segment.stamp.file, false, &live_identities_);
             auto const io = scratch_context(role, service, segment);
             auto const header = segment_header(run, segment); external_detail::write(file.fd, 0, header, stats, io);
-            external_detail::reserve_file(file.fd, segment.capacity, io);
+            external_detail::reserve_file(file.fd, segment.capacity, stats, io);
             external_detail::sync(file.fd, stats, io_context(role, service));
             auto const current = stamp(path); require(current.file == segment.stamp.file && file_identity(file.fd) == current.file,
                 "external reservation path was replaced");
@@ -1986,6 +2113,7 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
                 "external reservation native handle changed");
             segment.stamp = current; roots_[segment.root].used += segment.capacity; charged[segment.ordinal] = 1;
             roots_[segment.root].peak = std::max(roots_[segment.root].peak, roots_[segment.root].used);
+            if (config_.scratch_writes) config_.scratch_writes->reserve_space(segment.capacity);
             return true;
         });
     }
@@ -1998,7 +2126,7 @@ inline bool ExternalEngine::reserve(Run& run, uint64_t bytes, char const* role)
             auto const path = segment_path(run, segment);
             require(bind_identity(path, false, segment.stamp.file, segment.identity) == segment.stamp.file, "external reservation path was replaced");
             require(!file_io::unlink_file(path.c_str()), "cannot remove failed external reservation");
-            if (charged[i]) roots_[segment.root].used -= segment.capacity;
+            if (charged[i]) release_space(segment.root, segment.capacity);
         }
         run.segments.clear(); run.bytes = 0;
         for (auto const& root : roots_) sync_directory(root.path, io_context("directory", &execution_scratch_));
@@ -2024,7 +2152,7 @@ inline void ExternalEngine::discard(Run const& run)
         }
         require(bind_stamp(path, segment.stamp, segment.identity) == segment.stamp, "external segment changed before reclamation");
         require(!file_io::unlink_file(path.c_str()), "cannot reclaim external segment");
-        roots_[segment.root].used -= segment.capacity; stats_.reclaimed_bytes += segment.capacity;
+        release_space(segment.root, segment.capacity); stats_.reclaimed_bytes += segment.capacity;
         changed[segment.root] = true; grow_failpoint("external-segment-unlinked");
     }
     for (size_t i = 0; i < roots_.size(); ++i)
@@ -2117,7 +2245,7 @@ public:
             if (!segment.bytes)
             {
                 require(!file_io::unlink_file(path.c_str()), "cannot release unused external reservation");
-                engine_.roots_[segment.root].used -= segment.capacity; segment.capacity = 0; return true;
+                engine_.release_space(segment.root, segment.capacity); segment.capacity = 0; return true;
             }
             uint64_t const capacity = aligned(segment.bytes + segment_header_bytes, engine_.roots_[segment.root].alignment);
             external_detail::Descriptor file(file_io::open_file(path.c_str(), file_io::read_write | file_io::no_follow | file_io::close_on_exec));
@@ -2133,7 +2261,7 @@ public:
             if (!engine_.disk_workers_.empty() && engine_.external_.bandwidth && !io.governor)
                 engine_.external_.bandwidth->observe_transfer(engine_.scratch_devices_[segment.root], segment.bytes,
                     service->sync_ns - before, DiskIoGovernor::Transfer::flush);
-            engine_.roots_[segment.root].used -= segment.capacity - capacity; segment.capacity = capacity;
+            engine_.release_space(segment.root, segment.capacity - capacity); segment.capacity = capacity;
             auto const stamp = engine_.stamp(path);
             require(stamp.file == segment.stamp.file, "external completed segment was replaced");
             segment.stamp = stamp;
@@ -2150,12 +2278,14 @@ class ExternalEngine::Reader
 {
 public:
     static constexpr size_t minimum_prefetch_bytes = 2 * 1024 * 1024;
-    Reader(ExternalEngine& engine, Run const& run, size_t active = 0, uint64_t start = UINT64_MAX,
+    Reader(ExternalEngine& engine, Run const& run, size_t active = 0, uint64_t start = UINT64_MAX, uint64_t length = UINT64_MAX,
            char const* role = "contribution", uint64_t* activity = nullptr, uint64_t buffer_bytes = 0)
-        : engine_(engine), run_(run), position_(start == UINT64_MAX ? run.consumed : start), read_position_(position_), role_(role), activity_(activity),
+        : engine_(engine), run_(run), position_(start == UINT64_MAX ? run.consumed : start), read_position_(position_),
+          end_(length == UINT64_MAX ? run.bytes : grow_add(position_, length)), role_(role), activity_(activity),
           buffer_(size_t(std::max<uint64_t>(sizeof(Packet), ((buffer_bytes ? buffer_bytes : read_buffer_bytes(engine.identity_.header.k,
               engine.config_, engine.external_)) - engine.queue_bytes_) / (active ? active : std::max<size_t>(1, engine.runs_.size())))))
     {
+        require(position_ <= end_ && end_ <= run_.bytes, "invalid external reader range");
         uint64_t skip = position_;
         while (segment_ < run_.segments.size() && skip >= run_.segments[segment_].bytes)
         { skip -= run_.segments[segment_].bytes; ++segment_; }
@@ -2172,16 +2302,16 @@ public:
     }
     void read_ahead() { prefetch(false); }
     uint64_t position() const { return position_; }
-    uint64_t remaining() const { return run_.bytes - position_; }
+    uint64_t remaining() const { return end_ - position_; }
     void checkpoint(uint64_t consumed)
     {
         for (auto& read : pending_.reads) account(read);
-        if (file_ && file_end_ <= consumed) { if (engine_.config_.release_cache) external_detail::evict(file_->fd); file_.reset(); opened_ = SIZE_MAX; }
+        if (file_ && file_end_ <= consumed) { if (engine_.config_.release_cache) external_detail::evict(file_->fd); file_.reset(); }
     }
-    void read(std::span<uint8_t> bytes)
+    template<class Sink> void consume(size_t bytes, Sink&& sink)
     {
-        require(bytes.size() <= remaining(), "external packet is truncated");
-        while (!bytes.empty())
+        require(bytes <= remaining(), "external packet is truncated");
+        while (bytes)
         {
             if (buffer_begin_ == buffer_end_)
             {
@@ -2195,14 +2325,23 @@ public:
                 }
                 else
                 {
-                    buffer_begin_ = 0; buffer_end_ = size_t(std::min<uint64_t>(buffer_.size(), run_.bytes - read_position_));
+                    buffer_begin_ = 0; buffer_end_ = size_t(std::min<uint64_t>(buffer_.size(), end_ - read_position_));
                     require(buffer_end_, "external preread reached an unexpected end"); read_direct(std::span(buffer_).first(buffer_end_));
                 }
             }
-            size_t const n = std::min(bytes.size(), buffer_end_ - buffer_begin_);
-            std::memcpy(bytes.data(), buffer_.data() + buffer_begin_, n);
-            bytes = bytes.subspan(n); buffer_begin_ += n; position_ += n;
+            size_t const n = std::min(bytes, buffer_end_ - buffer_begin_);
+            // The preread slot stays pinned until the synchronous sink returns.
+            sink(std::span<uint8_t const>(buffer_).subspan(buffer_begin_, n));
+            bytes -= n; buffer_begin_ += n; position_ += n;
         }
+    }
+    void read(std::span<uint8_t> bytes)
+    {
+        consume(bytes.size(), [&](std::span<uint8_t const> part)
+        {
+            std::memcpy(bytes.data(), part.data(), part.size());
+            bytes = bytes.subspan(part.size());
+        });
     }
     Packet packet(uint16_t first)
     {
@@ -2228,14 +2367,14 @@ private:
     };
     void prefetch(bool needed)
     {
-        while (queued_ < pending_.reads.size() && read_position_ < run_.bytes)
+        while (queued_ < pending_.reads.size() && read_position_ < end_)
         {
             auto const& segment = run_.segments.at(segment_);
             auto& worker = *engine_.disk_workers_[engine_.disk_lanes_[segment.root]];
             if ((!needed || queued_) && !worker.has_room()) break;
             size_t const slot = (first_ + queued_) % pending_.reads.size();
             auto& read = pending_.reads[slot];
-            read.bytes = size_t(std::min<uint64_t>(block_, segment.bytes - offset_));
+            read.bytes = size_t(std::min<uint64_t>({block_, segment.bytes - offset_, end_ - read_position_}));
             auto slice = std::span(buffer_).subspan(slot * block_, read.bytes);
             read.done = worker.submit([this, &segment, offset = offset_, slice, &read]
             {
@@ -2288,10 +2427,10 @@ private:
             engine_.config_.check_running();
             auto const& segment = run_.segments.at(segment_);
             size_t const n = size_t(std::min<uint64_t>(bytes.size(), segment.bytes - offset_));
-            if (opened_ != segment_)
+            if (!file_ || read_position_ == file_end_)
             {
                 file_ = open(segment);
-                opened_ = segment_; file_end_ = read_position_ + segment.bytes - offset_;
+                file_end_ = read_position_ + (segment.bytes - offset_);
             }
             transfer(file_->fd, segment.root, offset_, bytes.first(n), &engine_.stats_, &engine_.execution_scratch_);
             if (activity_) *activity_ = grow_add(*activity_, n);
@@ -2299,9 +2438,9 @@ private:
         }
     }
     ExternalEngine& engine_; Run const& run_;
-    uint64_t position_ = 0, read_position_ = 0, offset_ = 0, file_end_ = 0;
+    uint64_t position_ = 0, read_position_ = 0, end_, offset_ = 0, file_end_ = 0;
     char const* role_; uint64_t* activity_;
-    size_t segment_ = 0, opened_ = SIZE_MAX, buffer_begin_ = 0, buffer_end_ = 0;
+    size_t segment_ = 0, buffer_begin_ = 0, buffer_end_ = 0;
     size_t block_ = 0, first_ = 0, queued_ = 0;
     std::vector<uint8_t> buffer_;
     std::unique_ptr<external_detail::Descriptor> file_;
@@ -2632,7 +2771,7 @@ public:
         if (engine_) engine_->config_.check_running();
         require(engine_ && !sealed_ && !active_ && !failed_ && member == finished_ && member < size() && count &&
             count <= fragment_bound_ && count <= UINT32_MAX, "invalid prepared input member declaration");
-        current_ = {}; current_.count = count; current_.word_offset = payload_.bytes + payload_writer_->buffered_bytes();
+        current_ = {}; current_.count = count; current_.payload_offset = grow_add(payload_.bytes, payload_writer_->buffered_bytes());
         written_ = words_ = chunk_ = previous_ = packed_word_ = 0; packed_bits_ = 0;
         packed_ = prelude_ = false; active_ = true;
     }
@@ -2751,7 +2890,7 @@ public:
 private:
     friend class ExternalEngine;
     friend class InputReader;
-    struct MemberRecord { uint64_t count = 0, word_offset = 0; bool validated = true; };
+    struct MemberRecord { uint64_t count = 0, payload_offset = 0; bool validated = true; };
     PreparedInput(ExternalEngine& engine, uint16_t members, uint64_t fragment_bound)
         : engine_(&engine), frontier_(engine.members_), fragment_bound_(fragment_bound), members_(members) {}
     uint64_t word_count(uint64_t count) const
@@ -2865,7 +3004,7 @@ inline uint64_t ExternalEngine::contribution_run_bound(uint8_t k, uint16_t membe
 }
 inline uint64_t ExternalEngine::contribution_input_scratch_bytes(uint8_t k, uint16_t members, uint64_t fragment_bound)
 {
-    require(k >= 18 && k <= 28 && !(k & 1) && members && members <= max_runs && fragment_bound && fragment_bound <= UINT32_MAX,
+    require(pos2gpu::supported_plot_k(k) && members && members <= max_runs && fragment_bound && fragment_bound <= UINT32_MAX,
         "invalid contribution input bound");
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
     uint64_t const member = contribution_run_bound(k, 1, fragment_bound);
@@ -2882,27 +3021,15 @@ inline std::unique_ptr<ExternalEngine::ContributionInput> ExternalEngine::prepar
         "contribution input exceeds memory budget");
     // Reserve all future run slots before generation. Compaction remains the
     // existing adjacent-run operation; no receive stream can mutate its inputs.
-    while (runs_.size() + members > max_runs)
-    {
-        size_t const count = external_.fan_in;
-        if (runs_.size() < count) return {};
-        size_t first = 0; uint64_t least = UINT64_MAX;
-        for (size_t begin = 0; begin + count <= runs_.size(); ++begin)
-        {
-            uint64_t bytes = 0;
-            for (size_t i = begin; i < begin + count; ++i) bytes = grow_add(bytes, runs_[i].bytes);
-            if (bytes <= least) { least = bytes; first = begin; }
-        }
-        if (!merge_range(first, count)) return {};
-    }
+    uint64_t const summary_bytes = multiply(PlotGroupFile::getChunkCountForK(identity_.header.k), sizeof(Summary));
+    uint64_t const member_bytes = contribution_run_bound(identity_.header.k, 1, fragment_bound);
+    if (!staging_slots(members, {{member_bytes, members}, {summary_bytes, 1}})) return {};
     auto input = std::unique_ptr<ContributionInput>(new ContributionInput(*this, members, fragment_bound, final_capacity));
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
     single_scratch_writeback_ = config_.io_overlap && !io_limit() && roots_.size() == 1 &&
         storage_device(file_io::native_path(roots_.front().path)).rotating;
 #endif
     contributions_ = input.get();
-    uint64_t const summary_bytes = multiply(PlotGroupFile::getChunkCountForK(identity_.header.k), sizeof(Summary));
-    uint64_t const member_bytes = (contribution_input_scratch_bytes(identity_.header.k, members, fragment_bound) - summary_bytes) / members;
     for (uint16_t member = 0; member < members; ++member)
     {
         auto& run = input->members_[member].run;
@@ -2921,7 +3048,7 @@ inline std::unique_ptr<ExternalEngine::ContributionInput> ExternalEngine::prepar
 }
 inline uint64_t ExternalEngine::input_scratch_bytes(uint8_t k, uint16_t members, uint64_t fragment_bound)
 {
-    require(k >= 18 && k <= 28 && !(k & 1) && members && fragment_bound && fragment_bound <= UINT32_MAX,
+    require(pos2gpu::supported_plot_k(k) && members && fragment_bound && fragment_bound <= UINT32_MAX,
         "invalid prepared input bound");
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
     uint64_t const bits = multiply(fragment_bound, k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
@@ -2930,17 +3057,26 @@ inline uint64_t ExternalEngine::input_scratch_bytes(uint8_t k, uint16_t members,
     uint64_t const contribution = contribution_run_bound(k, members, fragment_bound);
     return grow_add(compact, grow_add(contribution, multiply(chunks, sizeof(Summary))));
 }
-inline bool ExternalEngine::staging_slot()
+inline bool ExternalEngine::staging_slots(size_t needed, ScratchRequest incoming)
 {
-    if (runs_.size() < max_runs) return true;
-    size_t const count = external_.fan_in; size_t first = 0; uint64_t least = UINT64_MAX;
-    for (size_t begin = 0; begin + count <= runs_.size(); ++begin)
+    // Compaction can combine all existing runs into one, never zero.
+    if (!runs_.empty() && needed >= max_runs) return false;
+    // A rejected batch should not spend a drive's write allowance to make
+    // room for a request that cannot fit even with perfect compaction.
+    if (runs_.size() + needed > max_runs && !scratch_may_fit(incoming, true)) return false;
+    while (runs_.size() + needed > max_runs)
     {
-        uint64_t bytes = 0;
-        for (size_t i = begin; i < begin + count; ++i) bytes = grow_add(bytes, runs_[i].bytes);
-        if (bytes <= least) { least = bytes; first = begin; }
+        size_t const count = std::min<size_t>(external_.fan_in, runs_.size());
+        size_t first = 0; uint64_t least = UINT64_MAX;
+        for (size_t begin = 0; begin + count <= runs_.size(); ++begin)
+        {
+            uint64_t bytes = 0;
+            for (size_t i = begin; i < begin + count; ++i) bytes = grow_add(bytes, runs_[i].bytes);
+            if (bytes <= least) { least = bytes; first = begin; }
+        }
+        if (!merge_range(first, count)) return false;
     }
-    return merge_range(first, count);
+    return scratch_may_fit(incoming);
 }
 inline std::unique_ptr<ExternalEngine::PreparedInput> ExternalEngine::prepare_input(uint16_t members, uint64_t fragment_bound)
 {
@@ -2948,16 +3084,15 @@ inline std::unique_ptr<ExternalEngine::PreparedInput> ExternalEngine::prepare_in
         "prepared input requires an idle confirmed staging engine"); check_paths();
     require(grow_add(required_memory(members), input_memory_bytes(config_, members)) <= config_.memory_limit_bytes,
         "prepared input exceeds memory budget");
-    if (!fragment_bound || fragment_bound > UINT32_MAX || !staging_slot()) return {};
+    if (!fragment_bound || fragment_bound > UINT32_MAX) return {};
     uint64_t const total = input_scratch_bytes(identity_.header.k, members, fragment_bound);
-    uint64_t available = 0;
-    for (auto const& root : roots_) available = grow_add(available, root.capacity - root.used);
-    if (total > available) return {};
-    auto input = std::unique_ptr<PreparedInput>(new PreparedInput(*this, members, fragment_bound)); prepared_ = input.get();
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(identity_.header.k);
     uint64_t const boundary_bytes = multiply(members, multiply(chunks + 1, sizeof(uint32_t)));
-    uint64_t const payload_bytes = multiply(members, multiply(input->word_count(fragment_bound), sizeof(uint64_t)));
+    uint64_t const contribution_bytes = contribution_run_bound(identity_.header.k, members, fragment_bound);
     uint64_t const summary_bytes = multiply(chunks, sizeof(Summary));
+    uint64_t const payload_bytes = total - boundary_bytes - contribution_bytes - summary_bytes;
+    if (!staging_slots(1, {{boundary_bytes, 1}, {payload_bytes, 1}, {contribution_bytes, 1}, {summary_bytes, 1}})) return {};
+    auto input = std::unique_ptr<PreparedInput>(new PreparedInput(*this, members, fragment_bound)); prepared_ = input.get();
     auto allocate = [&](Run& run, uint64_t bytes, char const* role)
     {
         run.id = next_id_; run.first = members_; run.count = members;
@@ -2966,7 +3101,7 @@ inline std::unique_ptr<ExternalEngine::PreparedInput> ExternalEngine::prepare_in
     };
     if (!allocate(input->boundaries_, boundary_bytes, "compact_member") ||
         !allocate(input->payload_, payload_bytes, "compact_member") ||
-        !allocate(input->contribution_, total - boundary_bytes - payload_bytes - summary_bytes, "contribution") ||
+        !allocate(input->contribution_, contribution_bytes, "contribution") ||
         !allocate(input->summary_, summary_bytes, "checkpoint_summary")) return {};
     input->boundary_writer_ = std::make_unique<Writer>(*this, input->boundaries_, "compact_member", true);
     input->payload_writer_ = std::make_unique<Writer>(*this, input->payload_, "compact_member", true);
@@ -2979,14 +3114,19 @@ public:
         : engine_(engine), input_(input), count_(count)
     {
         cursors_.reserve(count);
-        auto const bytes = multiply(PlotGroupFile::getChunkCountForK(engine.identity_.header.k) + 1, sizeof(uint32_t));
+        auto const boundary_bytes = multiply(PlotGroupFile::getChunkCountForK(engine.identity_.header.k) + 1, sizeof(uint32_t));
+        // Each cursor owns only its member's bytes in the shared run. Split
+        // the fixed receive window independently of the contribution readers.
+        auto reader = [&](Run const& run, uint64_t start, uint64_t length)
+        {
+            return std::make_unique<Reader>(engine, run, size_t(count) * 2, start, length,
+                "compact_member", &input.read_bytes_, engine.config_.window_bytes);
+        };
         for (uint16_t member = 0; member < count; ++member)
         {
-            Cursor cursor;
-            // Prepared input has a separate, fixed receive-window reservation;
-            // it can coexist with the retained-contribution readers in sizing.
-            cursor.boundaries = std::make_unique<Reader>(engine, input.boundaries_, size_t(count) * 2, multiply(member, bytes), "compact_member", &input.read_bytes_, engine.config_.window_bytes);
-            cursor.payload = std::make_unique<Reader>(engine, input.payload_, size_t(count) * 2, input.members_[member].word_offset, "compact_member", &input.read_bytes_, engine.config_.window_bytes);
+            Cursor cursor; auto const& record = input.members_[member];
+            cursor.boundaries = reader(input.boundaries_, multiply(member, boundary_bytes), boundary_bytes);
+            cursor.payload = reader(input.payload_, record.payload_offset, multiply(input.word_count(record.count), sizeof(uint64_t)));
             read(*cursor.boundaries, cursor.first); require(!cursor.first, "prepared boundaries do not start at zero");
             cursors_.push_back(std::move(cursor));
         }
@@ -3029,7 +3169,9 @@ public:
             regions.push_back(FragmentRegion::packed(std::span<uint64_t const>(words).subspan(offset, count), k,
                 chunk, shift, last - cursor.first, record.validated));
             cursor.first = last;
-            if (chunk + 1 == PlotGroupFile::getChunkCountForK(k)) require(last == record.count, "prepared boundary endpoint differs");
+            if (chunk + 1 == PlotGroupFile::getChunkCountForK(k))
+                require(last == record.count && !cursor.boundaries->remaining() && !cursor.payload->remaining(),
+                    "prepared boundary endpoint differs");
         }
     }
 private:
@@ -3175,20 +3317,14 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
         uint64_t const peak = grow_add(bytes, metadata_bytes(k, external_));
         if (bytes <= input.final_capacity_ && peak <= config_.capacity_bytes &&
             std::max(source_bound, largest) <= config_.window_bytes &&
-            ChunkCodec::estimate_work(k, source_bound, 0) <= config_.codec_bytes)
+            ChunkCodec::estimate_work(k, source_bound, 0) <= config_.codec_bytes && index_size.covers(least, largest))
         {
-            bool encodable = true;
-            try { index_size.bits(least); index_size.bits(largest); }
-            catch (UnencodableChunkSize const&) { encodable = false; }
-            if (encodable)
-            {
-                for (uint16_t member = 0; member < count; member += input.members_[member].count)
-                    check_summary_source(input.members_[member].run);
-                packing_source_bytes_ = source_bound;
-                std::vector<Summary> summaries;
-                std::vector<Summary>().swap(input.candidate_);
-                return commit(summaries, bytes, peak);
-            }
+            for (uint16_t member = 0; member < count; member += input.members_[member].count)
+                check_summary_source(input.members_[member].run);
+            packing_source_bytes_ = source_bound;
+            std::vector<Summary> summaries;
+            std::vector<Summary>().swap(input.candidate_);
+            return commit(summaries, bytes, peak);
         }
     }
     bool const cached = !input.candidate_.empty() && std::none_of(input.members_.begin() + count,
@@ -3204,7 +3340,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
     auto codec = std::make_unique<ChunkCodec>(identity_.header.k, config_.codec_bytes, config_.cpu_scheduler);
     std::unique_ptr<uint8_t[]> payload(new uint8_t[size_t(config_.window_bytes)]);
     size_t payload_bytes = 0;
-    std::vector<EncodedChunk> parts; parts.reserve(UINT16_MAX);
+    std::vector<EncodedChunk> parts; parts.reserve(after);
     std::vector<Run const*> sources;
     std::vector<std::unique_ptr<Reader>> readers;
     bool reuse_prefix = false;
@@ -3263,8 +3399,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
         if (!fits) break;
         auto const sizes = ChunkCodec::size_bounds(summary.codec);
         final_bound = grow_add(final_bound, sizes.second);
-        try { index_size.bits(sizes.first); index_size.bits(sizes.second); }
-        catch (UnencodableChunkSize const&) { fits = false; }
+        if (!index_size.covers(sizes.first, sizes.second)) fits = false;
         if (sizes.second > config_.window_bytes || summary.bytes > config_.window_bytes ||
             ChunkCodec::estimate_work(identity_.header.k, summary.bytes, 0) > config_.codec_bytes) fits = false;
     }
@@ -3286,7 +3421,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
             codec->prepare(work);
             uint64_t bytes = 0;
             try { bytes = codec->joined_size(chunk, parts); index_bits = grow_add(index_bits, index_size.bits(bytes)); }
-            catch (UnencodableChunkSize const&) { fits = false; break; }
+            catch (UnencodableChunkSize const& error) { return AppendResult::index_limit(error.members); }
             ++stats_.sized_chunks;
             if (bytes > config_.window_bytes) { fits = false; break; }
             summaries[size_t(chunk)] = {codec->summary(chunk, after), payload_bytes};
@@ -3323,12 +3458,10 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
         if (!member.compact()) require(std::is_sorted(member.raw().begin(), member.raw().end()) &&
             member.raw().back() < (1ull << (identity_.header.k * 2)), "unsorted/out-of-range external member");
     }
-    if (!terminal && !staging_slot())
-        return {false, false, final_bound_, grow_add(final_bound_, metadata_bytes(identity_.header.k, external_)),
-            "external run limit needs more scratch; finish the committed prefix", {}};
-    PhaseTimer planning(stats_, WorkPhase::plan, config_.progress);
+    std::optional<PhaseTimer> planning(std::in_place, stats_, WorkPhase::plan, config_.progress);
     uint16_t const after = uint16_t(members_ + count);
     ChunkIndexSize const index_size(after);
+    ChunkIndexSize const contribution_index(count);
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(identity_.header.k);
     auto summaries = take_summary();
     std::vector<size_t> cursors(count, 0);
@@ -3359,7 +3492,9 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
             incoming_symbols = grow_add(incoming_symbols, fresh_regions[member].size());
         maximum_symbols = std::max(maximum_symbols, incoming_symbols);
         maximum_incoming_work = std::max(maximum_incoming_work, ChunkCodec::estimate_work(identity_.header.k, 0, incoming_symbols));
-        auto const bounded = std::min(ChunkCodec::fresh_bound(identity_.header.k, chunk, fresh_regions, config_.cpu_scheduler.get()), ChunkCodec::size_bounds(fresh).second);
+        auto const fresh_sizes = ChunkCodec::size_bounds(fresh);
+        auto const bounded = std::min(ChunkCodec::fresh_size_bound(identity_.header.k, chunk, count, incoming_symbols, fresh.last),
+            fresh_sizes.second);
         require(bounded <= UINT32_MAX, "external contribution packet exceeds its size field");
         contribution_bound = grow_add(contribution_bound, grow_add(sizeof(Packet), bounded));
         auto& summary = summaries[size_t(chunk)];
@@ -3369,8 +3504,11 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
         uint64_t const source_bytes = terminal ? summary.bytes : grow_add(summary.bytes, bounded);
         auto const sizes = ChunkCodec::size_bounds(summary.codec);
         final_bound = grow_add(final_bound, sizes.second);
-        try { index_size.bits(sizes.first); index_size.bits(sizes.second); }
-        catch (UnencodableChunkSize const&) { fits = false; reason = "external canonical chunk index exceeds conservative admission"; }
+        // A stored contribution must also be encodable on its own. A
+        // resident final batch goes straight into the combined chunk.
+        if ((!terminal && members_ && !contribution_index.covers(fresh_sizes.first, bounded)) ||
+            !index_size.covers(sizes.first, sizes.second))
+        { fits = false; reason = "external canonical chunk index exceeds conservative admission"; }
         if (sizes.second > config_.window_bytes || source_bytes > config_.window_bytes ||
             ChunkCodec::estimate_work(identity_.header.k, source_bytes, terminal ? incoming_symbols : 0) > config_.codec_bytes ||
             ChunkCodec::estimate_work(identity_.header.k, 0, incoming_symbols) > config_.codec_bytes)
@@ -3430,6 +3568,7 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
     final_bound = grow_add(final_bound, multiply(chunks, 8));
     uint64_t peak = grow_add(final_bound, metadata_bytes(identity_.header.k, external_));
     bool contribution_sized = false;
+    uint16_t unencodable_members = 0;
     auto exact = [&](bool final)
     {
         contribution_sized = false; rewind();
@@ -3437,9 +3576,9 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
         std::vector<std::unique_ptr<Reader>> readers;
         if (final) for (auto const& run : runs_) readers.push_back(std::make_unique<Reader>(*this, run));
         std::unique_ptr<uint8_t[]> payload(new uint8_t[size_t(config_.window_bytes)]);
-        std::vector<EncodedChunk> contributions; contributions.reserve(UINT16_MAX);
+        std::vector<EncodedChunk> contributions; if (final) contributions.reserve(members_);
         uint64_t final_bytes = sizeof(Header) + identity_.memo.size(), index_bits = 0;
-        contribution_bound = 0; bool buffers = true, encodable = true;
+        contribution_bound = 0; bool buffers = true;
         for (uint64_t chunk = 0; chunk < chunks; ++chunk)
         {
             config_.check_running();
@@ -3472,7 +3611,7 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
                 }
                 if (!terminal) { bytes = codec.encoded_size(chunk, {}, 0, regions); ++stats_.sized_chunks; }
             }
-            catch (UnencodableChunkSize const&) { encodable = false; break; }
+            catch (UnencodableChunkSize const& error) { unencodable_members = error.members; break; }
             stats_.codec_ns += elapsed_ns(begin);
             if (final) final_bytes = grow_add(final_bytes, final_size);
             uint64_t const source_bytes = terminal ? summaries[size_t(chunk)].bytes : grow_add(summaries[size_t(chunk)].bytes, bytes);
@@ -3481,16 +3620,17 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
                 buffers = false;
             contribution_bound = grow_add(contribution_bound, grow_add(sizeof(Packet), bytes));
         }
-        if (final && buffers && encodable)
+        if (final && buffers && !unencodable_members)
         {
             final_bound = grow_add(final_bytes, grow_add(index_bits, 7) / 8);
             peak = grow_add(final_bound, metadata_bytes(identity_.header.k, external_));
         }
-        contribution_sized = buffers && encodable; return contribution_sized;
+        contribution_sized = buffers && !unencodable_members; return contribution_sized;
     };
     if (!fits || peak > config_.capacity_bytes)
     {
         fits = exact(true) && peak <= config_.capacity_bytes;
+        if (unencodable_members) return AppendResult::index_limit(unencodable_members);
         if (!fits) return {false, false, final_bound, peak,
             reason.empty() ? "external exact output and checkpoint reserve exceed capacity" : reason, {}};
     }
@@ -3509,7 +3649,7 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
         members_ = after; final_bound_ = final_bound; packing_work_ = work;
         identity_.pending = true; identity_.old_members = members_ - count;
         identity_.target_members = members_; identity_.pending_peak_bytes = peak;
-        planning.finish(); start_packing();
+        planning.reset(); start_packing();
         return {true, true, final_bound, peak, {}, {final_bound, peak, peak - final_bound, members_}};
     }
     require(pending_summary_.segments.empty(), "external summary generation is already pending");
@@ -3522,13 +3662,20 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
             incoming.first = members_; incoming.count = count;
             return true; // Preparation reserved this run and its summary together.
         }
+        auto const summary_bytes = multiply(chunks, sizeof(Summary));
+        // Size the batch before rewriting any committed runs. Charge the
+        // merge to its own phase, including when exact sizing needs a retry.
+        if (runs_.size() == max_runs) planning.reset();
+        bool const room = staging_slots(1, {{contribution_bound, 1}, {summary_bytes, 1}});
+        if (!planning) planning.emplace(stats_, WorkPhase::plan, config_.progress);
+        if (!room) return false;
         incoming = {}; incoming.id = next_id_; incoming.first = members_; incoming.count = uint16_t(count);
         if (!reserve(incoming, contribution_bound)) return false;
         pending_summary_.id = incoming.id + 1; pending_summary_.count = after;
         // Include the contribution descriptors while admitting the replacement;
         // the old summary and all physical reservations remain charged.
         runs_.push_back(incoming); bool summary_reserved;
-        try { summary_reserved = reserve(pending_summary_, multiply(chunks, sizeof(Summary)), "checkpoint_summary"); }
+        try { summary_reserved = reserve(pending_summary_, summary_bytes, "checkpoint_summary"); }
         catch (...)
         { runs_.pop_back(); pending_summary_ = {}; discard(incoming); throw; }
         runs_.pop_back();
@@ -3537,11 +3684,14 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
     };
     if (!reserve_batch())
     {
-        if ((!contribution_sized && !exact(false)) || !reserve_batch())
+        if (contribution_sized || !exact(false) || !reserve_batch())
+        {
+            if (unencodable_members) return AppendResult::index_limit(unencodable_members);
             return {false, false, final_bound, peak, "external scratch or run metadata reservation is full; finish the committed prefix", {}};
+        }
     }
     grow_failpoint("external-summary-reserved");
-    planning.finish(); PhaseTimer encoding(stats_, WorkPhase::encode, config_.progress);
+    planning.reset(); PhaseTimer encoding(stats_, WorkPhase::encode, config_.progress);
     {
         if (input) input->contribution_started_ = true;
         Writer output(*this, incoming);
@@ -3685,7 +3835,6 @@ inline bool ExternalEngine::merge_range(size_t first, size_t count)
     std::vector<std::unique_ptr<Reader>> readers;
     for (size_t i = 0; i < count; ++i) readers.push_back(std::make_unique<Reader>(*this, runs_[first + i], count));
     stats_.max_active_runs = std::max<uint64_t>(stats_.max_active_runs, count);
-    std::vector<uint8_t> copy(size_t(config_.window_bytes));
     for (uint64_t chunk = 0; chunk < PlotGroupFile::getChunkCountForK(identity_.header.k); ++chunk)
         for (size_t i = 0; i < count; ++i)
         {
@@ -3694,11 +3843,7 @@ inline bool ExternalEngine::merge_range(size_t first, size_t count)
             for (uint32_t member = run.first; member < uint32_t(run.first) + run.count;)
             {
                 auto const packet = readers[i]->packet(uint16_t(member)); output.value(packet);
-                for (uint64_t remaining = packet.bytes; remaining;)
-                {
-                    size_t const n = size_t(std::min<uint64_t>(remaining, copy.size())); readers[i]->read(std::span(copy).first(n));
-                    output.write(std::span(copy).first(n)); remaining -= n;
-                }
+                readers[i]->consume(packet.bytes, [&](std::span<uint8_t const> part) { output.write(part); });
                 member += packet.count;
             }
         }
@@ -3744,6 +3889,9 @@ inline void ExternalEngine::start_packing()
         // Persist ownership before any index write. An interrupted write can
         // then safely restore this inode; uncheckpointed files are preserved.
         phase_ = Phase::pack; save_progress("external-pack-initialized");
+        // The remaining writes go to the destination. Other groups can use
+        // the unspent allowance even while this writer still owns its runs.
+        if (external_.write_forecast) external_.write_forecast->finish();
     }
 }
 inline void ExternalEngine::pack(Members members)
@@ -3791,7 +3939,7 @@ inline void ExternalEngine::pack(Members members)
     {
         auto target_guard = target_lock();
         require(!file_io::resize_file(fd_, file_io::Offset(output_bytes_)), "cannot discard uncommitted external output tail");
-        external_detail::reserve_file(fd_, final_bound_, io_context("final_output", &execution_destination_));
+        external_detail::reserve_file(fd_, final_bound_, &stats_, io_context("final_output", &execution_destination_));
     }
     bool const overlap = config_.io_overlap && packing_work_ <= config_.codec_bytes / 2;
     bool output_overlap = overlap;
@@ -3846,16 +3994,20 @@ inline void ExternalEngine::pack(Members members)
         std::vector<ChunkInput> tasks;
         std::vector<uint64_t> lengths, frontiers;
         std::vector<EncodedBlock> blocks;
-        Window(size_t bytes, size_t chunks, size_t runs, size_t workers, size_t members)
+        Window(size_t bytes, size_t chunks, size_t runs, size_t workers, size_t members, size_t packets)
             : payload(new uint8_t[bytes])
         {
-            contributions.reserve(UINT16_MAX); tasks.reserve(chunks);
+            contributions.reserve(chunks * packets); tasks.reserve(chunks);
             lengths.reserve(chunks); frontiers.reserve(chunks * runs); blocks.reserve(workers);
             regions.reserve(chunks * members);
         }
     };
-    auto current = std::make_unique<Window>(size_t(config_.window_bytes), size_t(window_chunks), runs_.size(), workers, members.size());
-    auto next = overlap ? std::make_unique<Window>(size_t(config_.window_bytes), size_t(window_chunks), runs_.size(), workers, members.size()) : nullptr;
+    auto make_window = [&] {
+        return std::make_unique<Window>(size_t(config_.window_bytes), size_t(window_chunks), runs_.size(), workers,
+            members.size(), size_t(packet_count_));
+    };
+    auto current = make_window();
+    auto next = overlap ? make_window() : nullptr;
     std::vector<size_t> cursors(members.size(), 0);
     std::vector<FragmentRegion> regions(members.size());
     for (size_t i = 0; i < members.size(); ++i) if (!members[i].compact())
@@ -3965,7 +4117,7 @@ inline void ExternalEngine::pack(Members members)
                 {
                     require(bind_stamp(path, segment.stamp, segment.identity) == segment.stamp, "consumed external segment changed before reclamation");
                     require(!file_io::unlink_file(path.c_str()), "cannot reclaim consumed external segment");
-                    roots_[segment.root].used -= segment.capacity; stats_.reclaimed_bytes += segment.capacity;
+                    release_space(segment.root, segment.capacity); stats_.reclaimed_bytes += segment.capacity;
                     changed[segment.root] = true;
                     grow_failpoint("external-segment-unlinked");
                 }
@@ -4320,22 +4472,36 @@ inline ExternalEngine::Inspection ExternalEngine::inspect_at(std::string const& 
     for (uint64_t i = 0; i < roots; ++i)
     {
         if (inspection) inspection->check();
-        auto root = bound_path(get_string(in), path_bindings);
-        auto root_identity = get<FileIdentity>(in), root_parent = get<FileIdentity>(in);
-        uint64_t const capacity = get<uint64_t>(in), alignment = get<uint64_t>(in), peak = get<uint64_t>(in);
-        auto const directory_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
-        auto const parent_native = durable ? get_native_identity(in) : file_io::DurableIdentity{};
-        prospective = prospective || file_io::has_durable_identity(directory_native) || file_io::has_durable_identity(parent_native);
+        auto& record_root = saved_roots.emplace_back(read_scratch_root(in, durable, token, path_bindings));
+        auto const& root = record_root.path;
+        auto const capacity = record_root.capacity, alignment = record_root.alignment, peak = record_root.peak;
+        prospective = prospective || file_io::has_durable_identity(record_root.directory_identity) ||
+            file_io::has_durable_identity(record_root.parent_identity);
         file_io::Stat root_exists{}; bool const exists = !file_io::inspect_link(root.c_str(), &root_exists);
-        if (!exists) require(retired && errno == ENOENT, "external scratch directory is missing");
+        if (!exists)
+        {
+            auto const error = errno;
+            if (!retired || error != ENOENT)
+            {
+                auto const parent = file_io::path_text(file_io::native_path(root).parent_path());
+                if (error == ENOENT || error == ENOTDIR)
+                {
+                    auto message = "The unfinished group needs its original scratch data under " + parent +
+                        ". Reconnect that drive and resume.";
+                    if (std::any_of(path_bindings.begin(), path_bindings.end(), [](auto const& b) { return b.scratch_candidate; }))
+                        message += " If it moved, supply the original directory at its new path with --temp-dir.";
+                    throw std::runtime_error(message + " Keep the private scratch files intact.");
+                }
+                throw std::system_error(error, std::generic_category(), "Cannot inspect the group's scratch directory under " + parent);
+            }
+        }
         else
         {
-            root_identity = bind_identity(root, true, root_identity, directory_native);
-            root_parent = bind_identity(file_io::path_text(file_io::native_path(root).parent_path()), true, root_parent, parent_native);
+            record_root.directory = bind_identity(root, true, record_root.directory, record_root.directory_identity);
+            record_root.parent = bind_identity(file_io::path_text(file_io::native_path(root).parent_path()), true,
+                record_root.parent, record_root.parent_identity);
         }
         if (binding && exists) binding->capture(root, true);
-        require(alignment && peak <= capacity && capacity <= uint64_t(INT64_MAX), "invalid external scratch alignment/peak");
-        saved_roots.push_back({root, root_identity, root_parent, capacity, alignment, 0, peak, directory_native, parent_native});
         ScratchGrant const grant{file_io::path_text(file_io::native_path(root).parent_path()), capacity};
         external.scratch.push_back(grant); result.scratch.push_back(grant);
         uint64_t bytes = 0, occupied = exists ? multiply(uint64_t(root_exists.st_blocks), 512) : 0;

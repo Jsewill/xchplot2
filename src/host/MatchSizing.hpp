@@ -1,15 +1,14 @@
 #pragma once
 
+#include "host/PlotParameters.hpp"
 #include <cstddef>
 #include <cstdint>
 
 namespace pos2gpu {
 
-// Formula mirrors pos2-chip's TableConstructorGeneric.hpp:23.
 inline constexpr std::size_t max_pairs_per_section(int k, int num_section_bits) noexcept
 {
-    int const extra_margin_bits = 8 - ((28 - k) / 2);
-    return (1ULL << (k - num_section_bits)) + (1ULL << (k - extra_margin_bits));
+    return plot_format::max_section_rows(k, num_section_bits);
 }
 
 // Whole tables can launch the full section. A known left slice avoids
@@ -23,11 +22,23 @@ inline constexpr std::size_t match_left_rows(Params const& p)
 // T1 / T2 / T3 match-output upper bound: max_pairs_per_section * num_sections.
 // Centralises the cap formula that the per-shard match phases use to size
 // d_t*_meta / d_t*_mi / d_t*_xbits scratch.
-inline constexpr std::uint64_t match_phase_capacity(int k, int num_section_bits) noexcept
+inline constexpr std::uint64_t match_phase_capacity(int k, int num_section_bits = plot_format::section_bits) noexcept
 {
     return static_cast<std::uint64_t>(
         max_pairs_per_section(k, num_section_bits))
         * (std::uint64_t{1} << num_section_bits);
+}
+
+// All streaming tiers keep the runtime, writer heap and output index
+// alongside their table storage. The tier and backend determine how many
+// bytes of live table data to charge per row. Keep the fixed cost separate
+// since it dominates at smaller k.
+inline constexpr std::size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
+{
+    constexpr std::size_t fixed = std::size_t{1300} << 20;
+    // Boundaries, lengths and up to 16 bytes per chunk for the GSZ index.
+    auto const index = plot_format::chunk_count(k) * 32;
+    return match_phase_capacity(k) * bytes_per_entry + fixed + index;
 }
 
 // Match preparation stores one coarse offset per bucket and one per fine

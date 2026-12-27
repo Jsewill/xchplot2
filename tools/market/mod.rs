@@ -32,20 +32,25 @@ mod transport;
 
 use crate::desktop::DesktopHost;
 use anyhow::{ensure, Context, Result};
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use std::ffi::CString;
 use std::io::{self, IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::path::Path;
 use store::Store;
 use terms::*;
 use transport::Link;
 
+fn parse_profile(profile: &str) -> Result<String> {
+    store::check_profile(profile)?;
+    Ok(profile.to_owned())
+}
+
 #[derive(Parser)]
 #[command(
     name = "xchplot2 market",
-    bin_name = "xchplot2 market",
     disable_help_subcommand = true,
-    about = "Trade plotting work directly or through a pool (experimental, test coins only).",
-    after_help = "Run xchplot2 market for guided setup or market demo for a local order.\nUse market hire --fill DIR to add a worker to a running fill.\nProviders receive public plot IDs. Your keys and private plot memos stay with you.\nThe payment contract is experimental. Each delivery requires buyer acknowledgment."
+    about = "Trade plotting work directly or through a pool (experimental, test coins only)."
 )]
 struct Options {
     #[command(flatten)]
@@ -53,7 +58,7 @@ struct Options {
     #[command(subcommand)]
     action: Option<Command>,
     /// Keep separate orders, links and identities for this profile.
-    #[arg(long, global = true, default_value = "default")]
+    #[arg(long, global = true, default_value = "default", value_parser = parse_profile)]
     profile: String,
     /// Only test networks are supported.
     #[arg(long, global = true, value_enum, default_value = "testnet11")]
@@ -118,7 +123,10 @@ enum Command {
         #[arg(long, value_name = "LINK")]
         link: Option<String>,
     },
-    /// Ask the provider to stop and settle accepted work only.
+    /// Stop an order. The provider can settle accepted work.
+    ///
+    /// Pause the buyer with Ctrl+C first and leave the provider running.
+    /// To stop locally on the provider, pause earn and use --provider.
     Cancel {
         id: String,
         /// Stop accepting work on a provider profile after pausing earn.
@@ -224,6 +232,7 @@ fn when(timestamp: u64) -> String {
 }
 
 struct ContextHost {
+    program: String,
     node: node::Config,
     host: DesktopHost,
     network: Network,
@@ -242,31 +251,114 @@ impl ContextHost {
         )
     }
 
+    fn shell_path(&self, path: &Path) -> Option<String> {
+        let value = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        // Ask the desktop for the platform-specific quoted length, including the NUL.
+        let quote = self.host.shell_path;
+        let size = quote(value.as_ptr(), std::ptr::null_mut(), 0);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        if quote(value.as_ptr(), buf.as_mut_ptr().cast(), size) != size {
+            return None;
+        }
+        buf.pop();
+        String::from_utf8(buf).ok()
+    }
+
     fn command(&self) -> String {
-        let mut command = "xchplot2 market".to_owned();
+        let mut command = format!("{} market", self.program);
         if self.network == Network::Simulator {
             command.push_str(" --network simulator");
         }
         if self.profile != "default" {
-            command.push_str(" --profile ");
+            command.push_str(if self.profile.starts_with('-') {
+                " --profile="
+            } else {
+                " --profile "
+            });
             command.push_str(&self.profile);
+        }
+        if let Some(path) = &self.node.chia_executable {
+            command.push_str(" --chia-executable ");
+            command.push_str(self.shell_path(path).as_deref().unwrap_or("FILE"));
+        }
+        if let Some(path) = &self.node.chia_root {
+            command.push_str(" --chia-root ");
+            command.push_str(self.shell_path(path).as_deref().unwrap_or("DIR"));
         }
         command
     }
 }
 
-pub(crate) fn run(args: &[&str], groups: bool, host: DesktopHost) -> Result<()> {
-    let opts = match Options::try_parse_from(std::iter::once("market").chain(args.iter().copied()))
-    {
-        Ok(opts) => opts,
-        Err(error) if !error.use_stderr() || args.is_empty() => {
-            error.print()?;
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
+fn command(program: &str, groups: bool) -> clap::Command {
+    let fill = if groups {
+        format!("Use {program} market hire --fill DIR to add a worker to a running fill.\n")
+    } else {
+        String::new()
     };
+    Options::command()
+        .bin_name(format!("{program} market"))
+        .arg(
+            clap::Arg::new("help-all")
+                .long("help-all")
+                .action(clap::ArgAction::HelpLong)
+                .global(true)
+                .hide(true),
+        )
+        .after_help(format!(
+            "Run {program} market for guided setup or {program} market demo for a local order.\n\
+             {fill}Providers receive public plot IDs. Your keys and private plot memos stay with you.\n\
+             The payment contract is experimental. Each delivery requires buyer acknowledgment."
+        ))
+        .mut_subcommand("estimate", |cmd| {
+            cmd.after_help(estimate::after_help(program))
+        })
+        .mut_subcommand("hire", |cmd| {
+            if groups {
+                return cmd;
+            }
+            cmd.about("Buy verified files within a fixed budget.")
+                .mut_arg("fill", |arg| arg.hide(true))
+                .mut_arg("members", |arg| arg.hide(true))
+                .mut_arg("temp_dir", |arg| arg.hide(true))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn fill_help_matches_the_desktop_build() {
+    for groups in [false, true] {
+        let mut cli = command("plotter", groups);
+        let help = cli.render_help().to_string();
+        assert_eq!(help.contains("plotter market hire --fill DIR"), groups);
+        assert_eq!(help.contains("running fill"), groups);
+        let hire = cli
+            .find_subcommand_mut("hire")
+            .unwrap()
+            .render_help()
+            .to_string();
+        for flag in ["--fill", "--members", "--temp-dir"] {
+            assert_eq!(hire.contains(flag), groups);
+        }
+    }
+}
+
+pub(crate) fn run(program: &str, args: &[&str], groups: bool, host: DesktopHost) -> Result<()> {
+    let mut cli = command(program, groups);
+    let opts =
+        match cli.try_get_matches_from_mut(std::iter::once("market").chain(args.iter().copied())) {
+            Ok(mut matches) => Options::from_arg_matches_mut(&mut matches)?,
+            Err(error) if !error.use_stderr() || args.is_empty() => {
+                error.print()?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
     let network = opts.network;
     let ctx = ContextHost {
+        program: program.to_owned(),
         node: opts.node,
         host,
         network,
@@ -283,7 +375,7 @@ pub(crate) fn run(args: &[&str], groups: bool, host: DesktopHost) -> Result<()> 
         }
         Some(command) => execute(&ctx, command),
         None if io::stdin().is_terminal() && io::stdout().is_terminal() => guide::run(&ctx),
-        None => Ok(Options::command().print_help()?),
+        None => Ok(cli.print_help()?),
     }
 }
 

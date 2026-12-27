@@ -327,10 +327,10 @@ void recoverable_publication(fs::path const& directory)
 static std::string public_fixture;
 static fs::path nfs_publication_fixture;
 static bool renumber_fixture = false, force_public_files = true;
-extern "C" int __real_mkstemp(char*);
-extern "C" int __wrap_mkstemp(char* pattern)
+extern "C" int __real_mkostemp(char*, int);
+extern "C" int __wrap_mkostemp(char* pattern, int flags)
 {
-    int const fd = __real_mkstemp(pattern);
+    int const fd = __real_mkostemp(pattern, flags);
     if (fd >= 0 && force_public_files && !public_fixture.empty() && fs::path(pattern).parent_path() == public_fixture)
         check(!::fchmod(fd, 0666), "cannot simulate public volume file permissions");
     return fd;
@@ -881,6 +881,11 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) try
     }
     record(legacy / "grow-farm.plan.next");
     {
+        auto const child = legacy / "reader subdirectory";
+        fs::create_directory(child);
+        rejects([&] { require_unmanaged_group_directory(child, true); },
+            "standalone rollover ignored the parent directory's pending farm plan");
+        fs::remove(child);
         // An unrelated private directory cannot relocate an established job.
         FarmingMetadataDirectory empty(missing); empty.create();
         record(missing / ".xchplot2" / "unrelated");

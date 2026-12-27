@@ -35,6 +35,18 @@ and throughput limits. To require at most one lookup, add
 or make a fixed group size infeasible. Saved jobs and supplied profiles
 keep their limits.
 
+**If the plan leaves space unused**, run `xchplot2 plan /mnt/farm --compare`
+before starting a new fill. A larger layout can fit the disks but take too
+long to read. If the planner found such a layout, it shows the limit it
+missed. Even at `--max-groups`, a wider group can sometimes fit more
+members in the same file. If different harvester settings pass the same
+lookup test, the comparison shows which flags to try.
+
+Check what the harvester can spare while farming. Preview its actual limits
+with `--farming-cores`, `--farming-lookup-workers` and `--farming-memory-bytes`
+or [import a profile](#use-a-profile-from-your-harvester). The example
+tests lookups only. It does not change your settings or reserve space.
+
 If the lookup limit leaves space unused on a large HDD, compare
 `xchplot2 plan DIR -s 2 --verbose` and `xchplot2 plan DIR -s 3 --verbose`
 before starting a new job. Check the member count and response estimate
@@ -45,8 +57,9 @@ keeps your chosen strength.
 
 For a quick estimate, `xchplot2 plan /mnt/farm --compare` shows what one
 more strength level could do for quiet HDD windows with the same files.
-It assumes one additional filter bit up to the planner’s 13-bit cap. To see
-how the group sizes themselves would change, run the second plan with `-s 3`.
+It assumes one additional filter bit up to the planner’s 13-bit cap.
+Changing strength leaves explicit filter widths unchanged. A calibrated
+profile needs reader samples at the new strength.
 
 To tune the size for your harvester, measure plots at two or more different
 group sizes. HDDs and unidentified drives then use the sampled range.
@@ -347,8 +360,10 @@ Use `sparse` only if your harvester implements a reader like
 It trades extra reads for lower memory use. On a hard drive, seek time can
 still limit performance. With `sparse`, a zero or omitted cache budget reserves
 room for all checkpoints within the reader memory limit. The Farm view and
-plan summary show the total for the planned files. In `plan --json`, look
-for `reader_checkpoint_bytes`.
+plan summary show the total for the planned files. If the planner reserves
+extra files for growth, the lookup estimate includes their checkpoints too.
+In `plan --json`, compare `reader_checkpoint_bytes` for the planned files
+with `reader_assessed_checkpoint_bytes` for the lookup estimate.
 
 If the cache can't hold every file's index or checkpoints, the estimate
 includes a full index read per lookup. The memory estimate always covers
@@ -387,10 +402,16 @@ or ruled out every combination of its candidate layouts. A bounded search
 can leave a better combination unexplored. For very large selections the
 planner samples file counts and group sizes around the drive's capacity and
 the reader's sizing range. It still assesses the full proposed farm. When available,
-`additional_members_upper_bound` gives the most extra members those candidates
-could fit. Zero means another layout could improve lookup performance but
-cannot increase the predicted member count. Both outcomes depend on the
-accuracy of the harvester and storage inputs.
+`additional_members_upper_bound` adds up the extra members each destination
+could hold on its own. Those choices might exceed a shared harvester limit.
+Zero means another candidate layout cannot increase the predicted member count.
+
+For a new fill, `group_sizing.estimated_unused_bytes` totals the estimated
+space left on destinations with room for another single-member file or
+a wider group within the requested file and member counts. It excludes
+reserved space. Actual file sizes vary. When present,
+`larger_layout` describes one rejected example. Its optional
+`reader_example` appears only with `plan --compare`.
 An efficient average workload alone does not establish a response deadline.
 
 ### Estimate eligible groups per challenge

@@ -8,6 +8,7 @@
 #include <mutex>
 #include <queue>
 #include <set>
+#include <string>
 #include <tuple>
 
 namespace group_grow
@@ -68,7 +69,8 @@ struct ConstructionSamples
 struct GenerationHistory
 {
     struct Sample { uint64_t members = 0, elapsed_ns = 0; uint8_t k = 0, strength = 0; };
-    std::array<Sample, 8> samples{};
+    static constexpr size_t capacity = 8;
+    std::array<Sample, capacity> samples{};
     size_t count = 0, next = 0;
     void add(uint64_t members, uint64_t elapsed, uint8_t k = 0, uint8_t strength = 0)
     {
@@ -78,7 +80,7 @@ struct GenerationHistory
     }
     long double member_ns(uint8_t k = 0, uint8_t strength = 0) const
     {
-        std::array<long double, 8> rates{};
+        std::array<long double, capacity> rates{};
         size_t matched = 0;
         for (size_t i = 0; i < count; ++i)
             if (!k || (samples[i].k == k && samples[i].strength == strength))
@@ -86,6 +88,50 @@ struct GenerationHistory
         if (!matched) return 0;
         std::sort(rates.begin(), rates.begin() + matched);
         return (rates[(matched - 1) / 2] + rates[matched / 2]) / 2;
+    }
+};
+
+// A shrinking grant can add several passes. Keep recent samples of
+// both layouts, so a brief shortage does not erase the normal rate.
+struct LocalGenerationHistory
+{
+    struct CpuGrant
+    {
+        unsigned lanes = 0;
+        uint64_t bytes = 0;
+        bool operator==(CpuGrant const&) const = default;
+    };
+    struct Layout
+    {
+        std::string mode, pipeline;
+        CpuGrant cpu;
+        bool overlap = false;
+        bool operator==(Layout const&) const = default;
+    };
+    GenerationHistory times;
+    std::array<Layout, GenerationHistory::capacity> layouts{};
+    void add(Layout layout, uint8_t k, uint8_t strength, uint64_t members, uint64_t elapsed)
+    {
+        if (!members || !elapsed) return;
+        layouts[times.next] = std::move(layout);
+        times.add(members, elapsed, k, strength);
+    }
+    long double member_ns(Layout requested, uint8_t k, uint8_t strength) const
+    {
+        GenerationHistory matched;
+        for (size_t n = 0; n < times.count; ++n)
+        {
+            auto const i = (times.next + times.capacity - 1 - n) % times.capacity;
+            auto const& sample = times.samples[i];
+            auto const& layout = layouts[i];
+            if (sample.k != k || sample.strength != strength || requested.mode != layout.mode ||
+                requested.pipeline != layout.pipeline || requested.overlap != layout.overlap) continue;
+            // A farm forecast can precede CPU admission. Only use the
+            // last observed grant for this cohort until the real one is known.
+            if (!requested.cpu.lanes) requested.cpu = layout.cpu;
+            if (requested.cpu == layout.cpu) matched.add(sample.members, sample.elapsed_ns);
+        }
+        return matched.member_ns();
     }
 };
 
@@ -536,9 +582,11 @@ public:
         auto const at = first(context);
         return at != entries_.end() && at->context.execution_key() == context.execution_key() ? at->source : nullptr;
     }
+    static uint64_t reservation_bytes(size_t entries)
+    { return sizeof(ConstructionHistories) + entries * sizeof(Entry); }
     uint64_t memory_bytes() const
     {
-        uint64_t bytes = sizeof(*this) + entries_.capacity() * sizeof(Entry);
+        uint64_t bytes = reservation_bytes(entries_.capacity());
         for (auto const& entry : entries_)
         {
             bytes += sizeof(SharedConstructionHistory) + 2 * sizeof(void*);
@@ -965,7 +1013,9 @@ public:
             default: return "uncalibrated";
         }
     }
-    uint64_t memory_bytes() const { return sizeof(*this) + owners_.capacity() * sizeof(Owner); }
+    static uint64_t reservation_bytes(size_t owners)
+    { return sizeof(StreamingInputCohort) + owners * sizeof(Owner); }
+    uint64_t memory_bytes() const { return reservation_bytes(owners_.capacity()); }
 private:
     struct Owner
     {
@@ -1093,6 +1143,7 @@ inline ExecutionEstimate pipeline_execution_estimate(std::span<ExecutionLane con
         }
         demand[lane.destination] += work.destination;
         long double scratch_service = 0;
+        state.scratch.reserve(lane.scratch.size());
         for (auto const& part : lane.scratch)
         {
             long double const service = std::max(part.transfer_ns, scratch * (part.weight / weights));
@@ -1737,7 +1788,8 @@ inline ConstructionForecast construction_forecast(uint8_t k, Config const& confi
         ordinary.write += next_bytes + redo;
         ordinary.codec += first ? 2 * old_bytes + 2 * next_bytes : next_bytes;
         long double const interval = first ? std::min(transaction, growth / 2) : transaction;
-        ordinary.syncs += 9 + 2 * transactions(next_bytes - redo, interval) +
+        // A fresh checkpoint already contains the construction marker.
+        ordinary.syncs += (first ? 9 : 8) + 2 * transactions(next_bytes - redo, interval) +
             4 * transactions(redo, redo_unit);
         ++result.incremental_batches; first += added; old_bytes = next_bytes;
     }

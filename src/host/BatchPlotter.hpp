@@ -10,6 +10,7 @@
 // roughly 3 s vs 7 s — about 2x throughput.
 
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/DashboardAppearance.hpp"
 
 #include "host/BenchStats.hpp"
@@ -27,6 +28,7 @@
 #include <set>
 #include <exception>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace group_grow { struct DashboardFrame; class DashboardTerminal; }
@@ -34,7 +36,7 @@ namespace group_grow { struct DashboardFrame; class DashboardTerminal; }
 namespace pos2gpu {
 
 struct BatchEntry {
-    int k = 28;
+    int k = plot_format::farming_k;
     int strength = 2;
     int plot_index = 0;
     int collection = 0;
@@ -59,6 +61,9 @@ struct BatchResult {
     size_t plots_failed  = 0;  // raised an exception under BatchOptions::continue_on_error
     double total_wall_seconds = 0.0;
     std::uint64_t bytes_written = 0;
+    // Extending a group publishes a file containing old and new members.
+    // Its final size cannot measure the rate of new plotting work.
+    bool all_bytes_new = true;
     // Per-finished-plot wall offset in completion order, in seconds from the
     // RUN's epoch — one steady_clock origin shared by every worker, handed to
     // each slice by run_batch(). It used to be each worker's own start, which
@@ -83,8 +88,25 @@ struct BatchResult {
     // Set by run_batch_slice and copied into the WorkerTimeline above; see the
     // field there for why a caller needs it.
     std::string pipeline;
+    WorkerTimeline::CpuGrant cpu_grant{};
     std::set<int> lost_gpu_devices; // A terminal driver error excludes this worker from later shapes.
     bool gpu_admission_failed = false;
+
+    // Cooperative GPUs publish one timeline. Keep the requested id as the
+    // stable key across shapes, and report the devices in actual stage order.
+    void record_single_worker(int device, std::string strategy = {}, std::vector<int> team = {})
+    {
+        workers.resize(1);
+        auto& worker = workers.front();
+        worker.device_id = device;
+        worker.work_start_seconds = work_start_seconds;
+        worker.completion_seconds = completion_seconds;
+        worker.stages = std::move(stages);
+        worker.pipeline = pipeline;
+        worker.cpu_grant = cpu_grant;
+        worker.team_strategy = std::move(strategy);
+        worker.team_devices = std::move(team);
+    }
 };
 
 // Options controlling batch behavior.
@@ -125,9 +147,9 @@ struct BatchResult {
 //
 //                       Encoded as kCpuWorkers* sentinels or a positive count:
 //                         kCpuWorkersAuto (-1, the default once selected) — the
-//                             throughput knee (~4 per node), then trimmed to what
-//                             host RAM holds. Beside a GPU the knee is 1 per
-//                             node to leave CPU time for compression.
+//                             estimate the last completion within the available
+//                             threads and RAM. Normally cap at one per node
+//                             beside a GPU to leave CPU time for compression.
 //                         kCpuWorkersMax  (-2) — as many as fit in RAM, capped at
 //                             the core count (more only oversubscribes). The
 //                             "as many as make sense" escape hatch.
@@ -158,12 +180,14 @@ enum class BatchStrategy {
 
 // Sentinels for BatchOptions::cpu_workers. Negative so a positive value is always
 // an explicit exact count. See the cpu_workers doc above.
-inline constexpr int kCpuWorkersAuto = -1;  // knee (~4), RAM-trimmed — the default
+inline constexpr int kCpuWorkersAuto = -1;  // plan for this queue and memory grant
 inline constexpr int kCpuWorkersMax  = -2;  // as many as fit in RAM, capped at cores
 
 struct BatchOptions {
     bool verbose           = false;
     bool measure_stages    = false;
+    // Bench sizes its shared queue from this allowance, including warmup.
+    std::size_t benchmark_plots_per_worker = 0;
     group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.
@@ -177,7 +201,8 @@ struct BatchOptions {
     // Identifies a file this run renamed, even if confirming durability fails.
     PlotVisibleCallback on_plot_visible;
     // Called after publication or a successful resume check, including before
-    // a later batch failure. Workers may call concurrently.
+    // a later batch failure. Workers may call concurrently. A throwing
+    // callback fails that row and can be retried with skip_existing.
     std::function<void(BatchEntry const&)> on_plot_ready;
     std::vector<int> device_ids;
     // Preserve physical selections until this job actually needs a plotting device.
@@ -371,9 +396,11 @@ std::vector<int> resolve_batch_devices(BatchOptions const& opts,
 // Check each GPU on a separate thread because the device binding is thread-local.
 // The lookup returns current usable bytes and the required backend-specific
 // tier peak. CPU workers pass through, and each rejected GPU gets a reason.
+// Only terminal driver failures exclude a GPU from subsequent shapes.
 std::vector<int> usable_batch_devices(BatchOptions const& opts, std::vector<int> const& device_ids,
                                       std::function<std::pair<size_t, size_t>(int, StreamingTier)> const& budget,
-                                      std::vector<std::string>* dropped = nullptr);
+                                      std::vector<std::string>* dropped = nullptr,
+                                      std::set<int>* lost = nullptr);
 
 inline BatchStrategy resolve_batch_strategy(BatchOptions const& opts, std::string* reason_out = nullptr)
 {

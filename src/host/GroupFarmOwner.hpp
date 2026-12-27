@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <fstream>
+#include <list>
 #include <mutex>
 #include <thread>
 
@@ -364,17 +365,72 @@ inline void handoff_farming_owner(FarmingMetadataDirectory const& metadata, Farm
     metadata.check(); grow_failpoint("farm-owner-handoff-published");
 }
 
+class FarmingOwner;
+
+// Locks and records belong to individual drives. Only the periodic writes
+// share threads. A slow filesystem must not hold the queue or the controls.
+class FarmingHeartbeats
+{
+    friend class FarmingOwner;
+    using Clock = std::chrono::steady_clock;
+    struct Entry
+    {
+        FarmingOwner* owner;
+        Clock::time_point due;
+        bool writing = false;
+    };
+    using Ticket = std::list<Entry>::iterator;
+    std::list<Entry> pending_, writing_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::array<std::thread, 4> workers_;
+    size_t started_ = 0;
+    bool stopping_ = false;
+    void run();
+    void add(FarmingOwner& owner, Ticket& ticket)
+    {
+        std::lock_guard lock(mutex_);
+        if (started_ < workers_.size() && started_ <= pending_.size() + writing_.size())
+        {
+            try
+            {
+                workers_[started_] = std::thread([this] { run(); });
+                ++started_;
+            }
+            catch (std::system_error const& error)
+            {
+                if (!started_ || error.code() != std::errc::resource_unavailable_try_again) throw;
+            }
+        }
+        ticket = pending_.insert(pending_.end(), {&owner, Clock::now() + std::chrono::seconds(1)});
+        if (pending_.size() == 1) changed_.notify_all();
+    }
+    void remove(Ticket const& entry)
+    {
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [&] { return !entry->writing; });
+        pending_.erase(entry);
+    }
+public:
+    ~FarmingHeartbeats()
+    {
+        { std::lock_guard lock(mutex_); stopping_ = true; }
+        changed_.notify_all();
+        for (auto& worker : workers_) if (worker.joinable()) worker.join();
+    }
+};
+
 class FarmingOwner
 {
+    friend class FarmingHeartbeats;
     FarmingMetadataDirectory metadata_;
     farming_owner_detail::Record owner_;
     farming_owner_detail::Heartbeat heartbeat_;
     farm::inventory_detail::Handle owner_handle_;
     uint64_t reserved_, headroom_;
     std::mutex mutex_;
-    std::condition_variable ready_;
-    std::thread thread_;
-    bool stopping_ = false;
+    FarmingHeartbeats& heartbeats_;
+    FarmingHeartbeats::Ticket ticket_;
     std::string activity_ = "running";
 #ifdef _WIN32
     farming_owner_detail::LocalProof proof_;
@@ -383,23 +439,29 @@ class FarmingOwner
     {
         admit_farming_owner_record(metadata_, reserved_, headroom_, contents);
     }
-    void publish_heartbeat(std::string_view state)
+    void publish_heartbeat(std::string_view state = {})
     {
         using namespace farming_owner_detail;
-        require(heartbeat_.sequence < UINT64_MAX, "farming heartbeat sequence exhausted");
-        heartbeat_.at = now_ms(); heartbeat_.state = state; ++heartbeat_.sequence;
-        auto const contents = checked(text(heartbeat_)); admit(contents); metadata_.check();
+        std::string contents;
+        {
+            std::lock_guard lock(mutex_);
+            require(heartbeat_.sequence < UINT64_MAX, "farming heartbeat sequence exhausted");
+            heartbeat_.at = now_ms(); heartbeat_.state = state.empty() ? std::string_view(activity_) : state;
+            ++heartbeat_.sequence;
+            contents = checked(text(heartbeat_));
+        }
+        admit(contents); metadata_.check();
         stream_state::atomic_save(metadata_.path / heartbeat_filename, contents); metadata_.check();
         check_farming_owner_allowance(metadata_, reserved_, headroom_);
     }
 public:
     // The caller holds this destination's DirectoryLock for the complete
     // lifetime. This observational lock never replaces construction authority.
-    FarmingOwner(FarmingMetadataDirectory const& metadata, FarmingState const& state, size_t lane,
+    FarmingOwner(FarmingHeartbeats& heartbeats, FarmingMetadataDirectory const& metadata, FarmingState const& state, size_t lane,
         std::string control_digest, uint64_t reserved_bytes, uint64_t memory_limit, std::optional<std::string> const& approved_source = {},
         bool reclaim_before_construction = false) :
         metadata_(metadata.root, metadata.legacy), owner_(farming_owner_detail::local_record(state, lane)),
-        reserved_(reserved_bytes), headroom_(reclaim_before_construction ? 0 : state.headroom)
+        reserved_(reserved_bytes), headroom_(reclaim_before_construction ? 0 : state.headroom), heartbeats_(heartbeats)
     {
         using namespace farming_owner_detail;
         require(farming_owner_memory_bound(metadata.root) < memory_limit, "farming owner exceeds its retained-memory allowance");
@@ -451,12 +513,7 @@ public:
             rename_farming_record(file_io::native_path(temporary), path, farm_metadata_detail::present(path));
             owner_handle_ = std::move(handle); stream_state::sync_path(metadata_.path, true); metadata_.check();
             publish_heartbeat("running");
-            thread_ = std::thread([this]
-            {
-                std::unique_lock lock(mutex_);
-                while (!ready_.wait_for(lock, std::chrono::seconds(1), [&] { return stopping_; }))
-                    try { publish_heartbeat(activity_); } catch (...) { /* A failed heartbeat becomes visibly stale. */ }
-            });
+            heartbeats_.add(*this, ticket_);
         }
         catch (...)
         {
@@ -473,9 +530,31 @@ public:
     FarmingOwner& operator=(FarmingOwner const&) = delete;
     ~FarmingOwner()
     {
-        { std::lock_guard lock(mutex_); stopping_ = true; } ready_.notify_all();
-        if (thread_.joinable()) thread_.join();
+        heartbeats_.remove(ticket_);
         try { publish_heartbeat("stopped"); } catch (...) { /* The released inode lock still proves the owner stopped. */ }
     }
 };
+inline void FarmingHeartbeats::run()
+{
+    std::unique_lock lock(mutex_);
+    while (!stopping_)
+    {
+        if (pending_.empty()) { changed_.wait(lock); continue; }
+        auto const due = pending_.front().due;
+        if (Clock::now() < due) { changed_.wait_until(lock, due); continue; }
+        auto entry = pending_.begin();
+        auto* owner = entry->owner;
+        entry->writing = true;
+        writing_.splice(writing_.end(), pending_, entry);
+        lock.unlock();
+        try { owner->publish_heartbeat(); } catch (...) { /* A failed heartbeat becomes visibly stale. */ }
+        lock.lock();
+        // Entries are always appended one interval after registration or
+        // completion. Splicing keeps each ticket valid without allocating.
+        entry->due = Clock::now() + std::chrono::seconds(1);
+        entry->writing = false;
+        pending_.splice(pending_.end(), writing_, entry);
+        changed_.notify_all();
+    }
+}
 } // namespace group_grow

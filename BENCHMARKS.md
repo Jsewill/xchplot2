@@ -15,6 +15,11 @@ RTX 3070 that was also farming published a two-member group at
 **21.47 s/member**. The GPU runtime needs additional memory.
 [See the grouped tests and memory limits](guides/measurements/gpus.md#december-22-grouped-plotting-with-limited-vram).
 
+**Short on both RAM and VRAM?** With a 1,536 MiB plotting VRAM limit
+and about 1 GiB of host RAM, a change to Tiny reduced time per plot by
+13% on native CUDA and 31% on SYCL in
+[two single-plot comparisons on an RTX 4090](guides/measurements/gpus.md#december-26-tiny-with-limited-ram-and-vram).
+
 ## Single-GPU plotting
 
 ### December 22, 2026

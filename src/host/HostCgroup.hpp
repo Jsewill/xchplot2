@@ -124,10 +124,12 @@ inline std::optional<CgroupCpuQuota> cgroup_cpu_quota(std::filesystem::path cons
     return CgroupCpuQuota{*quota, *period};
 }
 
-inline unsigned cgroup_cpu_lanes(std::filesystem::path const& directory, bool unified, unsigned inherited)
+inline unsigned cgroup_cpu_lanes(std::filesystem::path const& directory, bool unified, unsigned inherited,
+    double* cpu_allowance = nullptr)
 {
     auto const quota = cgroup_cpu_quota(directory, unified);
     if (!quota) return inherited;
+    if (cpu_allowance) *cpu_allowance = std::min(*cpu_allowance, double(quota->quota_us) / quota->period_us);
     // Offers and thread budgets are whole lanes. A sub-CPU allocation can
     // still make progress on one throttled lane.
     return unsigned(std::min<uint64_t>(inherited, std::max<uint64_t>(1, quota->quota_us / quota->period_us)));
@@ -160,7 +162,8 @@ struct CgroupCpuWindow
     CgroupCpuQuota quota{};
     CgroupCpuCounters counts;
     std::optional<uint64_t> own_after;
-    unsigned active = 0, lanes = 0, busy_permille = 1000;
+    unsigned active = 0, lanes = 0;
+    std::optional<unsigned> busy_permille;
 
     void observe(Clock::time_point now, CgroupCpuQuota limit, CgroupCpuCounters current,
         std::optional<uint64_t> own_before, std::optional<uint64_t> own_end, unsigned active_now)
@@ -170,7 +173,7 @@ struct CgroupCpuWindow
         bool const continuous = quota.quota_us == limit.quota_us && quota.period_us == limit.period_us &&
             elapsed_ns > 0 && elapsed_ns <= 5000000000LL;
         if (continuous && uint64_t(elapsed_ns) / 1000 < std::max<uint64_t>(50000, limit.period_us)) return;
-        lanes = 0; busy_permille = 1000;
+        lanes = 0; busy_permille.reset();
         auto const rate = static_cast<long double>(limit.quota_us) / limit.period_us;
         auto const whole = unsigned(std::clamp(rate, 1.0L, static_cast<long double>(UINT32_MAX)));
         if (continuous && counts.usage_ns && current.usage_ns && *current.usage_ns >= *counts.usage_ns)
@@ -218,7 +221,7 @@ class CgroupCpuPressure
         return !error;
     }
 public:
-    void tighten(unsigned& lanes, uint64_t& busy_permille, unsigned active)
+    void tighten(unsigned& lanes, std::optional<uint64_t>& busy_permille, unsigned active)
     {
         auto const now = CgroupCpuWindow::Clock::now();
         std::optional<bool> shared_membership;
@@ -243,18 +246,22 @@ public:
             auto& window = windows_[directory];
             window.observe(now, *quota, counters, before, after, active);
             lanes = std::min(lanes, window.lanes);
-            busy_permille = std::max<uint64_t>(busy_permille, window.busy_permille);
+            // An unmeasured quota cannot establish that the CPU is idle.
+            // Preserve that distinction from a measured, saturated quota.
+            if (!window.busy_permille) busy_permille.reset();
+            else if (busy_permille) *busy_permille = std::max<uint64_t>(*busy_permille, *window.busy_permille);
         });
         std::erase_if(windows_, [&](auto const& item) { return item.second.seen != now; });
     }
 };
 #endif
 
-inline unsigned cgroup_cpu_limit(unsigned lanes)
+inline unsigned cgroup_cpu_limit(unsigned lanes, double* cpu_allowance = nullptr)
 {
+    if (cpu_allowance) *cpu_allowance = lanes;
 #ifdef __linux__
     visit_cgroup_ancestors("cpu", [&](auto const& directory, bool unified) {
-        lanes = cgroup_cpu_lanes(directory, unified, lanes);
+        lanes = cgroup_cpu_lanes(directory, unified, lanes, cpu_allowance);
     });
 #endif
     return lanes;

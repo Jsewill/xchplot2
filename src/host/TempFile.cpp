@@ -4,6 +4,7 @@
 #include "host/TempFile.hpp"
 #include "host/FileReservation.hpp"
 #include "host/GroupFile.hpp"
+#include "host/WindowsFile.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -17,9 +18,7 @@
 #include <utility>
 
 #include <fcntl.h>
-#ifdef _WIN32
-#include "host/WindowsFile.hpp"
-#else
+#ifndef _WIN32
 #include <sys/mman.h>
 #ifdef __APPLE__
 #include <sys/mount.h>
@@ -151,10 +150,11 @@ std::string TempFile::resolve_dir(std::string_view explicit_dir)
 {
     if (!explicit_dir.empty()) return std::string(explicit_dir);
     if (!plot_runtime_options().temp_directory.empty()) return plot_runtime_options().temp_directory;
-    if (char const* p = std::getenv("TMPDIR");            p && *p) return p;
 #ifdef _WIN32
-    return std::filesystem::temp_directory_path().string();
+    if (auto const* p = ::_wgetenv(L"TMPDIR"); p && *p) return group_grow::file_io::path_text(p);
+    return group_grow::file_io::path_text(std::filesystem::temp_directory_path());
 #else
+    if (char const* p = std::getenv("TMPDIR"); p && *p) return p;
     return "/tmp";
 #endif
 }
@@ -163,7 +163,7 @@ bool TempFile::dir_is_ram_backed(std::string const& dir)
 {
 #ifdef _WIN32
     std::error_code error;
-    auto const path = std::filesystem::absolute(std::filesystem::path(resolve_dir(dir)), error);
+    auto const path = std::filesystem::absolute(group_grow::file_io::native_path(resolve_dir(dir)), error);
     if (error) return false;
     wchar_t volume[MAX_PATH]{};
     if (!::GetVolumePathNameW(path.c_str(), volume, MAX_PATH)) return false;
@@ -230,7 +230,7 @@ TempFile::TempFile(std::string_view dir)
 {
     std::string base = resolve_dir(dir);
 #ifdef _WIN32
-    std::string templ = (std::filesystem::path(base) / "xchplot2-spill-XXXXXX").string();
+    std::string templ = group_grow::file_io::path_text(group_grow::file_io::native_path(base) / "xchplot2-spill-XXXXXX");
 #else
     if (base.back() == '/') base.pop_back();
     std::string templ = base + "/xchplot2-spill-XXXXXX";
@@ -240,7 +240,7 @@ TempFile::TempFile(std::string_view dir)
     fd_ = create_private_temp(buf, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE);
     path_ = std::move(buf);
 #else
-    fd_ = ::mkstemp(buf.data());
+    fd_ = group_grow::file_io::temp_file(buf.data());
     if (fd_ < 0) {
         int const e = errno;
         throw std::runtime_error(
@@ -317,8 +317,15 @@ std::uint64_t TempFile::free_space(std::string const& dir)
 
 std::uint64_t TempFile::free_space(std::string const& dir, std::error_code& error)
 {
-    auto const space = std::filesystem::space(resolve_dir(dir), error);
-    return error ? 0 : space.available;
+    try {
+        auto const directory = private_storage_path(group_grow::file_io::native_path(resolve_dir(dir)), true);
+        auto const space = std::filesystem::space(directory, error);
+        if (!error && space.available == std::uintmax_t(-1)) error = std::make_error_code(std::errc::operation_not_supported);
+        return error ? 0 : space.available;
+    } catch (std::filesystem::filesystem_error const& e) {
+        error = e.code();
+        return 0;
+    }
 }
 
 void TempFile::preallocate(std::uint64_t bytes)

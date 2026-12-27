@@ -24,25 +24,6 @@
 
 namespace pos2gpu {
 
-namespace {
-
-// See the table and provenance in the header. Bytes that do NOT scale with cap:
-// CUDA context, binary, writer heap.
-constexpr size_t kHostFixedBytes = size_t(1300) << 20;
-
-size_t streaming_host_bytes(int k, unsigned bytes_per_entry)
-{
-    int const num_section_bits = (k < 28) ? 2 : (k - 26);
-    std::uint64_t const cap =
-        std::uint64_t(max_pairs_per_section(k, num_section_bits))
-        * (std::uint64_t{1} << num_section_bits);
-    // Grouped writer boundaries, lengths, and bounded GSZ index.
-    size_t const group_index_bytes = (size_t(1) << (k - 6)) * 32;
-    return size_t(cap) * bytes_per_entry + kHostFixedBytes + group_index_bytes;
-}
-
-}  // namespace
-
 size_t streaming_plain_host_bytes(int k)   { return streaming_host_bytes(k, 24); }
 size_t streaming_compact_host_bytes(int k) { return streaming_host_bytes(k, 40); }
 size_t streaming_minimal_host_bytes(int k) { return streaming_host_bytes(k, 48); }
@@ -101,9 +82,9 @@ GpuBufferPool::Sizing GpuBufferPool::sizing(int k, bool testnet, int strength)
     Sizing result;
     if (testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     validate_plot_parameters(k, strength);
-    int const num_section_bits = (k < 28) ? 2 : (k - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     result.total_xs = 1ULL << k;
-    result.cap      = max_pairs_per_section(k, num_section_bits) * (1ULL << num_section_bits);
+    result.cap      = match_phase_capacity(k, num_section_bits);
 
     result.storage_bytes = size_t(result.cap) * 3 * sizeof(uint32_t);
     result.pair_a_bytes = result.pair_b_bytes = size_t(result.cap) * sizeof(uint64_t);

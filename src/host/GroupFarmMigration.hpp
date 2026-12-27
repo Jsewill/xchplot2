@@ -359,7 +359,8 @@ inline std::string replot_review_text(ReplotReview const& review)
     if (review.gplot_publications) out << review.directory_confirmation << '\n';
     return out.str();
 }
-inline ReplotReview parse_replot_review(std::string const& body, uint64_t memory_limit)
+inline ReplotReview parse_replot_review(std::string const& body, uint64_t memory_limit,
+    FarmingStateLoad mode = FarmingStateLoad::recovery)
 {
     require(body.size() < memory_limit / 16, "replot review exceeds its parsing memory budget");
     std::istringstream in(body); std::string version, farm; std::getline(in, version);
@@ -376,7 +377,7 @@ inline ReplotReview parse_replot_review(std::string const& body, uint64_t memory
         >> result.reclaim_before_bytes >> result.memory_limit_bytes >> count;
     require(in && count && count <= uint64_t(in.rdbuf()->in_avail()) &&
         count < memory_limit / 128, "invalid replot candidate count");
-    result.farm = parse_farming_state(farm, memory_limit / 4);
+    result.farm = parse_farming_state(farm, memory_limit / 4, mode);
     for (size_t i = 0; i < count; ++i)
     {
         uint64_t index; in >> index; require(bool(in), "incomplete replot candidate list");
@@ -699,6 +700,15 @@ inline uint64_t replot_pending_bytes(ReplotReview const& review, farm::FarmInven
     return bytes;
 }
 
+// With a validated review the lane and ordinal are already indexed. Journal
+// validation alone still needs the layout walk below, before binding a review.
+inline bool replot_lane_completed(ReplotReview const& review, ReplotJournal const& journal, uint64_t batch)
+{
+    if (journal.completed_lanes.empty() || batch >= review.batches.size()) return false;
+    auto const& plan = review.batches[size_t(batch)];
+    return plan.ordinal < journal.completed_lanes.at(size_t(plan.lane)).files;
+}
+
 struct ReplotPending
 {
     uint64_t early_bytes = 0, awaiting_confirmation = 0, ready_for_retirement = 0;
@@ -714,7 +724,8 @@ inline ReplotPending replot_pending(ReplotReview const& review, farm::FarmInvent
         pending.early_bytes = grow_add(pending.early_bytes,
             replot_pending_bytes(review, inventory, output.batch, output.retirements));
     };
-    if (journal.batch < review.batches.size() && !replot_cursor_queued(journal)) account(journal);
+    if (journal.batch < review.batches.size() && !replot_cursor_queued(journal) &&
+        !replot_lane_completed(review, journal, journal.batch)) account(journal);
     for (auto const& output : journal.queued) account(output);
     return pending;
 }
@@ -724,14 +735,6 @@ inline bool replot_lane_completed(ReplotJournal const& journal, uint64_t batch)
     if (journal.completed_lanes.empty() || batch >= replot_output_count(journal.farm)) return false;
     auto const [lane, ordinal] = replot_batch_position(journal.farm, batch);
     return ordinal < journal.completed_lanes.at(lane).files;
-}
-// With a validated review the lane and ordinal are already indexed. Journal
-// validation alone still needs the layout walk above, before binding a review.
-inline bool replot_lane_completed(ReplotReview const& review, ReplotJournal const& journal, uint64_t batch)
-{
-    if (journal.completed_lanes.empty() || batch >= review.batches.size()) return false;
-    auto const& plan = review.batches[size_t(batch)];
-    return plan.ordinal < journal.completed_lanes.at(size_t(plan.lane)).files;
 }
 inline uint64_t replot_completed_members(ReplotJournal const& journal)
 {
@@ -936,7 +939,8 @@ inline std::string replot_journal_text(ReplotJournal const& journal)
     }
     return out.str();
 }
-inline ReplotJournal parse_replot_journal(std::string const& body, uint64_t memory_limit)
+inline ReplotJournal parse_replot_journal(std::string const& body, uint64_t memory_limit,
+    FarmingStateLoad mode = FarmingStateLoad::recovery)
 {
     require(body.size() < memory_limit / 8, "replot journal exceeds its parsing memory budget");
     std::istringstream in(body); std::string version, farm; unsigned phase = 0;
@@ -955,7 +959,7 @@ inline ReplotJournal parse_replot_journal(std::string const& body, uint64_t memo
     in >> std::quoted(result.review_digest) >> result.revision >> std::quoted(result.parent_digest) >> phase >> result.batch
         >> result.retired_prefix >> std::quoted(result.receipt_digest) >> std::quoted(farm);
     require(in && phase <= unsigned(ReplotPhase::complete), "invalid replot journal header"); result.phase = ReplotPhase(phase);
-    result.farm = parse_farming_state(farm, memory_limit / 2);
+    result.farm = parse_farming_state(farm, memory_limit / 2, mode);
     auto retirement_slots = memory_limit / (8 * sizeof(ReplotCandidateProgress));
     in >> count;
     auto read_retirement = [&](ReplotCandidateProgress& progress)
@@ -1695,6 +1699,10 @@ struct ReplotJournalSet
     std::vector<ReplotJournalReplica> replicas;
     bool present = false, authority_missing = false;
     std::optional<ReplotJournalReplica> authority;
+    bool publication_pending(ReplotJournalReplica const& replica) const
+    {
+        return replica.pending.has_value() || (present && (!replica.published || replica.digest != digest));
+    }
 };
 inline bool replot_root_available(farm::InventoryRoot const& root)
 {
@@ -1729,11 +1737,11 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
     auto const& directories = review.farm.directories;
     require(!directories.empty() && directories.size() < memory_limit / sizeof(ReplotJournalReplica), "invalid replot replica scope");
     ReplotJournalSet result;
-    auto present_file = [&](std::filesystem::path const& path)
+    auto inspect_file = [&](std::filesystem::path const& path)
     {
         auto const stamp = replot_journal_stamp(path);
         if (inspected) inspected->emplace_back(path, stamp);
-        return stamp.has_value();
+        return stamp;
     };
     std::vector<std::filesystem::path> present;
     for (size_t lane = 0; lane < directories.size(); ++lane)
@@ -1747,7 +1755,7 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
         for (bool pending : {false, true})
         {
             auto const path = replica.path(pending);
-            if (!present_file(path)) continue;
+            if (!inspect_file(path)) continue;
             auto const file = read_farming_state(path, memory_limit / 4); auto state = parse_replot_journal(file.body, memory_limit / 4);
             require(state.review_digest == review_digest, "migration controller journal belongs to another reviewed migration");
             require_replot_authority(state, authority_root);
@@ -1762,6 +1770,7 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
     }
     bool const authoritative = result.authority.has_value();
     std::optional<ReplotJournal> previous;
+    FarmingStateReader copies;
     uint64_t minimum = UINT64_MAX, maximum = 0;
     for (size_t lane = 0; lane < directories.size(); ++lane)
     {
@@ -1775,8 +1784,15 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
         for (bool pending : {false, true})
         {
             auto const path = replica.path(pending);
-            if (!present_file(path)) continue;
-            auto file = read_farming_state(path, memory_limit / 4);
+            auto const stamp = inspect_file(path);
+            if (!stamp) continue;
+            auto const& file = copies.read(path, memory_limit / 4, *stamp);
+            if (pending) { replica.pending = file.stamp; replica.pending_digest = file.digest; }
+            else { replica.published = file.stamp; replica.digest = file.digest; }
+            // Each path has its own pin and stamp. Byte-identical destination
+            // copies have already passed the same fixed controller checks.
+            // Without a controller we still need to resolve parent revisions.
+            if (authoritative && copies.repeated()) continue;
             auto state = parse_replot_journal(file.body, memory_limit / 4);
             require(state.review_digest == review_digest, "replot journal belongs to another reviewed migration");
             if (authoritative)
@@ -1800,15 +1816,19 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
                             "destination completion prefix conflicts with or is newer than its controller authority");
                     }
                 }
-                if (pending) { replica.pending = file.stamp; replica.pending_digest = std::move(file.digest); }
-                else { replica.published = file.stamp; replica.digest = std::move(file.digest); }
                 continue;
             }
-            require(!result.present || state.revision == result.state.revision ||
-                (state.revision > result.state.revision ? state.revision - result.state.revision == 1 : result.state.revision - state.revision == 1),
-                "replot journal replicas have an invalid revision gap");
             minimum = std::min(minimum, state.revision); maximum = std::max(maximum, state.revision);
-            require(maximum - minimum <= 1, "replot journal replicas span unrelated revisions");
+            if (maximum - minimum > 1)
+            {
+                // A drive can legitimately lag by many revisions after the
+                // controller takes over. Only that controller can reconcile it.
+                auto const& owner = state.authority_directory.empty() ? result.state : state;
+                if (!owner.authority_directory.empty())
+                    throw std::runtime_error("The drives have different revisions and their migration controller is unavailable. " +
+                        replot_authority_recovery(owner));
+                throw std::runtime_error("replot journal replicas have an invalid revision gap");
+            }
             if (!result.present || state.revision > result.state.revision)
             {
                 if (result.present) previous = std::move(result.state);
@@ -1819,8 +1839,6 @@ inline ReplotJournalSet load_replot_journals(ReplotReview const& review,
             else if (previous)
                 require(replot_journal_text(*previous) == file.body, "conflicting replot parent revisions");
             else previous = std::move(state);
-            if (pending) { replica.pending = file.stamp; replica.pending_digest = std::move(file.digest); }
-            else { replica.published = file.stamp; replica.digest = std::move(file.digest); }
         }
         result.replicas.push_back(std::move(replica));
     }

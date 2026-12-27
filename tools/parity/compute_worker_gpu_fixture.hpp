@@ -20,6 +20,9 @@ inline std::atomic<bool> entered{false}, release{false};
 inline constexpr uint64_t failed_host_free = 1ull << 20, failed_device_free = 36ull << 20;
 inline constexpr uint64_t async_host_free = 2ull << 20, async_device_free = 4ull << 20;
 inline std::atomic<bool> lose_preflight{false};
+#ifdef GROW_TEST_WORKER_GPU
+inline std::atomic<bool> cooling{false};
+#endif
 inline int automatic_gpu = 0;
 inline std::filesystem::path directory()
 {
@@ -35,6 +38,13 @@ inline void wait_until(auto condition, char const* message)
     group_tools::require(condition(), message);
 }
 }
+
+#ifdef GROW_TEST_WORKER_GPU
+bool group_grow::worker_detail::ResourceSampler::test_cooling(std::string const& adapter)
+{
+    return adapter == "pci:0000:01:00.0" && worker_gpu_test::cooling.load();
+}
+#endif
 
 namespace pos2gpu
 {
@@ -448,8 +458,42 @@ inline void recovery(bool network)
         "preflight device loss removed CPU capacity");
     wait_until([&] { return before_publish.load(); }, "preflight fault skipped private probe admission");
     require(!interrupted.status().capacity.gpu_bytes, "private probe bypassed the shared RAM grant");
+#ifdef GROW_TEST_WORKER_GPU
+    // The same adapter has a verified isolated offer and a pending canary.
+    auto const verified = service.local_generation_offer(18,2,1);
+    cooling.store(true);
     published.store(true);
+    wait_until([&] {
+        auto const offer = service.local_generation_offer(18,2,1);
+        return !offer.demand.slots && !offer.capacity.gpu_bytes && offer.gpu_recovery.starts_with("Thermal limit.") &&
+            interrupted.status().gpu_recovery == offer.gpu_recovery;
+    }, "thermal hold missed an idle recovered GPU or allowed a recovery canary");
+    generate(service,pool::Kind::GenerateCpu,42);
+    require(healthy.status().capacity.gpu_bytes, "thermal hold withdrew another GPU");
+    if (network)
+        wait_until([&] {
+            auto peers = routes();
+            return peers && peers->recovering_gpus.size() == 1 && peers->recovering_gpus.front().cause.starts_with("Thermal limit.") &&
+                std::any_of(peers->routes.begin(),peers->routes.end(),[&](auto const& route)
+                { return route.instance == status.instance && route.cpu_slots && !route.gpu_slots; });
+        }, "broker continued offering the recovered GPU while cooling or withdrew its CPU");
+    cooling.store(false);
+    wait_until([&] { return service.local_generation_offer(18,2,1).demand == verified.demand; },
+        "cooled GPU did not restore its verified isolated offer");
+#else
+    published.store(true);
+#endif
     wait_until([&] { return interrupted.status().capacity.gpu_bytes; }, "worker could not recover without an original GPU profile");
+#ifdef GROW_TEST_WORKER_GPU
+    // A private worker has no heartbeat between the grant and execution.
+    cooling.store(true);
+    bool repriced = false;
+    try { generate(interrupted,kind,42); }
+    catch (worker_detail::GenerationCapacityChanged const&) { repriced = true; }
+    require(repriced && !interrupted.status().capacity.gpu_bytes, "isolated generation bypassed a new thermal hold");
+    cooling.store(false);
+    wait_until([&] { return interrupted.local_generation_offer(18,2,1).demand.slots; }, "cooled private GPU stayed withdrawn");
+#endif
     generate(interrupted,kind,42);
 
     if (network)
@@ -506,6 +550,23 @@ inline void shared_capacity()
     rejects([&] { validate_worker_config(replacement); });
     replacement.device = 0;
     rejects([&] { validate_worker_config(replacement); }); // explicit VRAM cannot hold any tier
+    for (bool discovery : {false, true})
+    {
+        auto limited = replacement;
+        limited.backend = "auto"; limited.max_brokers = 2;
+        if (discovery) limited.discover_brokers = [] { return std::vector<pool::Endpoint>{}; };
+        limited.available_resources = pool_test::fixed_resources(limited.capacity);
+        auto direct = limited;
+        if (discovery) validate_worker_config(limited); // Explicit broker ceiling.
+        else fit_worker_broker_budget(limited);
+        require(limited.backend == "cpu" && !limited.capacity.gpu_bytes && limited.max_brokers == 2,
+            "an impossible GPU partition displaced CPU work or changed a fixed broker ceiling");
+        WorkerService worker(direct);
+        auto const offer = worker.local_generation_offer(18, 2, 1);
+        require(offer.standing_host_bytes == worker_service_baseline_bytes(limited) &&
+            offer.demand.slots && offer.demand.cpu_threads && !offer.demand.gpu_bytes && !offer.capacity.gpu_bytes,
+            "an embedded automatic worker retained the unusable GPU runtime");
+    }
     replacement.capacity.gpu_bytes = 48ull << 20;
     for (auto backend : {"auto", "gpu"})
     {
@@ -532,6 +593,10 @@ inline void shared_capacity()
     // partition constrains startup; the live offer follows later samples.
     usable_mib = 0;
     validate_worker_config(replacement);
+    auto busy = replacement; busy.backend = "auto";
+    validate_worker_config(busy);
+    require(busy.backend == "auto" && busy.capacity.gpu_bytes == replacement.capacity.gpu_bytes,
+        "a temporary GPU load permanently disabled automatic GPU plotting");
     usable_mib = 32;
     pool_test::Directory directory;
     auto path = pool_test::utf8_path(directory.path);

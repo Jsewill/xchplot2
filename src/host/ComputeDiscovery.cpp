@@ -383,6 +383,7 @@ struct ComputeDiscovery::Impl
         Clock::time_point srv_expires{}, txt_expires{};
     };
     std::map<std::string, Candidate> candidates;
+    Clock::time_point omitted_brokers_until{}, omitted_workers_until{};
     std::string diagnostic;
     std::optional<DiscoveredCompute> announcement;
     Clock::time_point announcement_expires{};
@@ -427,6 +428,7 @@ struct ComputeDiscovery::Impl
             if (socket->fd != invalid_socket) sockets.push_back(std::move(socket));
         }
         std::lock_guard lock(mutex); candidates.clear();
+        omitted_brokers_until = omitted_workers_until = {};
         announcement.reset();
         if (sockets.empty()) diagnostic = "LAN discovery unavailable on the selected interfaces; direct broker addresses still work";
         else diagnostic = "LAN discovery active";
@@ -565,21 +567,32 @@ struct ComputeDiscovery::Impl
             }
             else if (record_name.ends_with('.' + std::string(broker_service))) role = "broker";
             else if (record_name.ends_with('.' + std::string(worker_service))) role = "worker";
-            if (role.empty() || (options.pool_id.empty() && !options.browse_workers && role == "worker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
+            if (role.empty() || (!options.browse_workers && role == "worker") || (klass & 0x7fff) != MDNS_CLASS_IN ||
                 (type != MDNS_RECORDTYPE_SRV && type != MDNS_RECORDTYPE_TXT)) continue;
             auto key = record_name + '|' + source;
             std::lock_guard lock(mutex);
-            std::erase_if(candidates, [](auto const& item)
-            { return item.second.srv_expires < Clock::now() && item.second.txt_expires < Clock::now(); });
             if (!ttl) { candidates.erase(key); continue; }
-            if (!candidates.contains(key) && candidates.size() == 128) continue;
-            auto& candidate = candidates[key]; candidate.service.instance = record_name; candidate.service.role = role;
-            auto expires = Clock::now() + std::chrono::seconds(std::min<uint32_t>(ttl, 120));
+            auto const now = Clock::now();
+            bool const at_limit = candidates.size() == 128 && !candidates.contains(key);
+            auto const removed = std::erase_if(candidates, [&](auto const& item) {
+                auto const& candidate = item.second;
+                // SRV and TXT can arrive separately in either order. Reclaim
+                // other pools or protocols only once TXT identified them.
+                return (candidate.srv_expires < now && candidate.txt_expires < now) ||
+                    (at_limit && !candidate.matching && candidate.txt_expires != Clock::time_point{});
+            });
+            bool const full = at_limit && !removed;
+            auto retain = [&]() -> Candidate& {
+                auto& candidate = candidates[key]; candidate.service.instance = record_name; candidate.service.role = role;
+                return candidate;
+            };
+            auto expires = now + std::chrono::seconds(std::min<uint32_t>(ttl, 120));
             if (type == MDNS_RECORDTYPE_SRV)
             {
-                if (length < 8) continue;
+                if (full || length < 8) continue;
                 size_t target_offset = data_offset + 6; auto target = name(bytes, target_offset);
                 if (target_offset > offset || !target.starts_with("xchplot2-") || !target.ends_with(".local.")) continue;
+                auto& candidate = retain();
                 candidate.service.endpoint = {source, word(bytes, data_offset + 4), options.server_name};
                 candidate.srv_expires = expires;
             }
@@ -601,7 +614,17 @@ struct ComputeDiscovery::Impl
                 }
                 bool const matches_pool = options.pool_id.empty() ?
                     pool.size() == 64 && pool.find_first_not_of("0123456789abcdef") == pool.npos : pool == options.pool_id;
-                candidate.matching = matches_pool && protocol == version;
+                bool const matching = matches_pool && protocol == version;
+                if (full)
+                {
+                    // Only TXT identifies the pool and protocol. Keep no
+                    // addresses beyond the bound, just the latest expiry.
+                    if (matching && role == "broker") omitted_brokers_until = std::max(omitted_brokers_until, expires);
+                    if (matching && role == "worker") omitted_workers_until = std::max(omitted_workers_until, expires);
+                    continue;
+                }
+                auto& candidate = retain();
+                candidate.matching = matching;
                 candidate.service.pool_id = std::move(pool);
                 candidate.service.pairing = pairing;
                 candidate.service.policy = policy;
@@ -639,7 +662,11 @@ struct ComputeDiscovery::Impl
                 for (auto const& socket : sockets)
                 {
                     if (!options.market_network.empty()) socket->query(market_service);
-                    else for (auto service : {broker_service, worker_service}) socket->query(service);
+                    else
+                    {
+                        socket->query(broker_service);
+                        if (options.browse_workers) socket->query(worker_service);
+                    }
                 }
                 // A bounded browser can miss the launch announcement and a
                 // throttled first reply. Retry at the initial DNS-SD interval
@@ -671,6 +698,12 @@ struct ComputeDiscovery::Impl
 ComputeDiscovery::ComputeDiscovery(DiscoveryOptions options) : impl_(std::make_unique<Impl>(std::move(options))) {}
 ComputeDiscovery::~ComputeDiscovery() = default;
 std::vector<DiscoveredCompute> ComputeDiscovery::services() const { return impl_->services(); }
+ComputeDiscovery::OmittedRoutes ComputeDiscovery::omitted_routes() const
+{
+    std::lock_guard lock(impl_->mutex);
+    auto const now = Clock::now();
+    return {now < impl_->omitted_brokers_until, now < impl_->omitted_workers_until};
+}
 AdvertisedPools ComputeDiscovery::pools() const
 {
     AdvertisedPools result;

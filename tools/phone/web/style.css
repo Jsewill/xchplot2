@@ -23,7 +23,7 @@ h1 { margin: 1.7rem 0 .5rem; letter-spacing: -.05em; line-height: 1.04; font-siz
 h2 { font-size: 1.1rem; margin: 0; }
 p { color: var(--light); margin: .35rem 0 1.15rem; }
 section, aside { background: #141f38; border: 1px solid var(--edge); padding: 1.1rem; border-radius: 1rem; }
-fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: .45rem; grid-template-columns: repeat(3,1fr); min-width: 0; }
+fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: .45rem; grid-auto-flow: column; grid-auto-columns: 1fr; min-width: 0; }
 legend { width: 100%; padding: 0 0 .7rem; font-weight: 700; }
 legend small { float: right; }
 label { position: relative; text-align: center; border: 1px solid var(--edge); padding: .58rem 0; border-radius: .65rem; }
@@ -58,5 +58,5 @@ summary { cursor: pointer; }
 #pair { display: inline-block; font-weight: 700; padding: .6rem 0; }
 #install { margin: .5rem 0 .75rem; }
 #install summary { color: var(--paper); font-size: .95rem; }
-footer, aside { margin-top: 1rem; }
+footer, section + aside, aside + section { margin-top: 1rem; }
 aside p { margin-bottom: .35rem; }

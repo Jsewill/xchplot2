@@ -50,7 +50,7 @@ inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int st
     // as 2^k. Tiny and Pinned also retain a fixed 24 MiB partition tile.
     std::uint64_t const fixed_mib =
         tier == StreamingTier::Tiny || tier == StreamingTier::Pinned ? 24 : 0;
-    int const section_bits = k < 28 ? 2 : k - 26;
+    constexpr int section_bits = plot_format::section_bits;
     auto const cap = match_phase_capacity(k, section_bits);
     auto const reference_mib = match_phase_capacity(28, 2) >> 20;
     // The column allocations leave no room for the counter or match

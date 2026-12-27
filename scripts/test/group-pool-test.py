@@ -54,7 +54,7 @@ def port():
 
 
 class Process:
-    def __init__(self, command, log, point=None, extra_env=None, *, separate_stdout=False):
+    def __init__(self, command, log, point=None, extra_env=None, *, separate_stdout=False, creationflags=0):
         self.log = log
         self.stream = log.open("w+")
         env = dict(os.environ)
@@ -67,10 +67,10 @@ class Process:
         if self.output:
             with self.output.open("w") as out:
                 self.process = subprocess.Popen([str(value) for value in command], stdout=out,
-                                                stderr=self.stream, env=env)
+                                                stderr=self.stream, env=env, creationflags=creationflags)
         else:
             self.process = subprocess.Popen([str(value) for value in command], stdout=self.stream,
-                                            stderr=subprocess.STDOUT, env=env)
+                                            stderr=subprocess.STDOUT, env=env, creationflags=creationflags)
         self.suspended = False
 
     def finish(self, code=0, timeout=180):

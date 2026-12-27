@@ -51,6 +51,41 @@ limit. Peak resident RAM was 2,790 MiB. The output needed about 956 MiB
 on a RAM filesystem. All ten files matched their reference digests, and
 the first member passed full proof checks. See [CPU memory allowances](../development/cpu-memory.md#how-much-memory-to-allow).
 
+### December 26 CPU memory reuse
+
+Reusing memory across passes reduced the number of pages Linux had to
+map during generation. Peak RAM stayed close to the earlier build.
+
+| Worker limit | Passes | Minor page faults before → after | Seconds per member before → after |
+|---|---:|---:|---:|
+| 3 GiB | 3 | 2.04 million → 1.05 million | 31.07 → 29.90 |
+| 3,456 MiB | 2 | 1.65 million → 1.01 million | 20.74 → 20.61 |
+
+Each value averages four runs per build on a shared Core Ultra 7 270K
+Plus with eight threads. Each fresh `batch` process wrote one k28
+strength-2 member to RAM. Every file matched the pinned digest. Minor
+faults require no disk read. The timing advantage reversed in one of
+the two comparisons at each limit, so allow for other workloads when
+estimating how long a job will take.
+
+### December 26 automatic CPU worker count
+
+With 6,912 MiB for two k28 strength-2 members, one worker had enough
+RAM to generate each member in one pass. Forcing two workers split
+the same RAM and required two passes per member.
+
+| `--cpu-workers` | Workers × threads | Seconds per member |
+|---|---:|---:|
+| `auto` | 1 × 8 | 8.09 |
+| `2` | 2 × 4 | 14.89 |
+
+Both settings used the same build on a shared Core Ultra 7 270K Plus.
+Each average covers two `batch` runs on Linux with only the CPU selected.
+Times include startup and writing both files to RAM. All files matched
+the previous build's output. The previous build also chose one worker
+for this batch. Leave the [worker count](../hardware.md#cpu-worker-count-and-numa)
+on `auto` unless you've measured a faster choice for your workload.
+
 ### December 20 CPU plotting under 3 GiB
 
 For a CPU compute worker that cannot fit dense tables, replay trades

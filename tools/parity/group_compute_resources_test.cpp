@@ -173,6 +173,16 @@ int main() try
     rejects([&] { (void)apply_resource_settings(discovered, settings); });
     auto unbound_local_request = gpu_request; unbound_local_request.compute_enabled = false;
     rejects([&] { Stage stage; bind_native_stage(gpu_profile, unbound_local_request, 0, stage, true, false); });
+    rejects([&] { Stage stage; bind_native_stage(gpu_profile, unbound_local_request, 0, stage, false, false); });
+    auto confirmation = unbound_local_request;
+    confirmation.compute_session_ram_bytes = confirmation.compute_codec_ram_bytes = 0;
+    confirmation.supervision_only = true;
+    Stage terminal; terminal.name = "saved-gpu-handoff";
+    bind_native_stage(gpu_profile, confirmation, 0, terminal, false, false);
+    check(!terminal.supervision.empty() && !terminal.new_farming.empty() && !terminal.proof_reserve.empty() &&
+        terminal.construction.empty() && terminal.verification.empty(), "GPU handoff lost its reviewed farming reservations");
+    rejects([&] { Stage stage; bind_native_stage(gpu_profile, confirmation, 0, stage, true, false); });
+    rejects([&] { Stage stage; bind_native_stage(gpu_profile, confirmation, 0, stage, false, true); });
     auto gpu_task = task; gpu_task.task.kind = pool::Kind::GenerateGpu; gpu_task.task.resources.gpu_bytes = 100;
     gpu_task.worker.capacity.gpu_bytes = gpu_task.worker.active.gpu_bytes = 100;
     gpu_task.worker.hardware.partition.gpu_bytes = 100; gpu_task.worker.hardware.gpu_identity = "pci:0000:01:00.0";

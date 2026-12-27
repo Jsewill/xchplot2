@@ -14,6 +14,22 @@ import tempfile
 import zipfile
 
 
+# Canonical PoS2 1.0 single-member .gplot. The CPU and GPU writers share
+# code, so comparing them to each other alone can miss a format change.
+# Use the synthetic group, index, collection, strength and memo in CONTRIBUTING.
+PLOT_BASELINES = {
+    18: "5451f4350f9020b2e09dc4120c2b612e042162c94a50a216038c1817a89c3caa",
+    22: "af298204d5faa2f7db9b3c831f7940c0cd9d47c0de4550219df4688dd7980b11",
+    28: "b9f895c47bd29855f47ec5d6668dfa035f5eefbb138fbe06cc089c86a42a1336",
+}
+
+
+def check_plot_baseline(k, digest):
+    if digest != PLOT_BASELINES[k]:
+        raise RuntimeError(f"k{k} CPU reference differs from the pinned PoS2 1.0 plot. "
+                           f"Expected SHA256 {PLOT_BASELINES[k]}, got {digest}")
+
+
 def archive_runtime(source, binary):
     variable = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
     runtime = str(binary.parent if os.name == "nt" else binary.parent.parent / "lib")
@@ -333,6 +349,7 @@ def main():
                         "-o", work, "-N", "reference.gplot", "--config", os.devnull],
                        check=True, timeout=180)
         reference = (work / "reference.gplot").read_bytes()
+        check_plot_baseline(18, hashlib.sha256(reference).hexdigest())
         assert (work / "cpu.gplot").read_bytes() == reference, "CPU batch differs from single plot"
         if args.backend == "sycl":
             manifest.write_text(f"18 2 0 0 gplot-v2 {group_id} {memo} . sycl.gplot\n")

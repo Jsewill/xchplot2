@@ -47,6 +47,9 @@ if [[ "$gpu" == nvidia && "$full_binary" == "$cargo_binary" ]]; then
         --target-dir "$PWD/build-native-install/cargo-target"
     rm -rf build-native-install/cargo-target
     "$prefix/bin/xchplot2-cuda" --version
+    for command in create firewall plotting join leave discover approve broker members service status; do
+        "$prefix/bin/xchplot2-cuda" compute "$command" --help | grep -E "^Usage: .*xchplot2-cuda'? compute $command "
+    done
     sha256sum --check <<< "$sycl_hash"
     cargo uninstall --root "$prefix" xchplot2-cuda
     test ! -e "$prefix/bin/xchplot2-cuda"

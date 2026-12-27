@@ -4,10 +4,10 @@ const element = id => document.getElementById(id);
 const size = () => Number(document.querySelector("input:checked").value);
 const seconds = ms => (ms / 1000).toFixed(2) + " s";
 function guidance(k) {
-    return k === 18 ? "Keep this tab open and the screen on. Use the same Wi-Fi as your computer." :
-        "This can take several minutes. Keep the screen on and this tab open. Stop if the phone gets hot.";
+    return k === 18 ? "Keep this tab visible and the screen on. Use the same Wi-Fi as your computer." :
+        "This can take several minutes. Keep the screen on and this tab visible. Stop if the phone gets hot.";
 }
-let jobs, current;
+let jobs, checkTimeout, current;
 
 function message(text, failed = false) {
     element("message").textContent = text;
@@ -50,7 +50,7 @@ async function verify(run, {file, elapsed}) {
     run.checking = true;
     run.uploadDeadline = setTimeout(() => {
         if (current === run) stop("The computer took too long to reply. Check its test window and your Wi-Fi.", true);
-    }, 120000);
+    }, checkTimeout);
     try {
         const response = await fetch("verify/" + run.k, {
             method: "POST", signal: run.upload.signal, body: file,
@@ -93,7 +93,7 @@ function start() {
         const elapsed = performance.now() - run.start;
         element("clock").textContent = Math.floor(elapsed / 1000) + " s";
         // Leave time for devices running WebAssembly in an interpreter. Once
-        // the file is ready, give the desktop a separate transfer deadline.
+        // the file is ready, allow time for both upload and proof verification.
         if (run.checking) return;
         const minutes = {18: 3, 20: 8, 22: 15}[run.k];
         if (elapsed >= minutes * 60000) {
@@ -105,7 +105,7 @@ function start() {
     }
     try {
         run.worker = new Worker("worker.js");
-        run.worker.onerror = failed;
+        run.worker.onerror = run.worker.onmessageerror = failed;
         run.worker.onmessage = ({data}) => {
             if (current !== run) return;
             if (data.failed) failed();
@@ -118,16 +118,34 @@ function start() {
     }
 }
 
-function pairing({android, apk}) {
-    if (!android.broker || !/Android/i.test(navigator.userAgentData?.platform || navigator.userAgent)) return;
+function pairing({android, apk, jobs}) {
+    if ((!android.broker && !apk) || !/Android/i.test(navigator.userAgentData?.platform || navigator.userAgent)) return;
     element("pool").hidden = false;
-    element("pairing").textContent = android.managed ?
+    element("install").hidden = !apk;
+    if (!android.broker) {
+        element("pool-title").textContent = "Android test app";
+        element("pairing").textContent = android.note;
+        element("pair").hidden = true;
+        return;
+    }
+    if (android.forwarding) {
+        element("pool-title").textContent = "Local Android test only";
+        if (!jobs[18]) {
+            element("heading").textContent = "Connect with port forwarding.";
+            element("intro").textContent = "Browser practice is unavailable. Check the computer's terminal for details.";
+        }
+    } else if (!android.managed) {
+        // A link for a running pool should open on the pairing action.
+        element("practice").before(element("pool"));
+        element("heading").textContent = "Pair with your pool.";
+        element("intro").textContent = "Check the pool address below. You choose when this phone starts lending.";
+    }
+    element("pairing").textContent = android.forwarding || (android.managed ?
         "In the Android app, tap Pair phone. Match the request on your computer before approving it." :
-        "Tap Pair phone in the app and ask the pool owner to approve your request.";
+        "Tap Pair phone in the app and ask the pool owner to approve your request.");
     element("pair").href = "xchplot2://pair/" + android.broker +
         (android.identity ? "?pool=" + android.identity : "");
     element("broker").textContent = android.broker + (android.pool ? " · Pool " + android.pool : "");
-    element("install").hidden = !apk;
 }
 
 element("sizes").onchange = choose;
@@ -145,15 +163,28 @@ async function connect() {
         const response = await fetch("jobs");
         if (!response.ok) throw new Error();
         const setup = await response.json();
-        jobs = setup.jobs;
         pairing(setup);
-        for (const input of document.querySelectorAll("#sizes input")) {
-            if (!jobs[input.value]) input.closest("label").hidden = true;
+        if (!setup.jobs[18]) {
+            element("practice").hidden = true;
+            if (element("pool").hidden) {
+                element("heading").textContent = "Practice is unavailable.";
+                element("intro").textContent = "The computer couldn’t prepare a test file. Check its terminal for the reason, restart the phone session and scan the new code.";
+            }
+            return;
         }
         if (!window.Worker || !window.WebAssembly) {
             message("Open this link in an updated browser with WebAssembly enabled.", true);
             return;
         }
+        jobs = setup.jobs;
+        checkTimeout = setup.check_timeout_ms;
+        const inputs = document.querySelectorAll("#sizes input");
+        for (const input of inputs) {
+            input.disabled = !jobs[input.value];
+            input.closest("label").hidden = input.disabled;
+        }
+        if (!jobs[size()]) inputs[0].checked = true;
+        element("options").hidden = Object.keys(jobs).length < 2;
         element("start").disabled = false;
         element("sizes").disabled = false;
         choose();

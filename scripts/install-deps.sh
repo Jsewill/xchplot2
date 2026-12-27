@@ -156,14 +156,42 @@ if [[ -n "$CUDA_ROOT_HINT" && "$GPU" != nvidia ]]; then
 fi
 
 find_cuda_toolkit() {
-    local cand
+    local phase=$1 cand version banner old=""
     for cand in "$CUDA_ROOT_HINT" "${CUDAToolkit_ROOT:-}" "${CUDA_PATH:-}" "${CUDA_HOME:-}" \
                 /opt/cuda /usr/local/cuda /usr/local/cuda-*; do
         if [[ -n "$cand" && -x "$cand/bin/nvcc" ]]; then
+            if ! banner=$("$cand/bin/nvcc" --version 2>/dev/null); then
+                if [[ -n "$CUDA_ROOT_HINT" ]]; then
+                    echo "[install-deps] Cannot run $cand/bin/nvcc --version. Check the toolkit or choose another --cuda-root DIR." >&2
+                    return 1
+                fi
+                continue
+            fi
+            version=$(sed -n 's/.*release \([0-9]*\).*/\1/p' <<< "$banner")
+            if [[ -n "$version" && "$version" -lt 12 ]]; then
+                old="$cand"
+                if [[ -n "$CUDA_ROOT_HINT" ]]; then break; fi
+                continue
+            fi
             echo "$cand"
             return
         fi
     done
+    # An old automatic candidate leaves CUDA_ROOT empty so the package
+    # manager can upgrade it. An explicit --cuda-root must work as supplied.
+    if [[ -n "$old" && ( -n "$CUDA_ROOT_HINT" || "$phase" == postinstall ) ]]; then
+        echo "[install-deps] $old/bin/nvcc is too old. Install CUDA Toolkit 12 or newer, then pass --cuda-root DIR." >&2
+        return 1
+    fi
+}
+
+print_cuda_exports() {
+    # Keep Cargo's compiler lookup and CMake's toolkit lookup together.
+    # shellcheck disable=SC2016
+    printf '    export CUDAToolkit_ROOT=%q\n    export CUDA_PATH="$CUDAToolkit_ROOT"\n    export PATH="$CUDAToolkit_ROOT/bin:$PATH"\n' "$CUDA_ROOT"
+    if [[ -n "${CUDACXX:-}" ]]; then
+        echo '  CUDACXX takes precedence. To select this toolkit automatically, unset CUDACXX.'
+    fi
 }
 
 cuda_repo_arch() {
@@ -185,7 +213,7 @@ if [[ "$GPU" == nvidia ]]; then
         echo "--cuda-root needs a toolkit containing bin/nvcc: $CUDA_ROOT_HINT" >&2
         exit 1
     fi
-    CUDA_ROOT=$(find_cuda_toolkit)
+    CUDA_ROOT=$(find_cuda_toolkit preinstall)
 fi
 
 # Automatic setup includes the detected Intel GPU too. An explicit --gpu
@@ -564,9 +592,9 @@ fi
 # ── Put nvcc on PATH ────────────────────────────────────────────────────────
 # Use this toolkit for the current build only. It may be a private installation.
 if [[ "$GPU" == "nvidia" ]]; then
-    CUDA_ROOT=$(find_cuda_toolkit)
+    CUDA_ROOT=$(find_cuda_toolkit postinstall)
     if [[ -n "$CUDA_ROOT" ]]; then
-        export CUDA_PATH="$CUDA_ROOT"
+        export CUDAToolkit_ROOT="$CUDA_ROOT" CUDA_PATH="$CUDA_ROOT"
         export PATH="$CUDA_ROOT/bin:$PATH"
         # `|| true`: set -o pipefail would abort the script if a broken nvcc
         # exits nonzero here, and a missing version string is not fatal.
@@ -574,8 +602,7 @@ if [[ "$GPU" == "nvidia" ]]; then
                        | sed -n 's/.*release \([0-9.]*\).*/\1/p' || true)
         echo "[install-deps] nvcc ${nvcc_release:-?} at $CUDA_ROOT/bin/nvcc"
         echo "[install-deps] To use this toolkit in your own shell, run"
-        # shellcheck disable=SC2016
-        printf '    export CUDA_PATH=%q\n    export PATH=%q/bin:$PATH\n' "$CUDA_ROOT" "$CUDA_ROOT"
+        print_cuda_exports
     else
         echo "[install-deps] WARNING: packages installed but no nvcc under /opt/cuda" >&2
         echo "[install-deps] or /usr/local/cuda* — the CUDA build will not work." >&2
@@ -599,7 +626,8 @@ if [[ $SKIP_ACPP -eq 1 ]]; then
     echo "[install-deps] Skipping AdaptiveCpp build per --no-acpp."
     echo "[install-deps] A SYCL build will fetch AdaptiveCpp on first use."
     if [[ "$GPU" == nvidia ]]; then
-        echo "[install-deps] For native CUDA without AdaptiveCpp, run cargo install --path backends/cuda --locked."
+        echo "[install-deps] Retry your original Cargo command. From the xchplot2 checkout root, install native CUDA with"
+        echo "    cargo install --path backends/cuda --locked"
     fi
     exit 0
 fi
@@ -843,12 +871,12 @@ fi
 echo
 echo "[install-deps] Done."
 echo "  AdaptiveCpp: $ACPP_PREFIX"
-echo "  Build xchplot2:"
+echo "  Set the following variables in your shell"
 # shellcheck disable=SC2016  # print shell commands for the invoking user
 printf '    export CMAKE_PREFIX_PATH=%q:$CMAKE_PREFIX_PATH\n' "$ACPP_PREFIX"
 if [[ -n "${CUDA_ROOT:-}" ]]; then
-    # shellcheck disable=SC2016
-    printf '    export PATH=%q:$PATH        # nvcc (new login shells get this on their own)\n' "$CUDA_ROOT/bin"
+    print_cuda_exports
 fi
+echo "  Retry your original Cargo command, or build from the xchplot2 checkout root"
 echo "    cargo install --path . --locked         # or:"
 echo "    cmake -B build -S . && cmake --build build -j"

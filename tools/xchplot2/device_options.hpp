@@ -11,6 +11,12 @@
 #include <string_view>
 
 namespace pos2gpu {
+#ifdef XCHPLOT2_NATIVE_CUDA
+inline constexpr char gpu_build[] = "cuda";
+#else
+inline constexpr char gpu_build[] = "sycl";
+#endif
+
 inline std::string gpu_tier_help(std::string_view names = group_grow::gpu_tier_names)
 {
     std::string result(names);

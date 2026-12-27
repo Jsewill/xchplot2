@@ -3,7 +3,9 @@ if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     message(FATAL_ERROR "The native CUDA build requires Linux or Windows. Use -DXCHPLOT2_BACKEND=sycl on macOS.")
 endif()
 set(XCHPLOT2_BUILD_CUDA ON)
-include(backends/cuda/CudaArchitectures.cmake)
+include(cmake/TargetSelection.cmake)
+include(cmake/CudaArchitectures.cmake)
+xchplot2_select_cuda_host_compiler()
 enable_language(CUDA)
 
 if(MSVC)
@@ -181,6 +183,7 @@ add_library(pos2_gpu_host STATIC
     src/host/PlotFileWriterParallel.cpp
     backends/cuda/src/host/BatchPlotter.cpp
     src/host/BatchManifest.cpp
+    src/host/BatchScheduler.cpp
     src/host/CpuPlotter.cpp
     src/host/NumaTopology.cpp
     src/host/Cancel.cpp

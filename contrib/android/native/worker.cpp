@@ -3,9 +3,9 @@
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputePool.hpp"
 #include "host/ComputeWorker.hpp"
+#include "host/NumaTopology.hpp"
 
 #include <jni.h>
-#include <sched.h>
 #include <sys/auxv.h>
 #ifdef __aarch64__
 #include <asm/hwcap.h>
@@ -67,9 +67,7 @@ unsigned usable_cpus()
     if (!__get_cpuid(1, &a, &b, &c, &d) || (c & required) != required)
 #endif
         return 0;
-    cpu_set_t mask;
-    if (!sched_getaffinity(0, sizeof(mask), &mask)) return CPU_COUNT(&mask);
-    return std::max(1u, std::thread::hardware_concurrency());
+    return pos2gpu::available_cpu_threads();
 }
 
 // The forecast and actual service must reserve identical channel, transport,
@@ -116,9 +114,8 @@ std::string worker_label(pool::PoolIdentity const& member)
 
 extern "C" JNIEXPORT jint JNICALL
 Java_org_xchplot2_switchboard_Worker_usableCpus(JNIEnv*, jclass)
-{
-    return jint(usable_cpus());
-}
+try { return jint(usable_cpus()); }
+catch (std::exception const&) { return -1; }
 
 extern "C" JNIEXPORT jobject JNICALL
 Java_org_xchplot2_switchboard_Worker_forecast(JNIEnv* env, jclass, jstring address, jint threads, jint budgetMiB)

@@ -58,12 +58,12 @@ void help(std::string_view command, bool all)
 #ifdef XCHPLOT2_GROUP_COMMANDS
     if (command == "leave")
     {
-        std::cout << "Usage: xchplot2 compute leave [--pool ID] [--directory DIR]\n"
+        std::cout << "Usage: " << pos2gpu::shell_program() << " compute leave [--pool ID] [--directory DIR]\n"
             "Stop lending to the selected pool. Finish accepted tasks and disable the background worker.\n"
             "Pool credentials and plotting subscriptions are kept for future use.\n" << pos2gpu::compute_output_help;
         return;
     }
-    std::cout << "Usage: xchplot2 compute join [INVITATION] [OPTIONS]\n"
+    std::cout << "Usage: " << pos2gpu::shell_program() << " compute join [INVITATION] [OPTIONS]\n"
         "With no arguments, lend to the saved worker pool or discover a pool on the LAN.\n"
         "If several pools are available, choose one in the terminal or supply --pool ID.\n"
         "Lending runs in the foreground. Ctrl-C stops it after accepted work finishes.\n"
@@ -265,9 +265,12 @@ void prepare_worker(WorkerOptions& options, pool::ComputeDefaults const* machine
         throw std::runtime_error("PCI device selection requires a GPU-enabled build");
 #endif
     }
-    if (options.brokers_set) group_grow::default_worker_resources(config);
+    if (options.brokers_set)
+    {
+        group_grow::default_worker_resources(config);
+        group_grow::validate_worker_config(config);
+    }
     else group_grow::fit_worker_broker_budget(config);
-    group_grow::validate_worker_config(config);
 }
 
 void show_worker_progress(group_grow::WorkerProgress& previous, group_grow::WorkerProgress const& current, bool verbose)
@@ -301,8 +304,8 @@ void show_worker_progress(group_grow::WorkerProgress& previous, group_grow::Work
 std::string worker_observer_command(std::string_view program, pool::PoolIdentity const* primary,
     pool::Endpoint const* endpoint, pool::TlsOptions const& tls)
 {
-    auto command = pos2gpu::shell_program(program) + " compute status --tui";
-    if (primary && primary->directory != pool::pool_directory())
+    auto command = pos2gpu::shell_program(program) + " compute status --tui" + pos2gpu::compute_no_config;
+    if (primary)
         command += " --directory " + pos2gpu::shell_path(fs::absolute(primary->directory));
     if (endpoint) command += " --worker " + pos2gpu::shell_argument(pool::endpoint_text(*endpoint));
     if (!primary)
@@ -314,9 +317,19 @@ std::string worker_observer_command(std::string_view program, pool::PoolIdentity
     }
     return command;
 }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+void worker_route_help(std::string_view program, pool::PoolIdentity const& primary, pool::PoolIdentity const& member)
+{
+    std::cerr << "LAN discovery is off and no broker address is saved. To register this worker, replace HOST:PORT "
+        "with the broker address and port.\n  " << pos2gpu::shell_program(program) << " compute join"
+        << (primary.defaults.worker_lifetime == pool::WorkerLifetime::Foreground ? "" : " --background")
+        << " --pool " << member.pool_id << " --broker HOST:PORT" << pos2gpu::compute_profile_options(primary.directory) << '\n';
+}
+#endif
 int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     pool::PoolIdentity const* primary = nullptr, pool::PoolIdentity const* identity = nullptr,
-    std::function<void()> const& ready = {}, WorkerDashboard* dashboard = nullptr, std::string_view program = "xchplot2")
+    std::function<void()> const& ready = {}, WorkerDashboard* dashboard = nullptr,
+    std::string_view program = pos2gpu::plot_runtime_options().program)
 {
     if (dashboard && (!dashboard->terminal.can_display() || (dashboard->terminal.active() && !dashboard->terminal.interactive()))) dashboard = nullptr;
     auto& config = options.config;
@@ -333,9 +346,10 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
         config.discover_brokers = [discovery] { return discovery->brokers(); };
         if (discovery->status() != "LAN discovery active") std::cerr << discovery->status() << '\n';
     }
-    if (identity && !discover && config.brokers.empty() && !output.quiet)
-        std::cerr << "LAN discovery is off. Configure a direct broker route to register this worker.\n";
-#ifndef XCHPLOT2_GROUP_COMMANDS
+    bool const needs_route = identity && !discover && config.brokers.empty();
+#ifdef XCHPLOT2_GROUP_COMMANDS
+    if (needs_route && !output.quiet) worker_route_help(program, *primary, *identity);
+#else
     std::signal(SIGINT, stop); std::signal(SIGTERM, stop);
 #endif
     // A profile can offer this machine to one pool at a time, including after switching enrollments.
@@ -375,7 +389,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     catch (std::exception const& error)
     {
         std::cerr << "Could not save the worker's dashboard address: " << error.what()
-            << ". Use compute status --worker " << pool::endpoint_text(local_endpoint) << " --tui.\n";
+            << ". Open the dashboard with\n  " << worker_observer_command(program, primary, &local_endpoint, direct_tls) << '\n';
     }
     if (identity && discover)
     {
@@ -384,7 +398,8 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
     }
     if (ready) ready();
     if (!output.quiet) std::cout << "Worker listening on port " << worker.endpoint().port << ": "
-        << capacity.cpu_threads << " CPU threads, " << capacity.host_bytes / (uint64_t(1) << 20)
+        << capacity.cpu_threads << (capacity.cpu_threads == 1 ? " CPU thread, " : " CPU threads, ")
+        << capacity.host_bytes / (uint64_t(1) << 20)
         << " MiB host RAM, " << capacity.gpu_bytes / (uint64_t(1) << 20) << " MiB GPU RAM"
         << (initial.local_gpu.empty() ? "" : " on " + group_grow::DashboardTerminal::label(initial.local_gpu)) << ".\n" << std::flush;
     uint64_t healthy = UINT64_MAX;
@@ -444,7 +459,7 @@ int offer_worker(WorkerOptions options, ComputeOutputOptions const& output,
                     if (output.details() || status.accepted_tasks || progress.failed_tasks || !progress.sent_bytes)
                         std::cout << "If the broker should still be running, check its address, network and firewall settings.\n";
                 }
-                else if (!healthy)
+                else if (!healthy && !needs_route)
                     std::cout << "Waiting for an authenticated broker connection. Check broker availability, network and firewall settings.\n";
                 if (healthy)
                 {
@@ -495,7 +510,7 @@ struct JoinOptions
 {
     fs::path directory = pool::pool_directory(), invitation;
     std::string selector, name;
-    std::string_view program = "xchplot2";
+    std::string_view program = pos2gpu::plot_runtime_options().program;
     bool background = false;
     DashboardStart tui = DashboardStart::on_request;
     group_grow::DashboardAppearanceOptions appearance;
@@ -597,7 +612,9 @@ int leave_pool(JoinOptions const& options)
     if (!options.output.quiet) std::cout << "Leaving pool " << selected << ". Finishing accepted tasks.\n" << std::flush;
     auto running = pool::lock_running_worker(*primary, true);
     int const result = pos2gpu::manage_compute_service(options.directory, "worker", "remove", options.output);
-    if (result) std::cerr << "Automatic lending is disabled. Retry compute leave to remove the worker service.\n";
+    if (result) std::cerr << "Automatic lending is disabled. To remove the worker service, retry with "
+        << pos2gpu::shell_program(options.program) << " compute leave --pool " << selected
+        << pos2gpu::compute_profile_options(options.directory) << '\n';
     else if (!options.output.quiet) std::cout << "Stopped lending. Pool credentials are saved.\n";
     return result;
 }
@@ -743,8 +760,8 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
         {
             running.reset();
             if (pos2gpu::manage_compute_service(options.directory, "worker", "install", options.output))
-                std::cerr << "Previous worker settings restored. Resume lending with xchplot2 compute service start --directory "
-                    << pos2gpu::compute_shell_path(options.directory) << '\n';
+                std::cerr << "Previous worker settings restored. Resume lending with " << pos2gpu::shell_program(options.program)
+                    << " compute service start --role worker" << pos2gpu::compute_profile_options(options.directory) << '\n';
         }
     };
     try
@@ -782,9 +799,16 @@ int join_pool(JoinOptions options, bool restore_service_options = false)
                 restore();
                 std::cerr << "Retry the same compute join --background command after correcting the startup error.\n";
             }
-            else if (result) std::cerr << "Worker settings are saved. Retry with xchplot2 compute join --background --directory "
-                << pos2gpu::compute_shell_path(options.directory) << '\n';
-            else if (!options.output.quiet) std::cout << "Background worker configured for pool " << member.pool_id << ". Use compute status to check registration.\n";
+            else if (result) std::cerr << "Worker settings are saved. Retry with " << pos2gpu::shell_program(options.program)
+                << " compute join --background" << pos2gpu::compute_profile_options(options.directory) << '\n';
+            else if (!options.output.quiet)
+            {
+                std::cout << "Background worker configured for pool " << member.pool_id << ".\n";
+                if (!launch.config.discover_brokers && launch.config.brokers.empty())
+                    worker_route_help(options.program, *primary, member);
+                else std::cout << "Check registration with\n  " << pos2gpu::shell_program(options.program)
+                    << " compute status --verbose" << pos2gpu::compute_profile_options(options.directory) << '\n';
+            }
             return result;
         }
         if (!departed) command.reset();

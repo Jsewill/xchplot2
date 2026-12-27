@@ -9,9 +9,12 @@
 // CPU-side test; no GPU required.
 
 #include "host/PlotFileWriterParallel.hpp"
+#include "host/BatchBackend.hpp"
+#include "host/BatchGpuSelection.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/Cancel.hpp"
 #include "host/CpuPlotMemory.hpp"
+#include "host/BatchProgress.hpp"
 #include "host/GroupFile.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include "host/SortedBin.hpp"
@@ -39,6 +42,46 @@
 #include <vector>
 
 namespace {
+
+bool standby_after_loss()
+{
+    using namespace pos2gpu;
+    BatchOptions opts;
+    opts.use_all_devices = true;
+    BatchResult prior;
+    BatchGpuSelection selection{prior.lost_gpu_devices};
+    auto ids = batch_gpu_candidates(opts, selection, [] { return std::vector<int>{0, 1, 2}; });
+    std::vector<std::string> dropped;
+    auto kept = usable_batch_devices(opts, ids, [](int id, StreamingTier) {
+        if (id == 0) {
+#ifdef XCHPLOT2_NATIVE_CUDA
+            // Ordinary failures must not be classified by their message.
+            throw std::runtime_error("cudaErrorLaunchFailure");
+#else
+            record_async_error("ZE_RESULT_ERROR_DEVICE_LOST");
+            check_gpu_output();
+#endif
+        }
+        return std::pair<size_t, size_t>{id == 1 ? 0 : SIZE_MAX, 1};
+    }, &dropped, &selection.lost);
+    if (kept != std::vector<int>{2} || dropped.size() != 2) return false;
+#ifdef XCHPLOT2_NATIVE_CUDA
+    if (!selection.lost.empty()) return false;
+    selection.lost.insert(0);
+#endif
+    ids = batch_gpu_candidates(opts, selection, [] { return std::vector<int>{}; });
+    if (ids != std::vector<int>{1, 2}) return false;
+
+    ScopedAsyncErrors original(std::make_shared<AsyncErrorLog>());
+    record_async_error("ZE_RESULT_ERROR_DEVICE_LOST");
+    auto const retried = run_single_batch_worker(2, prior, [] {
+        check_gpu_output();
+        BatchResult result;
+        result.plots_written = 1;
+        return result;
+    });
+    return retried.plots_written == 1 && !async_device_loss().empty();
+}
 
 std::array<uint8_t, 32> derive_group_id(uint32_t seed)
 {
@@ -175,6 +218,18 @@ bool group_delta_boundaries(std::filesystem::path const& dir, pos2gpu::BatchEntr
     }
     pos2gpu::write_plot_file_parallel(path, fragments, entry);
     if (pos2gpu::read_plot_file_fragments(path) != fragments) return false;
+
+    // Zero is a valid first delta in every chunk. Later copies of the
+    // same fragment, including at a task boundary, must collapse.
+    std::vector<uint64_t> repeated;
+    for (auto const value : fragments) {
+        auto const start = value / chunk_range * chunk_range;
+        if (repeated.empty() || repeated.back() < start) repeated.insert(repeated.end(), 2, start);
+        repeated.insert(repeated.end(), 2, value);
+    }
+    pos2gpu::write_plot_file_parallel(path, repeated, entry, 3);
+    repeated.erase(std::unique(repeated.begin(), repeated.end()), repeated.end());
+    if (pos2gpu::read_plot_file_fragments(path) != repeated) return false;
 
     ++fragments.front(); // The first field now needs 65 bits.
     try { pos2gpu::write_plot_file_parallel(path, fragments, entry); }
@@ -323,6 +378,165 @@ bool raw_windows(std::filesystem::path const& dir, pos2gpu::BatchEntry entry)
     return true;
 }
 
+bool tail_guard_handoff()
+{
+    // The first GPU withdraws while its writer is still draining. Its peer
+    // then publishes slowly enough to reverse their ranks.
+    using namespace std::chrono;
+    pos2gpu::BatchProgress live(2, 5, {});
+    auto& first = live.workers[0];
+    auto& second = live.workers[1];
+    first.written = 2;
+    first.first_done = 1;
+    first.last_done = 6;
+    second.written = 2;
+    second.first_done = 1;
+    second.last_done = 2;
+    auto const start = steady_clock::now() - seconds(30);
+    std::atomic<size_t> next{4};
+    if (!tail_guard_should_retire(live, 0, next, 5, start, nullptr)) return false;
+    second.last_done = 20;
+    return !tail_guard_should_retire(live, 1, next, 5, start, nullptr) && second.available;
+}
+
+bool cpu_memory_handoff()
+{
+    using namespace std::chrono;
+    using namespace pos2gpu;
+    auto const bytes = cpu::worker_peak(18, 1);
+    cpu::BatchWorker const worker{0, 1, {}, bytes};
+    CpuMemoryGate gate(18, 2, 0, bytes, bytes, {}, [] { return 1u; }, 1, [=] { return 2 * bytes; });
+    BatchProgress live(2, 20, {});
+    auto& gpu = live.workers[0];
+    auto& cpu = live.workers[1];
+    gpu.written = cpu.written = 2;
+    gpu.first_done = cpu.first_done = 1;
+    gpu.last_done = 6;
+    cpu.last_done = 2;
+    auto const start = steady_clock::now() - seconds(30);
+    std::atomic<size_t> next{4};
+    auto const deadline = steady_clock::now() + seconds(5);
+    auto waiting = std::async(std::launch::async, [&] {
+        return gate.acquire(worker, "", true, [&] { return steady_clock::now() < deadline; }, &cpu.available);
+    });
+    while (cpu.available && steady_clock::now() < deadline) std::this_thread::sleep_for(milliseconds(1));
+    // A quick but unfunded CPU must not make the only GPU stand down.
+    next = 19;
+    bool const covered = !cpu.available && !tail_guard_should_retire(live, 0, next, 20, start, nullptr);
+    // The other worker now has the faster measured rate. On wake, leave
+    // the final row to it and return the unused CPU reservation.
+    gpu.last_done = 2;
+    cpu.last_done = 6;
+    gate.retire_gpu();
+    {
+        auto const grant = waiting.get();
+        CpuMemoryLease hold(&gate, worker, grant);
+        if (!covered || grant.second != bytes || resume_cpu_claim(live, 1, next, 20, start, nullptr) ||
+            cpu.available || !gpu.available || next != 19) return false;
+    }
+    auto const grant = gate.acquire(worker, "", true, [] { return false; });
+    CpuMemoryLease hold(&gate, worker, grant);
+    return grant.second == bytes && resume_cpu_claim(live, 1, next, 40, start, nullptr) && cpu.available;
+}
+
+bool publication_retry(pos2gpu::BatchEntry entry)
+{
+    namespace io = group_grow::file_io;
+    entry.out_name = "handoff.gplot";
+    entry.group_id = derive_group_id(271);
+    entry.plot_id = pos2gpu::plot_id_for_group(entry.group_id, entry.plot_index, entry.collection);
+    auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
+    pos2gpu::BatchOptions options;
+    options.devices_specified = options.use_all_cpu_nodes = true;
+    options.cpu_workers = 1;
+    options.has_max_host_ram = true;
+    options.max_host_ram = 512ull << 20;
+    options.quiet = options.skip_existing = options.continue_on_error = options.measure_stages = true;
+    options.progress = true;
+    std::string summary;
+    options.display_progress = [&](group_grow::DashboardFrame frame) {
+        summary = std::move(frame.summary);
+        return true;
+    };
+
+    // A failed handoff is one failed row, even if its output is already
+    // durable. A retry must use that same file and repeat the handoff.
+    unsigned calls = 0;
+    bool in_flight = false;
+    options.on_plot_ready = [&](auto const&) {
+        in_flight = summary.find("1 in flight") != std::string::npos;
+        ++calls;
+        throw std::runtime_error("injected handoff failure");
+    };
+    auto fails_once = [&] {
+        summary.clear();
+        auto const result = pos2gpu::run_batch({entry}, options);
+        return result.plots_failed == 1 && !result.plots_written && !result.plots_skipped &&
+               !result.bytes_written && result.completion_seconds.empty() && result.stages.empty() &&
+               summary.find("1 failed") != std::string::npos &&
+               pos2gpu::plot_file_matches(path.string(), entry);
+    };
+    io::Stat original{}, kept{};
+    if (!fails_once() || !in_flight || calls != 1 || io::inspect_link(path, &original, io::FileUse::ordinary)) return false;
+    if (!fails_once() || in_flight || calls != 2) return false;
+    options.on_plot_ready = [](auto const&) {
+        pos2gpu::request_cancel();
+        pos2gpu::check_plot_cancelled();
+    };
+    // Cancelling the handoff leaves the file intact and the row pending.
+    auto const stopped = pos2gpu::run_batch({entry}, options);
+    bool const stopped_audit = pos2gpu::cancel_requested();
+    pos2gpu::reset_cancel_for_tests();
+    if (!stopped_audit || stopped.plots_failed || stopped.plots_skipped || stopped.plots_written)
+        return false;
+#ifdef XCHPLOT2_NATIVE_CUDA
+    // Reach the shard producer's cancellation path through a late skip,
+    // before it needs to allocate anything on a GPU.
+    size_t claimed = 0;
+    std::array<size_t, 1> const indices{0};
+    auto const interrupted = pos2gpu::run_batch_sharded({std::span(&entry, 1), indices}, options, {0, 1},
+        std::chrono::steady_clock::now(), 1, {}, claimed);
+    bool const cancelled = pos2gpu::cancel_requested();
+    pos2gpu::reset_cancel_for_tests();
+    if (!cancelled || claimed != 1 || interrupted.plots_failed || interrupted.plots_skipped || interrupted.plots_written)
+        return false;
+#endif
+    options.on_plot_ready = [&](auto const&) { ++calls; };
+    options.display_progress = [](group_grow::DashboardFrame) -> bool {
+        throw std::runtime_error("injected dashboard error");
+    };
+    auto const resumed = pos2gpu::run_batch({entry}, options);
+    if (calls != 3 || resumed.plots_skipped != 1 || resumed.plots_failed || resumed.plots_written ||
+        io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
+    // A cooperative writer can encounter the same file after the initial
+    // scan, while another row is in generation and a third still queued.
+    auto cooperative = options;
+    std::string queue;
+    cooperative.display_progress = [&](group_grow::DashboardFrame frame) {
+        summary = std::move(frame.summary);
+        for (auto& row : frame.rows[frame.decisions]) if (row.value == "Work queue") queue = std::move(row.detail);
+        return true;
+    };
+    pos2gpu::BatchResult late;
+    pos2gpu::BatchProgress live(1, 3, late);
+    auto const epoch = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    pos2gpu::live_claim(live, 0, epoch, cooperative, "[pipeline-plot]");
+    if (queue != "2 queued entries   1 already assigned") return false;
+    pos2gpu::live_claim(live, 0, epoch, cooperative, "[pipeline-plot]");
+    if (queue != "1 queued entry   2 already assigned") return false;
+    if (!pos2gpu::skip_batch_output(entry, 0, cooperative, late, live, epoch, "[pipeline-plot]") ||
+        calls != 4 || late.plots_skipped != 1 || late.plots_written || live.skipped != 1 ||
+        live.retired != 1 || live.workers.front().in_flight != 1 || summary.find("1 existing") == std::string::npos ||
+        queue != "1 queued entry   1 already assigned" ||
+        io::inspect_link(path, &kept, io::FileUse::ordinary) || !io::same_file(original, kept)) return false;
+    pos2gpu::live_fail(live, 0, "[pipeline-plot]", cooperative, epoch);
+    if (live.workers.front().in_flight || queue != "1 queued entry   0 already assigned") return false;
+    entry.out_name = "progress.gplot";
+    auto const fresh = pos2gpu::run_batch({entry}, options);
+    return calls == 5 && fresh.plots_written == 1 && !fresh.plots_skipped && !fresh.plots_failed &&
+           fresh.completion_seconds.size() == 1 && fresh.bytes_written;
+}
+
 bool file_safety(bool raw)
 {
     auto dir = std::filesystem::temp_directory_path();
@@ -436,6 +650,21 @@ bool file_safety(bool raw)
     });
     failed_gpu.join();
     if (!rejected_copy || std::filesystem::exists(path) || pos2gpu::plot_file_matches(path.string(), stale)) return false;
+#ifndef XCHPLOT2_NATIVE_CUDA
+    // A shared SYCL queue can report the loss after the input slot was
+    // returned. The final check must stop publication and retire the GPU.
+    {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        try {
+            pos2gpu::write_plot_file_parallel(path.string(), fragments, stale, 2, {}, {}, nullptr, [] {
+                pos2gpu::record_async_error("ZE_RESULT_ERROR_DEVICE_LOST");
+            });
+            return false;
+        } catch (pos2gpu::GpuOutputError const& e) {
+            if (!pos2gpu::batch_device_lost(e) || std::filesystem::exists(path)) return false;
+        }
+    }
+#endif
     auto expected = fragments;
     if (!raw) expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
     auto write = [&] { pos2gpu::write_plot_file_parallel(path.string(), fragments, entry); };
@@ -463,7 +692,15 @@ bool file_safety(bool raw)
             }
         } capture;
         pos2gpu::plot_runtime_options().phase_timing = raw;
-        std::async(std::launch::async, write).get();
+        std::async(std::launch::async, [&] {
+            auto buffer = fragments;
+            unsigned released = 0;
+            pos2gpu::write_plot_file_parallel(path.string(), buffer, entry, 0, {}, {}, nullptr, [&] {
+                std::vector<uint64_t>().swap(buffer);
+                ++released;
+            });
+            if (released != 1) throw std::runtime_error("writer did not release its input exactly once");
+        }).get();
         auto const report = capture.text.str();
         for (auto field : {"[phase-timing][writer] target=", " written_bytes=", " compression_ns=",
                            " write_ns=", " flush_ns=", " file_sync_ns=", " close_ns=", " publish_ns="}) {
@@ -533,13 +770,13 @@ bool file_safety(bool raw)
         if (pos2gpu::read_plot_file_fragments(path.string()) != expected) return false;
     }
     auto const verification = pos2gpu::verify_plot_file(path.string(), 100, true);
-    if (verification.proofs_found == 0 || verification.full_proofs_validated != verification.proofs_found) return false;
+    if (!verification.covers_group(true) || verification.members_sampled != 1) return false;
     if (!raw) {
         constexpr uint64_t memory_bytes = uint64_t(512) << 20;
         // k18 fits its validated index in 64 KiB beyond the fixed reader
         // reservation, below the old full expansion/re-encoding budget.
         pos2gpu::check_plot_file_structure_bounded(path.string(), (1 << 20) + (64 << 10));
-        auto const bounded = pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, memory_bytes);
+        auto const bounded = pos2gpu::verify_plot_file_bounded(path.string(), {100, 1}, memory_bytes, {}, 1);
         if (bounded.full_proofs_validated != 1 || !bounded.trials || bounded.trials > 100) return false;
         auto rejects = [](auto operation) {
             try { operation(); } catch (std::exception const&) { return true; }
@@ -603,6 +840,18 @@ bool file_safety(bool raw)
     { std::ofstream junk(path); junk << "pos2" << std::string(60, 'x'); }
     if (pos2gpu::plot_file_matches(path.string(), entry) || !refuses_replacement()) return false;
     if (!raw && !group_delta_boundaries(dir, entry)) return false;
+    if (!raw && !tail_guard_handoff()) {
+        std::cerr << "a retiring GPU left a pending row without a worker\n";
+        return false;
+    }
+    if (!raw && !cpu_memory_handoff()) {
+        std::cerr << "CPU memory waits stranded or delayed the final plot\n";
+        return false;
+    }
+    if (!raw && !publication_retry(entry)) {
+        std::cerr << "failed publication handoff was counted twice or replaced on retry\n";
+        return false;
+    }
     std::printf("  OK exclusive temp, concurrent writers, resume identity/bounds, and %zu full proofs\n",
                 verification.full_proofs_validated);
     return true;
@@ -612,6 +861,10 @@ bool file_safety(bool raw)
 
 int main()
 {
+    if (!standby_after_loss()) {
+        std::cerr << "GPU loss did not preserve a clean standby and temporary memory refusals\n";
+        return 1;
+    }
     bool all_ok = replay_merge();
     auto id = derive_group_id(123);
     try {

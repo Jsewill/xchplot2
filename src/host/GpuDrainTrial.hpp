@@ -2,6 +2,7 @@
 
 #include "host/HostRamPolicy.hpp"
 
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -17,6 +18,14 @@ struct GpuDrainTrial {
     bool resumed = false, work_started = false;
     int tier = -1;
 
+    // Setup can be retried only until a producer starts. A synchronous
+    // replay inherits the same next unclaimed row as a replacement ring.
+    size_t& begin_work()
+    {
+        work_started = true;
+        return local_index;
+    }
+
     // Called with the producer and writer stopped, before allocating another ring.
     void start_next_layout()
     {
@@ -28,6 +37,21 @@ struct GpuDrainTrial {
         destination.clear();
         resumed = true;
         work_started = false;
+    }
+
+    // A grant may no longer fit by the time both queues have drained. Try
+    // a clean layout once, before the new producer has claimed any rows.
+    template<class Start, class Stop>
+    void readmit(Start start, Stop stop)
+    {
+        start_next_layout();
+        try {
+            start();
+        } catch (std::exception const& error) {
+            if (work_started || stop(error)) throw;
+            start_next_layout();
+            start();
+        }
     }
 
     GpuDrainTiming const* sample_for(std::string const& directory, bool raw, int selected_tier) const

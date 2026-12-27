@@ -51,6 +51,13 @@ void memory_bound_tests()
     check(bound.capacity == 768 && bound.available == 768 - 512, "ancestor cgroup limits did not bound effective free memory");
     write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 64\nfile_writeback 32\nshmem 500\nunevictable 125\n");
     check(memory().available == 544 && memory(true, 300).available == 300, "clean cache credit escaped the cgroup or host bounds");
+    write(root / "child/memory.high", "640");
+    bound = memory();
+    check(bound.capacity == 768 && bound.available == 416 && bound.reclaim_limited && !memory(true, 300).reclaim_limited,
+        "throttling must respect clean cache and host headroom without changing physical capacity");
+    write(root / "child/memory.high", "1024");
+    check(memory().available == 544 && !memory().reclaim_limited, "a loose throttle boundary masked a hard cgroup limit");
+    write(root / "child/memory.high", "max");
     write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 1024\nfile_writeback 32\n");
     check(memory().available == 256, "dirty cache increased the memory offer");
     write(root / "child/memory.stat", "inactive_file 384\nfile_dirty 0\n");
@@ -58,6 +65,14 @@ void memory_bound_tests()
     write(root / "child" / "memory.max", "max");
     bound = memory();
     check(bound.capacity == 1024 && bound.available == 1024 - 256, "unlimited child hid an inherited cgroup limit");
+    write(root / "child/memory.high", "560");
+    bound = memory();
+    check(bound.capacity == 1024 && bound.available == 48 && bound.reclaim_limited,
+        "an unlimited hard cap hid an inherited throttle boundary");
+    write(root / "child/memory.high", "511");
+    check(!memory().available && memory().reclaim_limited, "charged memory above memory.high granted new work");
+    write(root / "child/memory.high", "max");
+    check(!memory().reclaim_limited && memory().available == 768, "unlimited throttle changed parent headroom");
     write(root / "memory.stat", "inactive_file 1024\nfile_dirty 0\nfile_writeback 0\n");
     check(memory().available == 1024, "cache credit exceeded charged memory");
     fs::remove(root / "memory.current");
@@ -71,14 +86,18 @@ void memory_bound_tests()
     write(root / "memory.use_hierarchy", "0");
     check(memory(false).available == 394, "local v1 charges used hierarchical cache statistics");
 
+    double allowance = 0;
     auto cpus = [&](unsigned inherited, bool unified = true) {
-        visit("cpu", unified, [&](auto const& path, bool current) { inherited = profile_detail::cgroup_cpu_lanes(path, current, inherited); });
+        allowance = inherited;
+        visit("cpu", unified, [&](auto const& path, bool current) {
+            inherited = profile_detail::cgroup_cpu_lanes(path, current, inherited, &allowance);
+        });
         return inherited;
     };
     write(root / "cpu.max", "250000 100000"); write(root / "child/cpu.max", "max 100000");
-    check(cpus(24) == 2 && cpus(1) == 1, "CPU bandwidth must bound the inherited affinity");
+    check(cpus(24) == 2 && allowance == 2.5 && cpus(1) == 1 && allowance == 1, "CPU bandwidth must bound the inherited affinity");
     write(root / "child/cpu.max", "5000 10000");
-    check(cpus(24) == 1 && cpus(0) == 0, "a fractional CPU must grant one lane within the inherited affinity");
+    check(cpus(24) == 1 && allowance == 0.5 && cpus(0) == 0 && allowance == 0, "a fractional CPU must grant one lane within the inherited affinity");
     write(root / "cpu.cfs_quota_us", "300000"); write(root / "cpu.cfs_period_us", "100000");
     write(root / "child/cpu.cfs_quota_us", "-1"); write(root / "child/cpu.cfs_period_us", "100000");
     check(cpus(8, false) == 3, "an unlimited v1 child hid its parent CPU quota");
@@ -95,7 +114,7 @@ void memory_bound_tests()
     observe(200, 100000, 101000000, {}, 0);
     check(cpu.lanes == 1 && cpu.busy_permille == 10, "service overhead hid an idle CPU");
     observe(300, 200000, 102000000, 0, 1);
-    check(!cpu.lanes, "new quota reused usage from a different limit");
+    check(!cpu.lanes && !cpu.busy_permille, "new quota reused usage from a different limit");
     observe(400, 200000, 302000000, 100000000, 1);
     check(cpu.lanes == 1 && cpu.busy_permille == 500, "active worker CPU credit concealed competing work");
     observe(500, 50000, 302000000, {}, 0);
@@ -116,10 +135,16 @@ void memory_bound_tests()
     };
     sample_throttling(0, 2);
     sample_throttling(100, 2);
-    check(separate_accounting.lanes == 1 && separate_accounting.busy_permille == 1000,
+    check(separate_accounting.lanes == 1 && !separate_accounting.busy_permille,
         "an unthrottled v1 group without usage accounting may probe one lane but cannot establish idle");
     sample_throttling(200, 3);
-    check(!separate_accounting.lanes, "a throttled v1 group without usage accounting offered CPU");
+    check(!separate_accounting.lanes && !separate_accounting.busy_permille,
+        "a throttled v1 group without usage accounting offered CPU or reported a measurement");
+    separate_accounting.observe(start + std::chrono::milliseconds(300), {200000, 100000}, {0, 3}, {}, {}, 0);
+    check(!separate_accounting.busy_permille, "a first usage counter was treated as an interval");
+    separate_accounting.observe(start + std::chrono::milliseconds(400), {200000, 100000}, {0, 3}, {}, {}, 0);
+    check(separate_accounting.lanes == 2 && separate_accounting.busy_permille == 0,
+        "CPU activity did not recover after accounting became available");
     // A subtree bind may retain its host root while membership names a path
     // in the cgroup namespace. Only the mount containing this thread applies.
     write(root / "child/cgroup.threads", std::to_string(::syscall(SYS_gettid)));
@@ -314,7 +339,14 @@ void calibration_scope_tests()
         auto text = out.str(); auto const at = text.find(from); check(at != text.npos, "missing scoped profile fixture field");
         text.replace(at, from.size(), to); return text;
     };
+    check(profile(replace("\"plot_format\":\"pos2-1.0\",", "")).reader_calibration == scoped.reader_calibration,
+        "a legacy reader profile lost its original format");
+    rejects([&] { profile("{\"plot_format\":\"future\",\"farming_profile\":" + out.str() + '}'); },
+        "another format's report was used to calibrate this build");
+    rejects([&] { profile("{\"farming_profile\":{\"plot_format\":\"future\"," + out.str().substr(1) + '}'); },
+        "another format's embedded profile overrode the calibration scope");
     for (auto const& bad : {replace("\"schema_version\":2", "\"schema_version\":1"),
+             replace("\"plot_format\":\"pos2-1.0\"", "\"plot_format\":\"future\""),
              replace(farming_model_identity, farming_sparse_model_identity),
              replace("\"k\":18", "\"k\":256"), replace("\"k\":18", "\"k\":19"),
              replace("\"strength\":3", "\"strength\":63"),

@@ -24,6 +24,22 @@ will fit. The report also checks available RAM, GPUs, the Chia
 installation and the compute pool. It doesn't start a broker, write
 test files or change a job.
 
+You can fill a new destination without installing Chia on the plotter.
+`doctor --replot` and `doctor --live` require both **Chia config** and
+**Chia CLI**. Check that the account can read `config/config.yaml` under
+`--chia-root DIR` and run the file selected by `--chia-executable FILE`.
+
+**Moving a job between machines?** With a
+[current source build](../INSTALL.md#build-from-source), run
+`xchplot2 doctor DIR` on the new machine. The 0.17.0 download predates
+the plot format check. If the saved job needs a different format, follow
+the inspection command under **Saved job**. Use a matching build to
+resume. To compare formats yourself, check **Plot format** against
+`xchplot2 plan --metadata-only PLAN` with your saved plan or replot
+review. For a private fill plan, add `--manifest` before the filename.
+Both commands report `plot_format` with `--json`. For a partial group, also check
+[checkpoint compatibility](fill.md#locate-and-back-up-job-records).
+
 To check a [Plot NFT](plot.md#choose-the-right-plot-nft), run this on
 the machine running the Chia farmer. Use the **Pool contract address**
 from `chia plotnft show`.
@@ -136,6 +152,9 @@ directly. [Replotting](replot.md) also checks the harvester before retiring plot
 
 ### A drive is offline
 
+- **Interrupted while saving the first plan.** If `status` asks you to
+  reconnect all drives, do that before running `xchplot2 fill --resume DIR`.
+  The drives need a common plan before they can work independently.
 - **Temporarily disconnected.** Reconnect the original drive. To use the
   remaining drives while you wait, run `xchplot2 fill DIR`. It uses existing
   reservations and waits when it needs the missing drive. To finish available
@@ -159,7 +178,7 @@ For an ordinary fill, choose the recovery that matches the file.
 | Situation | Action |
 |---|---|
 | Missing, no backup | Stop the writer. Run `xchplot2 fill DIR --repair-only` to restore missing groups, or `xchplot2 fill DIR` to also fill any remaining space. |
-| Missing, with a good copy | Pause the destination with `xchplot2 pause DIR --destination DIR --policy-only`. Wait for writing there to stop, restore the original file, then run `xchplot2 resume DIR --destination DIR`. |
+| Missing, with a good copy | Pause the destination with `xchplot2 pause DIR --destination DIR --policy-only`. Wait for writing there to stop, restore the original file, then run `xchplot2 resume DIR --destination DIR --policy-only` to clear the pause without starting a stopped job. |
 | Damaged | Stop the writer. Restore a good copy or [preserve and rebuild the group](manage-a-fill.md#rebuild-a-damaged-group) with `xchplot2 fill DIR --repair-damaged FILE`. |
 | The publication path is occupied | Move the existing file to a safe location. Repeat `fill` to publish the completed group. Other plots can share the directory. |
 
@@ -173,6 +192,13 @@ retiring another source. [Restore a replacement from backup](replot.md#restore-a
 Run `xchplot2 plan DIR`. Check available space, `--leave-free` and
 `--capacity-bytes` for the named drive. For a local CPU memory limit, the
 preview reports the minimum required.
+
+If `fill` says **Waiting for host RAM**, the next step fits the job's
+budget, but the computer has too little free RAM right now. Let other
+work finish or close an application. Fill retries for up to five minutes.
+If it stops, run `xchplot2 fill DIR` on a saved destination to resume.
+Raising `--max-host-ram` helps only if the configured limit itself is too
+low and the machine has enough free RAM.
 
 For worker availability, open **Workers** or run `xchplot2 status DIR --live`.
 An automatic fill can use local resources when they fit. On the worker,
@@ -214,11 +240,10 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   [Verify completed files](check-a-plot.md#read-the-result) before relying
   on them.
 
-- **Listing visible GPUs**: `xchplot2 devices` prints id, name, backend,
-  VRAM, compute-unit count, and which sort path each device will use
-  (CUB on cuda-backend devices when this build links CUB; SortSycl
-  otherwise). Use the printed `[N]` index with `--devices N` for
-  `plot` / `batch`.
+- **Choosing a GPU.** Run `xchplot2 devices` and copy the `--devices`
+  selector next to the GPU you want. The order can differ from your
+  system monitor. Use `xchplot2 devices -v` for the backend, compute-unit
+  count, sort method and physical device ID.
 
 - **A GPU tier exceeds the worker's host RAM budget.** The error shows
   the tier's requirement and the budget left after reservations. Raise

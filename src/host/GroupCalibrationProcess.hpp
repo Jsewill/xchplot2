@@ -8,6 +8,7 @@
 #include <limits>
 #include <mutex>
 #include <random>
+#include <span>
 #include <thread>
 #ifdef _WIN32
 #include <psapi.h>
@@ -180,7 +181,7 @@ inline BackgroundPriority install_background_priority() noexcept
 #endif
     return result;
 }
-inline uint64_t install_cpu_cap(uint64_t requested)
+inline uint64_t install_cpu_cap(uint64_t requested, [[maybe_unused]] std::span<int const> preferred = {})
 {
 #ifdef _WIN32
     // Only the group count is needed. The sizing query also avoids Server
@@ -207,15 +208,29 @@ inline uint64_t install_cpu_cap(uint64_t requested)
     }
     return requested;
 #elif defined(__linux__)
-    cpu_set_t allowed, selected, actual; CPU_ZERO(&allowed); CPU_ZERO(&selected); CPU_ZERO(&actual);
-    check(!::sched_getaffinity(0, sizeof(allowed), &allowed), "cannot inspect bounded proof CPU affinity");
-    uint64_t const count = uint64_t(CPU_COUNT(&allowed)); check(count && requested <= count, "proof CPU cap exceeds inherited affinity");
+    pos2gpu::LinuxCpuMask allowed, actual;
+    check(allowed.read(), "cannot inspect bounded proof CPU affinity");
+    auto const count = allowed.count(); check(count && requested <= count, "proof CPU cap exceeds inherited affinity");
     if (!requested) return count;
-    uint64_t picked = 0;
-    for (int id = 0; id < CPU_SETSIZE && picked < requested; ++id)
-        if (CPU_ISSET(id, &allowed)) { CPU_SET(id, &selected); ++picked; }
-    check(picked == requested && !::sched_setaffinity(0, sizeof(selected), &selected) &&
-          !::sched_getaffinity(0, sizeof(actual), &actual) && CPU_EQUAL(&actual, &selected), "cannot enforce bounded proof CPU affinity");
+    if (preferred.empty()) allowed.keep(unsigned(requested));
+    else
+    {
+        // The producer will intersect the inherited grant with its NUMA
+        // selection. Admit those CPUs first, then fill any wider assembly
+        // allowance from the remaining inherited mask.
+        pos2gpu::LinuxCpuMask selected;
+        check(selected.reset(allowed.width()), "cannot allocate the selected CPU mask");
+        auto left = requested;
+        auto take = [&](int id) {
+            if (id >= 0 && id < allowed.width() && allowed.contains(id) && !selected.contains(id))
+            { selected.add(id); --left; }
+        };
+        for (int id : preferred) { take(id); if (!left) break; }
+        check(left != requested, "the selected CPU nodes have no available CPUs in this process");
+        for (int id = 0; left && id < allowed.width(); ++id) take(id);
+        allowed = std::move(selected);
+    }
+    check(allowed.apply() && actual.read() && actual == allowed, "cannot enforce bounded proof CPU affinity");
     return requested;
 #else
     check(!requested, "explicit proof CPU affinity is unsupported on this platform");
@@ -233,24 +248,24 @@ class ScopedCpuCap
     DWORD_PTR original_ = 0;
     bool active_ = false;
 #elif defined(__linux__)
-    cpu_set_t original_{};
+    pos2gpu::LinuxCpuMask original_;
     bool active_ = false;
 #endif
 public:
-    explicit ScopedCpuCap(uint64_t requested)
+    explicit ScopedCpuCap(uint64_t requested, [[maybe_unused]] std::span<int const> preferred = {})
     {
 #ifdef _WIN32
         DWORD_PTR system = 0;
         check(::GetProcessAffinityMask(::GetCurrentProcess(), &original_, &system) && original_, "cannot save scoped CPU affinity");
         lanes_ = install_cpu_cap(requested); active_ = requested != 0;
 #elif defined(__linux__)
-        check(!::sched_getaffinity(0, sizeof(original_), &original_), "cannot save scoped CPU affinity");
-        try { lanes_ = install_cpu_cap(requested); active_ = requested != 0; }
+        check(original_.read(), "cannot save scoped CPU affinity");
+        try { lanes_ = install_cpu_cap(requested, preferred); active_ = requested != 0; }
         catch (...)
         {
             // install_cpu_cap can fail its read-back after applying the mask.
             // An incomplete constructor still owns restoration of that change.
-            (void)::sched_setaffinity(0, sizeof(original_), &original_); throw;
+            (void)original_.apply(); throw;
         }
 #else
         lanes_ = install_cpu_cap(requested);
@@ -261,7 +276,7 @@ public:
 #ifdef _WIN32
         if (active_) (void)::SetProcessAffinityMask(::GetCurrentProcess(), original_);
 #elif defined(__linux__)
-        if (active_) (void)::sched_setaffinity(0, sizeof(original_), &original_);
+        if (active_) (void)original_.apply();
 #endif
     }
     ScopedCpuCap(ScopedCpuCap const&) = delete;
@@ -277,9 +292,8 @@ public:
         active_ = false;
 #elif defined(__linux__)
         if (!active_) return;
-        cpu_set_t actual; CPU_ZERO(&actual);
-        check(!::sched_setaffinity(0, sizeof(original_), &original_) &&
-              !::sched_getaffinity(0, sizeof(actual), &actual) && CPU_EQUAL(&actual, &original_), "cannot restore scoped CPU affinity");
+        pos2gpu::LinuxCpuMask actual;
+        check(original_.apply() && actual.read() && actual == original_, "cannot restore scoped CPU affinity");
         active_ = false;
 #endif
     }

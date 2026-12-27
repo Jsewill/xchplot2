@@ -857,7 +857,20 @@ void retry_eligibility(BrokerOptions options, TlsOptions const& owner_tls, TlsOp
     rejects([&] { first.reject(*unstarted, FailureCode::RefusedBeforeBegin); });
     rejects([&] { first.reject(*retry, FailureCode::RefusedBeforeBegin); });
     first.renew(*retry); first.finish(*retry);
+    auto interrupted = task("interrupted", 2);
+    auto transfer = owner.acquire(refusal_owner, interrupted);
+    require(transfer && first.begin(*transfer, transfer->owner_identity), "lost transfer did not begin");
+    owner.abandon(*transfer); first.finish(*transfer); ++interrupted.attempt;
+    require(!owner.acquire(refusal_owner, interrupted), "abandoned worker was reused for its own retry");
+    uint32_t slots = 0;
+    require(!owner.generation_hint(refusal_owner, interrupted, &slots) && !slots,
+        "a queued retry advertised the worker that lost its transfer");
+    require(owner.generation_hint(refusal_owner, task("probe"), &slots) && slots == 1,
+        "excluding one retry hid its worker from unrelated work");
     second.register_worker(offer("network-retry", 46002));
+    require(owner.generation_hint(refusal_owner, interrupted, &slots) && slots == 1,
+        "a fresh worker did not become eligible for the queued retry");
+    owner.cancel(refusal_owner, interrupted.task_id, interrupted.attempt);
     auto request = task("network", 2); auto disconnected = owner.acquire(session, request); require(bool(disconnected), "network retry lease missing");
     auto worker = [&](Lease const& lease) -> BrokerClient&
     { return lease.worker_identity == certificate_identity(first_tls.cert_file) ? first : second; };
@@ -1153,6 +1166,41 @@ void mixed_backend_selection(BrokerOptions options, TlsOptions const& owner_tls,
     require(cpu && cpu->task.kind == Kind::GenerateCpu && worker.begin(*cpu, cpu->owner_identity),
         "incompatible GPU delayed an explicit CPU request");
     worker.finish(*cpu); worker.finish(*gpu);
+}
+void mixed_generation_slots(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
+{
+    RunningBroker running(options); auto endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
+    auto mixed = offer("mixed-slots", 49501); mixed.capacity = {6, 3, 5120, 2048};
+    mixed.capabilities |= capability(Kind::GenerateGpu); mixed.generation_threads = 2;
+    mixed.generation_profiles = {profile(Kind::GenerateGpu), profile(Kind::GenerateCpu, 2048)};
+    for (auto& p : mixed.generation_profiles) p.cpu_threads = p.resources.cpu_threads = mixed.generation_threads;
+    mixed.generation_profiles.front().max_batch_members = 4;
+    mixed.independent_k_mask = 1u << mixed.min_k;
+    worker.register_worker(mixed);
+    auto session = owner.open_owner("mixed-slots");
+    auto request = task("mixed"); request.kind = Kind::GenerateAny; request.resources.cpu_threads = 0;
+    auto check = [&](unsigned total, unsigned free)
+    {
+        uint32_t slots = 0;
+        BrokerClient::GenerationAvailability availability; std::shared_ptr<GenerationRoster const> roster;
+        owner.generation_hint(session, request, &slots, &availability, "test-format", &roster);
+        require(slots == total && availability.admission && availability.admission->available_slots == free &&
+            roster && roster->routes.size() == 1 && roster->routes.front().cpu_slots == 2 && roster->routes.front().gpu_slots == 1,
+            "mixed generation capacity lost a fitting worker slot or counted a reservation twice");
+        require(!availability.independent_batch && availability.independent_slots[4] == 1,
+            "CPU slots were counted as independent GPU pipelines");
+        owner.generation_hint(session, request, &slots);
+        require(slots == total, "ordinary and detailed generation hints disagreed on mixed slots");
+    };
+    check(3, 3);
+    auto gpu = request; gpu.kind = Kind::GenerateGpu;
+    auto held = owner.acquire(session, gpu);
+    require(held && worker.begin(*held, held->owner_identity), "mixed worker GPU did not start");
+    check(3, 2);
+    auto reduced = mixed.capacity; reduced.host_bytes = 4096;
+    worker.finish(*held, CapacityUpdate{reduced, 2});
+    check(2, 2);
 }
 void batched_profiles(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
 {
@@ -3564,6 +3612,27 @@ void codec_start_deadline(BrokerOptions options, TlsOptions const& owner_tls, Tl
     require(!owner.acquire(session, task("while-running", 4)), "codec start deadline released a running worker");
     worker.renew(*retry); worker.finish(*retry);
 }
+void replaced_owner(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
+{
+    RunningBroker running(options); auto endpoint = running.server.endpoint();
+    BrokerClient owner(endpoint, owner_tls), worker(endpoint, worker_tls);
+    auto offered = offer("owner-reconnect", 44001); offered.capacity.slots = 2;
+    worker.register_worker(offered);
+    auto previous = owner.open_owner("returning"), other = owner.open_owner("waiting");
+    auto busy = owner.acquire(previous, task("running"));
+    auto pending = owner.acquire(previous, task("pending", 2));
+    require(busy && pending && worker.begin(*busy, busy->owner_identity) && !owner.acquire(other, task("waiting")),
+        "owner reconnect fixture did not reserve both worker slots");
+    auto current = owner.open_owner("returning");
+    auto page = owner.status();
+    require(page.cancelled == 1 && page.granted == 1 && !page.queued && !worker.begin(*pending, pending->owner_identity),
+        "replacing a session kept an unstarted grant or released a running lease");
+    require(!owner.acquire(current, task("running")), "returning owner reused a running reservation");
+    worker.finish(*busy);
+    auto next = owner.acquire(current, task("running"));
+    require(next && worker.begin(*next, next->owner_identity), "returning owner did not regain the finished slot");
+    worker.finish(*next);
+}
 void automatic_lifecycle(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions const& worker_tls)
 {
     options.max_owners = 1; options.lease_ms = 500;
@@ -3676,8 +3745,19 @@ void live_status(BrokerOptions options, TlsOptions const& owner_tls, TlsOptions 
     owner.close_owner(observer);
     auto incompatible = second; incompatible.compatibility = "unrelated-format";
     auto const mismatch = admission(session, incompatible);
-    require(mismatch.registered == 1 && !mismatch.eligible && mismatch.waiting[size_t(WaitReason::Incompatible)] == 1,
+    require(mismatch.registered == 1 && !mismatch.eligible && mismatch.common_wait() == WaitReason::Incompatible,
         "a registered incompatible worker disappeared from the admission summary");
+    require(std::string_view(wait_reason_name(mismatch.common_wait())) == "incompatible" &&
+        std::string_view(wait_reason_detail(mismatch.common_wait())).find("compatible xchplot2 builds") != std::string_view::npos,
+        "incompatible worker lost its stable reason or recovery instructions");
+    auto mixed = mismatch;
+    ++mixed.registered;
+    require(mixed.common_wait() == WaitReason::None, "partial registration data supplied a common failure");
+    mixed.waiting[size_t(WaitReason::HostCapacity)] = 1;
+    require(mixed.common_wait() == WaitReason::None, "different resource and compatibility failures were conflated");
+    mixed.waiting[size_t(WaitReason::HostCapacity)] = 0;
+    mixed.eligible = 1;
+    require(mixed.common_wait() == WaitReason::None, "an eligible worker was treated as incompatible");
     page = owner.status({StatusSection::Jobs}); bool found_reserved = false;
     for (auto const& job : page.job_records) found_reserved |= job.state == JobState::Queued && job.waiting == WaitReason::SlotReserved;
     require(found_reserved, "status did not identify the reserved slot");
@@ -3843,6 +3923,13 @@ int main() try
     older_generation_hints(broker_tls, a_tls);
     BrokerOptions options; options.listen = {"127.0.0.1", 0}; options.tls = broker_tls;
     options.lease_ms = 800; options.worker_ms = 3000; options.max_tasks = 4;
+    {
+        BrokerServer server(options);
+        permanent_rejects([&] { server.serve_until([]() -> bool { throw std::runtime_error("handler failed"); }, {}); },
+            "handler failed");
+        permanent_rejects([&] { server.serve_until([] { return false; }, [] { throw std::runtime_error("startup failed"); }); },
+            "startup failed");
+    }
     broker(options, a_tls, b_tls, tls(ca, wa), tls(ca, wb));
     shared_host(options, tls(ca, wa), tls(ca, wb));
     selection(options, a_tls, tls(ca, wa), tls(ca, wb));
@@ -3857,6 +3944,7 @@ int main() try
     worker_route_change(options, a_tls, tls(ca, wa));
     listen_interfaces(options, a_tls);
     mixed_backend_selection(options, a_tls, tls(ca, wa));
+    mixed_generation_slots(options, a_tls, tls(ca, wa));
     batched_profiles(options, a_tls, tls(ca, wa));
     packed_route_widths(options, a_tls, tls(ca, wa), tls(ca, wb));
     independent_members(options, a_tls, tls(ca, wa), tls(ca, wb));
@@ -3886,6 +3974,7 @@ int main() try
     compact_heartbeat(options, a_tls, tls(ca, wa));
     queued_expiry(options, a_tls, b_tls, tls(ca, wa));
     codec_start_deadline(options, a_tls, tls(ca, wa));
+    replaced_owner(options, a_tls, tls(ca, wa));
     automatic_lifecycle(options, a_tls, tls(ca, wa));
     restart(options, a_tls, tls(ca, wa));
     live_status(options, a_tls, tls(ca, wa));

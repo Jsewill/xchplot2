@@ -11,8 +11,63 @@
 #include <functional>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <cerrno>
+#include <climits>
+#include <memory>
+#include <sched.h>
+#endif
 
 namespace pos2gpu {
+
+#ifdef __linux__
+// The kernel checks the width of its own mask, even for a thread confined
+// to a single low-numbered CPU. Keep the usual mask on the stack and grow
+// it only when sched_getaffinity reports that the buffer is too small.
+class LinuxCpuMask {
+    struct Free { void operator()(cpu_set_t* mask) const { CPU_FREE(mask); } };
+    cpu_set_t local_{};
+    std::unique_ptr<cpu_set_t, Free> wide_;
+    int width_ = CPU_SETSIZE;
+public:
+    int width() const { return width_; }
+    size_t bytes() const { return CPU_ALLOC_SIZE(width_); }
+    cpu_set_t* data() { return wide_ ? wide_.get() : &local_; }
+    cpu_set_t const* data() const { return wide_ ? wide_.get() : &local_; }
+    bool reset(int width)
+    {
+        if (width > width_) {
+            auto* mask = CPU_ALLOC(width);
+            if (!mask) return false;
+            wide_.reset(mask);
+            width_ = width;
+        }
+        CPU_ZERO_S(bytes(), data());
+        return true;
+    }
+    bool read(pid_t thread = 0)
+    {
+        while (::sched_getaffinity(thread, bytes(), data()) != 0)
+            if (errno != EINVAL || width_ > INT_MAX / 2 || !reset(width_ * 2)) return false;
+        return true;
+    }
+    bool apply() const { return ::sched_setaffinity(0, bytes(), data()) == 0; }
+    unsigned count() const { return CPU_COUNT_S(bytes(), data()); }
+    bool contains(int cpu) const { return CPU_ISSET_S(cpu, bytes(), data()); }
+    void add(int cpu) { CPU_SET_S(cpu, bytes(), data()); }
+    bool operator==(LinuxCpuMask const& other) const
+    { return bytes() == other.bytes() && CPU_EQUAL_S(bytes(), data(), other.data()); }
+    void keep(unsigned lanes, bool highest = false)
+    {
+        for (int i = 0; i < width_; ++i) {
+            int const cpu = highest ? width_ - 1 - i : i;
+            if (!contains(cpu)) continue;
+            if (lanes) --lanes;
+            else CPU_CLR_S(cpu, bytes(), data());
+        }
+    }
+};
+#endif
 
 struct NumaNode {
     int              node_id = 0;

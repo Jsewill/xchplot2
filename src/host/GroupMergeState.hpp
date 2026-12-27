@@ -149,7 +149,7 @@ public:
     {
     public:
         Reader(MergeState& owner, Run const& run, uint64_t buffer_bytes, uint64_t position = UINT64_MAX)
-            : owner_(owner), run_(run), blocks_(owner.blocks(run)), buffer_(size_t(buffer_bytes)),
+            : owner_(owner), run_(run), blocks_(owner.blocks(run)), buffer_(std::min(buffer_bytes, run.bytes)),
               position_(position == UINT64_MAX ? run.consumed : position), evicted_(position_)
         {
             require(buffer_bytes && buffer_bytes <= SIZE_MAX && position_ >= run.released && position_ <= run.bytes,
@@ -194,10 +194,9 @@ public:
             {
                 cached_begin_ = position_;
                 cached_size_ = size_t(std::min<uint64_t>(buffer_.size(), remaining()));
-                copy(position_, std::span(buffer_).first(cached_size_));
+                copy(position_, buffer_.first(cached_size_));
             }
-            return std::span<uint8_t const>(buffer_).subspan(size_t(position_ - cached_begin_),
-                cached_size_ - size_t(position_ - cached_begin_));
+            return buffer_.first(cached_size_).subspan(size_t(position_ - cached_begin_));
         }
         void copy(uint64_t position, std::span<uint8_t> bytes) const
         {
@@ -240,7 +239,7 @@ public:
         MergeState& owner_;
         Run run_;
         std::vector<uint32_t> blocks_;
-        std::vector<uint8_t> buffer_;
+        TransferWindow buffer_;
         uint64_t position_, evicted_, cached_begin_ = UINT64_MAX;
         size_t cached_size_ = 0;
     };
@@ -248,7 +247,7 @@ public:
     {
     public:
         Writer(MergeState& owner, Run& run, uint64_t buffer_bytes, bool final_positions = false)
-            : owner_(owner), run_(run), buffer_(size_t(buffer_bytes)), final_positions_(final_positions)
+            : owner_(owner), run_(run), buffer_(buffer_bytes), final_positions_(final_positions)
         { require(buffer_bytes && buffer_bytes <= SIZE_MAX && !run.consumed, "invalid logical run writer"); }
         uint64_t position() const { return run_.bytes + used_; }
         void write(std::span<uint8_t const> bytes)
@@ -264,7 +263,7 @@ public:
         { write({reinterpret_cast<uint8_t const*>(&data), sizeof(data)}); }
         void flush()
         {
-            auto bytes = std::span<uint8_t const>(buffer_).first(used_);
+            auto bytes = buffer_.first(used_);
             while (!bytes.empty())
             {
                 uint64_t const offset = run_.bytes % owner_.state.block_bytes;
@@ -310,7 +309,7 @@ public:
     private:
         MergeState& owner_;
         Run& run_;
-        std::vector<uint8_t> buffer_;
+        TransferWindow buffer_;
         size_t used_ = 0;
         bool final_positions_ = false;
         uint64_t evicted_ = 0;
@@ -799,9 +798,9 @@ inline void MergeState::checkpoint_bytes()
     std::copy(digest.begin(), digest.end(), bytes.end() - 32);
     uint64_t const base = tail_records ? footer_slots() : state.anchor + 2 * alignment_;
     uint64_t const offset = base + state.sequence % 2 * state.slot_bytes;
-    size_t const first = bytes.size() / 2;
-    write(offset, std::span(bytes).first(first)); grow_failpoint("merge-checkpoint-partial");
-    write(offset + first, std::span(bytes).subspan(first)); sync(); ++stats.checkpoints;
+    write_recoverable_window("merge-checkpoint-partial", bytes.size(), [&](size_t begin, size_t count)
+    { write(offset + begin, std::span(bytes).subspan(begin, count)); });
+    sync(); ++stats.checkpoints;
 }
 inline void MergeState::checkpoint(std::string const& label)
 {
@@ -1000,8 +999,9 @@ inline void MergeState::publish()
     require(confirmed_ && tail_records && state.layout_done == state.layout_blocks, "incomplete merge publication");
     Header marker = state.target; marker.version = 0xf1;
     auto bytes = std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(&marker), sizeof(marker));
-    write(0, bytes.first(sizeof(Header) / 2)); grow_failpoint("merge-final-header-partial");
-    write(sizeof(Header) / 2, bytes.subspan(sizeof(Header) / 2)); sync(); grow_failpoint("merge-finalizing");
+    write_recoverable_window("merge-final-header-partial", bytes.size(), [&](size_t begin, size_t count)
+    { write(begin, bytes.subspan(begin, count)); });
+    sync(); grow_failpoint("merge-finalizing");
     std::array<uint8_t, 16> retired{};
     write(state.storage_bytes - 2 * alignment_, retired); grow_failpoint("merge-retire-partial");
     write(state.storage_bytes - alignment_, retired); sync(); grow_failpoint("merge-retired");

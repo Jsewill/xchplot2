@@ -14,6 +14,37 @@ void check(bool condition, char const* message)
     if (!condition) throw std::runtime_error(message);
 }
 
+void cpu_recovery()
+{
+    using namespace pos2gpu::verification_detail;
+    constexpr uint64_t gib = 1ull << 30;
+    check(cpu_proof_concurrency(12, 28, 0) == 1 && cpu_proof_concurrency(2, 28, 32 * gib) == 1 &&
+        cpu_proof_concurrency(12, 28, 2 * gib) == 2 && cpu_proof_concurrency(12, 28, 8 * gib) == 3 &&
+        cpu_proof_concurrency(8, 18, 16 * gib) == 8, "CPU proof concurrency ignored the host limits");
+
+    // Both thread creation and a solver allocation can fail inside a helper.
+    // Only the serial retry's completed checks should enter the totals.
+    for (bool memory : {false, true}) {
+        unsigned lanes = 4;
+        auto const total = cpu_checks(2, lanes, [&](size_t i, unsigned threads) -> size_t {
+            if (threads == 1) return i + 1;
+            if (!i) return 100;
+            if (memory) throw std::bad_alloc();
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        });
+        check(total == 3 && lanes == 1, "verification retry reused counts or retained excess workers");
+    }
+    unsigned lanes = 4;
+    try {
+        cpu_checks(2, lanes, [](size_t, unsigned) -> size_t {
+            throw std::system_error(std::make_error_code(std::errc::io_error));
+        });
+        check(false, "verification hid a read error");
+    } catch (std::system_error const& error) {
+        check(lanes == 4 && error.code() == std::errc::io_error, "a read error was retried as a resource failure");
+    }
+}
+
 template<class Operation>
 bool rejects(Operation operation, char const* message)
 {
@@ -61,6 +92,7 @@ void GpuSolverFilter::filter(std::span<uint8_t const, 32> id, unsigned k, unsign
 int main() try
 {
     using namespace pos2gpu;
+    cpu_recovery();
     constexpr unsigned k = 18, shift = 1;
     constexpr uint32_t count = uint32_t{1} << k;
     std::array<uint8_t, 32> id{1};
@@ -98,20 +130,60 @@ int main() try
         fallback.proof_gpu_devices.empty() && fallback.device_warnings.size() == 2,
         "CPU fallback received or credited an incomplete GPU result");
 
+    for (auto device : {offline, failing}) {
+        calls = {};
+        VerifyResult result;
+        VerifyCandidateSearch session({{device}, true}, result);
+        check(session.uses_gpu() == (device == failing), "verification kept an unavailable device active");
+        unsigned lanes = 4;
+        std::vector<unsigned> attempts;
+        session.check(1, lanes, [&](size_t, unsigned threads, VerifyCandidateSearch& search) {
+            attempts.push_back(threads);
+            check(!filter(search) && untouched(), "failed GPU left partial candidates for the CPU");
+            if (threads == 1) return;
+            if (device == offline) throw std::bad_alloc();
+            throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+        });
+        check(attempts == std::vector<unsigned>{4, 1} && lanes == 1 && !session.uses_gpu() &&
+            result.cpu_candidate_searches == 1 && result.proof_gpu_devices.empty() &&
+            result.device_warnings.size() == 1 && calls[failing].size() == size_t(device == failing),
+            "serial retry reused failed GPU work, lost its warning, or counted a partial CPU check");
+        try {
+            session.check(1, lanes, [&](size_t, unsigned, VerifyCandidateSearch& search) {
+                filter(search);
+                throw std::bad_alloc();
+            });
+            check(false, "a serial allocation failure was hidden");
+        } catch (std::bad_alloc const&) {}
+        check(result.cpu_candidate_searches == 1, "a failed serial check changed completed counts");
+    }
+
     VerifyResult strict;
     check(rejects([&] { VerifyCandidateSearch failed({{offline}, false}, strict); }, "device offline"),
         "GPU-only selection suppressed an initialization error");
     VerifyCandidateSearch required({{2, failing}, false}, strict);
-    check(rejects([&] { filter(required); }, "candidate read failed") && untouched() &&
+    unsigned lanes = 4;
+    auto run = [&](VerifyCandidateSearch& session) {
+        session.check(1, lanes, [&](size_t, unsigned, VerifyCandidateSearch& search) { filter(search); });
+    };
+    check(rejects([&] { run(required); }, "candidate read failed") && lanes == 4 && untouched() &&
         strict.proof_gpu_devices.empty() && !strict.cpu_candidate_searches,
         "GPU-only selection accepted a partial search or fell back to CPU");
 
     VerifyResult cancelled;
     VerifyCandidateSearch stopped({{0, interrupted}, true}, cancelled);
-    try { filter(stopped); throw std::runtime_error("cancelled shard accepted"); }
+    try { run(stopped); throw std::runtime_error("cancelled shard accepted"); }
     catch (PlotInterrupted const&) {}
-    check(untouched() && cancelled.device_warnings.empty() && cancelled.proof_gpu_devices.empty() &&
+    check(lanes == 4 && untouched() && cancelled.device_warnings.empty() && cancelled.proof_gpu_devices.empty() &&
         !cancelled.cpu_candidate_searches, "cancelled shard triggered fallback or published results");
+
+    VerifyCandidateSearch gpu_only({{2}, false}, strict);
+    gpu_only.check(1, lanes, [&](size_t, unsigned threads, VerifyCandidateSearch& search) {
+        check(filter(search) && complete(), "serial solver retry bypassed the required GPU");
+        if (threads > 1) throw std::bad_alloc();
+    });
+    check(lanes == 1 && strict.proof_gpu_devices == std::vector<int>{2} && !strict.cpu_candidate_searches,
+        "serial solver retry changed the GPU-only policy");
     std::cout << "Full proof candidate dispatch, retry, fallback and cancellation passed\n";
 }
 catch (std::exception const& error)

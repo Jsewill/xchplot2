@@ -7,6 +7,7 @@ namespace pos2gpu
 {
 struct ComputeOutputOptions;
 std::string compute_shell_path(std::filesystem::path const&);
+std::string compute_profile_options(std::filesystem::path const&);
 group_grow::pool::ComputeDefaults configured_compute_defaults(group_grow::pool::ComputeDefaults,
     std::vector<std::pair<std::string, std::string>> const&);
 int manage_compute_service(std::filesystem::path const&, std::string const& role, std::string const& action,
@@ -20,7 +21,7 @@ std::vector<group_grow::pool::PoolIdentity> saved_compute_pools(std::filesystem:
 group_grow::pool::PoolIdentity selected_worker_pool(group_grow::pool::PoolIdentity const&, std::string const& selector);
 group_grow::pool::PoolChoice pick_compute_pool(group_grow::pool::ComputeDiscovery*,
     std::span<group_grow::pool::PoolIdentity const>, group_grow::pool::PairingPolicy, std::string const& selector,
-    group_grow::pool::PoolPicker, group_grow::DashboardAppearanceOptions& appearance);
+    group_grow::pool::PoolPicker, group_grow::DashboardAppearanceOptions& appearance, std::string options = {});
 group_grow::pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory,
     group_grow::pool::ComputeDefaults const& defaults, std::string const& name,
     group_grow::pool::PoolPicker, std::string const& pool_selector, bool tui,

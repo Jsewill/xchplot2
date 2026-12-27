@@ -228,6 +228,27 @@ def check_pending_pairs(args, root):
     return checked
 
 
+def check_short_prefix(args, directory):
+    # With this seed and collection the 83-member index cannot be encoded.
+    # A 128-member group does fit, so a wider append can cross that boundary.
+    directory.mkdir(mode=0o700)
+    common = [args.grow, directory, "--group-members", 128, "--seed", SEED,
+              "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
+              "--strength", 2, "--collection", 7, "--backend", args.backend,
+              "--construction", "incremental", "--workers", 2, "--max-host-ram", args.max_ram,
+              "--window-bytes", 1048576, "--capacity-bytes", 256 * 1024 * 1024]
+    first = report(run([*common, "--max-total-members", 82]))
+    assert first["members"] == 82 and first["groups"] == 1, first
+    before = digest(outputs(args, directory)[0])
+    resume = [*common, "--resume", "--max-total-members", 129]
+    short = report(run([*resume, "--batch-members", 1]))
+    assert short["members"] == 82 and short["groups"] == 1 and short["stop_reason"] == "format-limit", short
+    assert [digest(path) for path in outputs(args, directory)] == [before]
+    completed = report(run([*resume, "--batch-members", 128]))
+    assert completed["members"] == 129 and completed["groups"] == 2 and completed["generated_members"] == 47, completed
+    assert report(run(resume))["generated_members"] == 0
+
+
 def check(args, root):
     common = [args.grow, "--group-members", 2, "--seed", SEED,
               "--farmer-pk", FARMER, "--pool-ph", POOL, "--k", 18,
@@ -414,6 +435,9 @@ def check(args, root):
     assert digest(outputs(args, finalizing)[0]) == digest(outputs(args, main)[0])
     results["recovery"].append("payload-complete recovery needs no GPU")
     results["recovery"].extend(check_pending_pairs(args, root / "pending-pairs"))
+    if args.backend == "cpu":
+        check_short_prefix(args, root / "short-prefix")
+        results["recovery"].append("a short index-limited prefix can grow before rollover")
     print("PASS rollover limits, rejection preservation and interrupted resume", flush=True)
     (root / "results.json").write_text(json.dumps(results, indent=2) + "\n")
 

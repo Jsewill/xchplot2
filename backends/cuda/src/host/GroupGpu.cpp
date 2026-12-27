@@ -246,7 +246,7 @@ struct GpuProducer::Impl
     {
         options.device_id = bind_device(k, strength, options);
         pos2gpu::initialize_aes_tables();
-        capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
+        capacity = pos2gpu::match_phase_capacity(k);
         output.get_deleter().bytes = capacity * sizeof(uint64_t);
         transfer.get_deleter().bytes = transfer_capacity() * sizeof(uint64_t);
         profile = options.profile || pos2gpu::plot_runtime_options().phase_timing;
@@ -522,7 +522,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         room = pos2gpu::query_device_memory().free_bytes;
         if (options.max_vram_bytes) room = std::min(room, options.max_vram_bytes);
     }
-    auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    auto const capacity = pos2gpu::match_phase_capacity(k);
     return group_profiles({k, strength, options, room, pos2gpu::vram_safety_margin(), adapter_host_bytes,
         capacity, transfer_window_bytes, current, pos2gpu::gpu_physical_identity(device)});
 }
@@ -542,7 +542,7 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
 
 unsigned GpuProducer::worker_budget_class(int k, int, GpuProducerPreflight const& profile, uint64_t room)
 {
-    auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    auto const capacity = pos2gpu::match_phase_capacity(k);
     return device_modes(k, capacity, profile.tier == "pool", profile.device_bytes, room, true, true);
 }
 

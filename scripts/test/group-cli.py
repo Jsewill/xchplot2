@@ -5,6 +5,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -29,6 +30,7 @@ FARMING_PLOT_KEY = fixtures["FARMING_PLOT_KEY"]
 COMPUTE_FARMING_PLOT_KEY = fixtures["COMPUTE_FARMING_PLOT_KEY"]
 farming_plan_rows = fixtures["farming_plan_rows"]
 header = fixtures["header"]
+inspection_path = fixtures["inspection_path"]
 private_record = fixtures["private_record"]
 replot_rpc_fixture = fixtures["replot_rpc_fixture"]
 
@@ -58,16 +60,6 @@ def available_cpu_node(devices):
     return nodes[0]
 
 
-def inspection_path(path):
-    """Use the native long name for fixture I/O while the CLI receives its ordinary spelling."""
-    if os.name != "nt":
-        return path
-    name = str(path.absolute())
-    if name.startswith(("\\\\?\\", "\\\\.\\")):
-        return path
-    return Path("\\\\?\\UNC\\" + name[2:] if name.startswith("\\\\") else "\\\\?\\" + name)
-
-
 def digest(path):
     result = hashlib.sha256()
     with path.open("rb") as stream:
@@ -81,11 +73,29 @@ def construction_grants(log):
             for row in log.splitlines() if row.startswith("[grow-controller-timing] phase=grant ")]
 
 
+def check_other_format_diagnosis(run, directory, record, *, replot=False):
+    report = json.loads(run("doctor", directory, "--json").stdout)
+    saved, = (row for row in report["checks"] if row["name"] == "Saved job")
+    detail = saved["detail"]
+    assert report["plot_format"] == "pos2-1.0" and saved["status"] == "warning", saved
+    assert "example-9" in detail and report["plot_format"] in detail, detail
+    assert "--inspect" not in detail and "--metadata-only" in detail, detail
+    assert "example-9" in run("doctor", directory, "--quiet").stdout
+    if os.name != "nt":
+        command = shlex.split(detail.split("Inspect the saved settings with ")[1])[1:]
+        assert command == ["plan", "--metadata-only", *([] if replot else ["--manifest"]), str(record)]
+        inspected = json.loads(run(*command, "--json").stdout)
+        assert inspected["plot_format"] == "example-9"
+        assert not inspected["plot_format_supported" if replot else "plan_compatible"]
+
+
 def rewrite_plan(record, *, producer=None, legacy=False, model=None, schema=None, request_allowance=None):
     body = record[:-65]
     assert record[-65:] == hashlib.sha256(body).hexdigest().encode() + b"\n"
     rows = farming_plan_rows(body)
-    header = re.fullmatch(rb"ordinary-group-farming-v(11-policy-)?([6789]|10)\n", rows[0])
+    if legacy or schema is not None:
+        rows[0] = rows[0].replace(b"-v14 pos2-1.0 ", b"-v", 1)
+    header = re.fullmatch(rb"ordinary-group-farming-v(?:14 pos2-1\.0 )?(11-policy-)?([6789]|10)\n", rows[0])
     assert header, rows[0]
     version = int(header[2])
     assert not legacy or schema is None, "choose one fixture schema"
@@ -340,6 +350,13 @@ def check_dashboard(binary, root):
         until(b"Plot activity")
         os.write(primary, b"6")
         until(b"No current issues reported.")
+        offline = directory.rename(root / "temporarily offline")
+        try:
+            unavailable = until(b"Retrying automatically")
+            assert b"Status unavailable" in unavailable and b"No current issues reported." not in unavailable, unavailable
+        finally:
+            offline.rename(directory)
+        until(b"No current issues reported.")
         os.write(primary, b"1")
         until(b"[Operations]")
         os.write(primary, b"?")
@@ -378,7 +395,8 @@ def check_dashboard(binary, root):
         preview = until(b"q Close")
         assert b"read-only preview" in preview and b"Space budget" in preview and b"Lookup bound" in preview, preview
         assert b"Job review" in preview and b"Selection" in preview and b"Enter Details" in preview, preview
-        assert re.search(rb"Lookup bound[^\r\n]{0,60}(?:ms| s)", preview) and b"Estimated time left" in preview, preview
+        assert re.search(rb"Lookup bound[^\r\n]{0,60}(?:ms| s)", preview), preview
+        assert b"Fill complete" in preview and b"Estimated time left" not in preview and b"How to start" not in preview, preview
         assert not re.search(rb"\d+\.\d{10,} s", preview), preview
         os.write(primary, b"2")
         until(b"Resource reading")
@@ -393,6 +411,48 @@ def check_dashboard(binary, root):
         os.write(primary, b"q")
         process.communicate(timeout=15)
         assert process.returncode == 0 and termios.tcgetattr(terminal) == initial
+
+        held = root / "dashboard on hold"
+        held.mkdir()
+        setup = subprocess.run([binary, "fill", held, "--config", os.devnull, *limits, *runtime], capture_output=True,
+                               env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="farm-plan-published"), timeout=90)
+        assert setup.returncode == 86, setup.stderr
+        subprocess.run([binary, "pause", held, "--config", os.devnull, "--policy-only"], check=True, capture_output=True)
+        process = subprocess.Popen([binary, "plan", held, "--config", os.devnull, *runtime, "--tui"], stdin=terminal,
+                                   stderr=terminal, stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"},
+                                   preexec_fn=foreground)
+        preview = until(b"q Close")
+        assert b"Paused" in preview and b"How to start" not in preview, preview
+        os.write(primary, b"6")
+        issues = until(b"Job on hold")
+        assert b"No current issues" not in issues, issues
+        os.write(primary, b"\r")
+        assert b"--policy-only" in until(b"Back to list", whole_frame=True)
+        os.write(primary, b"q")
+        process.communicate(timeout=15)
+        assert process.returncode == 0 and termios.tcgetattr(terminal) == initial
+
+        # A sealed replacement is no longer missing, but an interrupted
+        # repair must still appear in Actions when no ledger row warns.
+        original, = private.glob("*.gplot")
+        original.unlink()
+        pending = subprocess.run([*fill, *runtime, "--repair-only"], capture_output=True, timeout=90,
+                                 env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
+        assert pending.returncode == 86, pending.stderr
+        private_before = snapshot(private)
+        process = subprocess.Popen([binary, "plan", private, "--config", os.devnull, *runtime, "--tui"], stdin=terminal,
+                                   stderr=terminal, stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm"},
+                                   preexec_fn=foreground)
+        until(b"q Close")
+        os.write(primary, b"6")
+        issues = until(b"Interrupted group on")
+        assert b"No current issues" not in issues, issues
+        os.write(primary, b"\r")
+        assert b"--repair-only" in until(b"Back to list", whole_frame=True)
+        os.write(primary, b"q")
+        process.communicate(timeout=15)
+        assert process.returncode == 0 and termios.tcgetattr(terminal) == initial
+        assert snapshot(private) == private_before
 
         blocked = root / "dashboard limited CPU"
         blocked.mkdir()
@@ -418,6 +478,34 @@ def check_dashboard(binary, root):
         os.write(primary, b"q")
         process.communicate(timeout=15)
         assert process.returncode == 2 and termios.tcgetattr(terminal) == initial and not list(blocked.iterdir())
+
+        peer = root / "dashboard second drive"
+        peer.mkdir()
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        process = subprocess.Popen([str(binary), "plan", str(blocked), str(peer), "--config", os.devnull, *runtime,
+                                    "-k", "18", "--max-total-members", "1", "--capacity-bytes", "32M",
+                                    "--farming-memory-bytes", "1", "--tui", "--tui-layout", "explorer"], stdin=terminal, stderr=terminal,
+                                   stdout=subprocess.PIPE, env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"},
+                                   preexec_fn=foreground)
+        preview = until(b"q Close")
+        assert b"BROWSE" in preview and b"Blocked" in preview and b"--alternative memory" in preview, preview
+        os.write(primary, b"5")
+        ledger = until(b"to check", whole_frame=True)
+        assert b"Drive map" in ledger and b"! Check" in ledger and b"0 done   0 to check" in ledger, ledger
+        os.write(primary, b"6")
+        until(b"Checks and waits")
+        os.write(primary, b"\r")
+        detail = until(b"Back to list", whole_frame=True)
+        assert b"--alternative memory" in detail and b"--alternative capacity" not in detail, detail
+        os.write(primary, b"\r")
+        until(b"Checks and waits")
+        os.write(primary, b"a")
+        setup = until(b"This fill uses local compute.")
+        assert b"compute join" not in setup, setup
+        os.write(primary, b"q")
+        process.communicate(timeout=15)
+        assert process.returncode == 2 and termios.tcgetattr(terminal) == initial
+        assert not list(blocked.iterdir()) and not list(peer.iterdir())
     finally:
         if process.poll() is None:
             process.kill()
@@ -436,6 +524,8 @@ def check_dashboard(binary, root):
             program = "./" + alias.name
         fill_limits = ["-k", "20", "--group-members", "1", "--max-groups", "8",
                        "--max-total-members", "8", "--capacity-bytes", "128M", "--leave-free", "0"]
+        if mode == "terminal":
+            fill_limits.extend(["--farming-reader", "sparse"])
         selector = [str(target)]
         if mode == "redirected":
             review = root / "dashboard saved preview.plan"
@@ -456,7 +546,7 @@ def check_dashboard(binary, root):
             try:
                 data = bytearray()
                 deadline = time.monotonic() + 120
-                streaming = detached = False
+                streaming = detached = viewed_farm = False
                 if mode == "detach":
                     data.extend(until(b"Press Enter on an empty line to open the dashboard."))
                     assert b"\x1b[?1049h" not in data and termios.tcgetattr(terminal) == initial
@@ -468,6 +558,9 @@ def check_dashboard(binary, root):
                         break
                     if mode == "redirected" and paths.tell() and process.poll() is None:
                         streaming = True
+                    if mode == "terminal" and not viewed_farm and b"q Detach" in data and any(target.glob("*.gplot")):
+                        os.write(primary, b"5o")
+                        viewed_farm = True
                     if mode != "terminal" and not detached and b"\x1b[?1049h" in data and any(target.glob("*.gplot")):
                         os.write(primary, b"q")
                         detached = True
@@ -476,6 +569,8 @@ def check_dashboard(binary, root):
                 assert data.count(enter) == data.count(leave) == 1, (mode, bytes(data[-4000:]))
                 dashboard = bytes(data).split(enter, 1)[1].split(leave, 1)[0]
                 assert b"Operations" in dashboard and b"q Detach" in dashboard, dashboard
+                if mode == "terminal":
+                    assert b"Sparse harvester estimate" in dashboard and b"Group sizing" in dashboard, dashboard
                 labels = (b"Per new member", b"Members on disk", b"Groups published")
                 assert all(label in dashboard for label in labels) and b"up to 8" in dashboard, dashboard
                 assert b"% of member limit" in dashboard and b"% complete" not in dashboard, dashboard
@@ -485,6 +580,7 @@ def check_dashboard(binary, root):
                 sgr = re.findall(rb"\x1b\[([\d;:]*)m", dashboard)
                 if mode == "detach":
                     assert not sgr and b"1 [Operations]" in dashboard and b"6 Actions" in dashboard, dashboard
+                    assert b"Enter Details" in dashboard and b"? Help" in dashboard, dashboard
                 else:
                     depth = b";2;" if mode == "terminal" else b";5;"
                     assert any(depth in parameters for parameters in sgr), mode
@@ -653,6 +749,11 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
     for offline in (False, True):
         job = root / ("offline scratch policy" if offline else "mounted scratch policy")
         job.mkdir()
+        if not offline:
+            for command in ("plan", "fill"):
+                rejected = run(command, job, *limits, *runtime, "--destination-temp", "off",
+                               "-f", FARMER, "--pool-ph", POOL, "-S", SEED, code=2)
+                assert "--temp-capacity-bytes requires --temp-dir" in rejected.stderr and not list(job.iterdir()), rejected
         run("fill", job, *limits, *external, "-t", policy, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
             point="farm-plan-published", code=86)
         run("fill", job, "--resume", *external, "-t", override, point="external-run-after-checkpoint", code=86)
@@ -662,8 +763,11 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
         else:
             refused = run("fill", job, "--resume", *runtime, "-t", policy, code=2)
             assert "saved scratch directory was not supplied" in refused.stderr
-            limited = run("fill", job, "--resume", *runtime, "--temp-capacity-bytes", 1, code=2)
-            assert "saved scratch and destination reservations exceed" in limited.stderr
+            original = snapshot(override)
+            for selection in ([], ["--destination-temp", "off"]):
+                limited = run("fill", job, "--resume", *runtime, *selection, "--temp-capacity-bytes", 1, code=2)
+                assert "--temp-capacity-bytes limit is 1" in limited.stderr and str(override) in limited.stderr, limited
+                assert snapshot(override) == original
         try:
             hidden = root / "offline checkpoint"
             override.rename(hidden)
@@ -673,12 +777,38 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
                 assert snapshot(hidden) == original and not override.exists() and not list(job.glob("*.gplot"))
             finally:
                 hidden.rename(override)
-            run("fill", job, "--resume", *runtime)
+            options = [] if offline else ["--destination-temp", "off", "--temp-capacity-bytes", "64M"]
+            run("fill", job, "--resume", *runtime, *options)
             verify(next(job.glob("*.gplot")))
             assert not list(override.iterdir()) and not list((moved if offline else policy).iterdir())
         finally:
             if offline:
                 moved.rename(policy)
+
+    # A pending group can own a one-run scratch override absent from the
+    # policy. A byte-for-byte copy is not the original directory.
+    job = root / "remounted scratch"
+    job.mkdir()
+    run("fill", job, *limits, *external, "-t", policy, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        point="farm-plan-published", code=86)
+    run("fill", job, "--resume", *external, "-t", override, point="external-run-after-checkpoint", code=86)
+    override.rename(moved)
+    override.mkdir()
+    copied = root / "copied scratch"
+    shutil.copytree(moved, copied)
+    original, duplicate = snapshot(moved), snapshot(copied)
+    rejected = run("fill", job, "--resume", *runtime, "-t", copied, code=2)
+    assert str(override) in rejected.stderr and "--temp-dir" in rejected.stderr, rejected
+    assert not list(job.glob("*.gplot")) and not list(override.iterdir())
+    assert snapshot(copied) == duplicate and snapshot(moved) == original
+    run("fill", job, "--update", *external, "-t", moved, point="farm-plan-published", code=86)
+    status = json.loads(run("status", job, "--inspect", "--json").stdout)
+    assert status["inspection_complete"] and status["destinations"][0]["pending_files"] == 1, status
+    assert snapshot(moved) == original
+    run("fill", job, "--resume", *runtime)
+    verify(next(job.glob("*.gplot")))
+    assert snapshot(copied) == duplicate and not list(moved.iterdir()) and not list(override.iterdir())
+    moved.rmdir()
 
     job = root / "offline scratch controls"
     job.mkdir()
@@ -717,6 +847,29 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
     run("fill", *lanes, "--resume", *external)
     verify(next(lanes[1].glob("*.gplot")))
     check_retired_external_owner(run, verify, root, runtime)
+
+    # Only the left destination is a writer now. Its pending checkpoint
+    # still owns scratch on the retired drive at its new mountpoint.
+    active, retired, remounted = [root / ("scratch peer " + name) for name in ("A", "B", "C")]
+    active.mkdir()
+    retired.mkdir()
+    run("fill", active, retired, *limits, *external, "--directory-only", "-t", retired,
+        "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published:2", code=86)
+    run("pause", active, "--destination", retired, "--policy-only")
+    run("fill", active, "-r", *external, "-t", retired, point="external-run-after-checkpoint", code=86)
+    assert list(retired.rglob("run-*"))
+    run("pause", active, "--destination", active, "--policy-only")
+    run("retire", active, "--destination", retired, "--policy-only")
+    run("fill", active, "-r", *external, "-t", retired)
+    status = json.loads(run("status", active, "--inspect", "--json").stdout)
+    assert status["destinations"][1]["detached_reclaimed"]
+    retired.rename(remounted)
+    history = snapshot(remounted / ".xchplot2")
+    run("resume", active, "--destination", active, "--policy-only")
+    run("fill", active, remounted, "--resume", *external, "-t", remounted)
+    assert not retired.exists() and snapshot(remounted / ".xchplot2") == history
+    assert not list(remounted.rglob("run-*")) and not list(remounted.glob("*.gplot*"))
+    verify(next(active.glob("*.gplot")))
 
     auto_job = root / "automatic scratch recovery"
     auto_job.mkdir()
@@ -805,7 +958,7 @@ def watch_status(command, log, *selectors, after_first=None, timeout=30):
     return samples
 
 
-def check_web_status(command, log, *selectors, parent=None):
+def check_web_status(command, log, *selectors, parent=None, refresh=False):
     option = ["--web"] if parent is None else ["--web-dir", parent]
     with log.open("w", encoding="utf-8") as output:
         watcher = subprocess.Popen(command("status", *selectors, *option), stdout=output, stderr=subprocess.STDOUT,
@@ -822,6 +975,11 @@ def check_web_status(command, log, *selectors, parent=None):
             page = Path(opened[1])
             if parent is not None:
                 assert page.parent.parent.resolve() == parent.resolve()
+            if refresh:
+                initial = page.stat().st_mtime_ns
+                while page.stat().st_mtime_ns == initial:
+                    assert watcher.poll() is None and time.monotonic() < deadline, log.read_text(encoding="utf-8")
+                    time.sleep(0.1)
             html = page.read_text(encoding="utf-8")
             assert "Read-only" in html and 'http-equiv="refresh"' in html and "Page updated" in html
             assert "will not be valid on Chia mainnet" in html
@@ -832,10 +990,206 @@ def check_web_status(command, log, *selectors, parent=None):
             watcher.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
             assert watcher.wait(timeout=30) == 4, log.read_text(encoding="utf-8")
             assert not page.parent.exists()
+            return html
         finally:
             if watcher.poll() is None:
                 watcher.kill()
                 watcher.wait(timeout=30)
+
+
+def check_farm_replica_budget(run, verify, root):
+    # A replica occupies space on each destination. The controller retains
+    # one job, so a large farm must still start at the quoted RAM limit.
+    paths = [root / f"replica-{i}" for i in range(64)]
+    for path in paths:
+        path.mkdir()
+    runtime = ["--compute", "off", "-d", "cpu", "-j", 1, "--construction", "incremental",
+               "--destination-temp", "off", "--window-bytes", "64K", "--checkpoint-bytes", "64K",
+               "--batch-members", 1, "--directory-only"]
+    fresh = ["-k", 18, "--farming-max-eligible-groups", 4, "--group-members", 1, "--max-groups", 1,
+             "--max-total-members", 1, "--capacity-bytes", "2G", "--leave-free", 0,
+             "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    preview = json.loads(run("plan", *paths, *runtime, *fresh, "-M", "512M", "--json").stdout)
+    limit = f"{((preview['construction_minimum_bytes'] + (1 << 20) - 1) >> 20) + 1}M"
+    run("fill", *paths, *runtime, *fresh, "-M", limit, point="published", code=86)
+    run("drain", paths[0], "--policy-only", "--quiet")
+    run("fill", *paths, *runtime, "--resume", "-M", limit)
+    published, = (plot for path in paths for plot in path.glob("*.gplot"))
+    verify(published)
+
+
+def check_extension_collisions(run, verify, root, runtime):
+    # Reproduce an expansion on another copy of the same seeded job. A
+    # matching file on any participating drive still owns its identity.
+    additions = []
+    for i in range(2):
+        original, added = root / f"original {i}", root / f"added {i}"
+        original.mkdir()
+        added.mkdir()
+        run("fill", original, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+            "--group-members", 1, "--max-groups", 2, "--max-total-members", 2,
+            "--capacity-bytes", "64M", "--leave-free", 0, "--quiet")
+        extension = [original, added, *runtime, "--farming-max-eligible-groups", 8]
+        additions.append(added)
+        if not i:
+            run("fill", "--extend", *extension, "--quiet")
+    expected = sorted(additions[0].glob("*.gplot"), key=lambda p: header(p)[4])
+    assert len(expected) == 2
+    review = root / "unoccupied extension.plan"
+    run("plan", *extension, "--save-plan", review)
+    for source, destination in zip(expected, [added, original]):
+        archive = destination / "archived group"
+        shutil.copyfile(source, archive)
+        added_files = snapshot(added, observations=False)
+        for command in (["plan", *extension], ["fill", "--extend", *extension],
+                        ["fill", "--from-plan", review, *runtime]):
+            before = snapshot(original, observations=False)
+            refusal = run(*command, code=2)
+            assert "already has a matching group" in refusal.stderr and str(archive) in refusal.stderr, refusal
+            assert snapshot(added, observations=False) == added_files
+            after = snapshot(original, observations=False)
+            if "--extend" in command:
+                # The coordinator records an unsuccessful policy request.
+                for record in after.keys() - before.keys():
+                    assert re.fullmatch(r"grow-farm\.update(\.lock|-[0-9a-f]{64}\.(request|accepted|refused))",
+                                        Path(record).name), record
+                    del after[record]
+            assert after == before
+        run("pause", original, "--policy-only", "--quiet")
+        paused = root / "paused extension.plan"
+        refusal = run("plan", *extension, "--save-plan", paused, code=2)
+        assert str(archive) in refusal.stderr and not paused.exists()
+        run("resume", original, "--policy-only", "--quiet")
+        archive.unlink()
+    run("fill", "--from-plan", review, *runtime, "--quiet")
+    assert sorted(digest(p) for p in added.glob("*.gplot")) == sorted(map(digest, expected))
+    verify(next(added.glob("*.gplot")))
+
+    # A wider limit on the same drive also admits fresh identities. Review
+    # with an empty archive, then hide a matching file before applying it.
+    limited, extra = root / "one group", root / "independent addition"
+    limited.mkdir()
+    extra.mkdir()
+    run("fill", limited, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--leave-free", 0, "--quiet")
+    limits = [limited, *runtime, "--max-groups", 2, "--max-total-members", 2, "--farming-max-eligible-groups", 8]
+    review = root / "wider limit.plan"
+    run("plan", *limits, "--save-plan", review)
+    plan = private_record(limited, "grow-farm.plan")
+    previous = plan.read_bytes()
+    archive = limited / "archive"
+    archive.mkdir()
+    second = max(original.glob("*.gplot"), key=lambda p: header(p)[4])
+    copy = archive / "renamed"
+    shutil.copyfile(second, copy)
+    commands = (["plan", *limits], ["fill", "--update", *limits], ["fill", "--from-plan", review, *runtime])
+    if os.name == "posix" and os.geteuid() != 0:
+        archive.chmod(0)
+        try:
+            for command in commands:
+                refused = run(*command, code=2)
+                assert str(archive) in refused.stderr and plan.read_bytes() == previous, refused
+        finally:
+            archive.chmod(0o700)
+    for command in commands:
+        refused = run(*command, code=2)
+        assert str(copy) in refused.stderr and plan.read_bytes() == previous, refused
+
+    # With the original one-group limit, the next ordinal on this completed
+    # lane is only a placeholder. A different drive can start independently.
+    run("fill", "--extend", limited, extra, *runtime, "--farming-max-eligible-groups", 8, "--quiet")
+    added_file, = extra.glob("*.gplot")
+    assert len(list(limited.glob("*.gplot"))) == 1 and digest(copy) == digest(second) != digest(added_file)
+    verify(added_file)
+
+
+def check_external_expansion(run, verify, root, runtime):
+    # Existing files can be finished from checkpoints. A newly attached
+    # drive needs a fresh scratch grant before the expansion is committed.
+    old, new, temp = (root / name for name in ("original drive", "extra drive", "extra scratch"))
+    for directory in (old, new, temp):
+        directory.mkdir()
+    run("fill", old, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        "--group-members", 2, "--farming-future-filter-bits", 0, "--farming-max-eligible-groups", 2,
+        "--max-groups", 2, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--temp-dir", temp, "--destination-temp", "off", "--scratch-write-limit", "64KiB/day", "--quiet")
+    original = private_record(old, "grow-farm.plan")
+    before = digest(original)
+    request = [old, new, *runtime, "--construction", "external", "--batch-members", 1,
+               "--destination-temp", "off", "--farming-max-eligible-groups", 4]
+    preview = root / "extension.plan"
+    for extra, hint in (([], "--temp-dir"),
+                        (["--temp-dir", temp, "--scratch-write-limit", "unlimited", "--temp-capacity-bytes", "64KiB"], "--temp-capacity-bytes"),
+                        (["--temp-dir", temp], "--scratch-write-limit"),
+                        (["--temp-dir", temp, "--scratch-write-limit", "64KiB"], "--scratch-write-limit")):
+        refused = run("plan", *request, *extra, "--save-plan", preview, code=2)
+        assert hint in refused.stderr and not preview.exists(), refused.stderr
+        refused = run("fill", "--extend", *request, *extra, "--quiet", code=2)
+        assert hint in refused.stderr, refused.stderr
+        assert digest(original) == before and not any(new.iterdir()) and not any(temp.iterdir())
+    enough = [*request, "--temp-dir", temp, "--temp-capacity-bytes", "32MiB", "--scratch-write-limit", "unlimited"]
+    run("plan", *enough, "--save-plan", preview)
+    run("fill", "--extend", *enough, "--quiet")
+    assert digest(original) == digest(private_record(new, "grow-farm.plan")) != before
+    verify(next(new.glob("*.gplot")))
+
+    # A small fresh grant can fit even though the original drive needs a
+    # larger saved grant. Check both jobs before writing a new revision.
+    started, extra, scratch, other = (root / name for name in
+                                      ("interrupted", "empty", "held scratch", "other scratch"))
+    for directory in (started, extra, scratch, other):
+        directory.mkdir()
+    common = [*runtime, "--batch-members", 1, "--destination-temp", "off"]
+    run("fill", started, *common, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        "--group-members", 3, "--farming-future-filter-bits", 0, "--farming-max-eligible-groups", 2,
+        "--max-groups", 2, "--max-total-members", 6, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--construction", "external", "--temp-dir", scratch, "--temp-capacity-bytes", "32M",
+        point="external-run-after-checkpoint", code=86)
+    request = [started, extra, *common, "--farming-max-eligible-groups", 4]
+    plan = private_record(started, "grow-farm.plan")
+    before = digest(plan), snapshot(scratch)
+    for mode in ("auto", "external"):
+        for selected, limit, hint in ((other, "32M", "--temp-dir"), (scratch, "3M", "--temp-capacity-bytes")):
+            options = [*request, "--construction", mode, "--temp-dir", selected, "--temp-capacity-bytes", limit]
+            for action in (["plan"], ["fill", "--extend"]):
+                refused = run(*action, *options, "--quiet", code=2)
+                assert hint in refused.stderr, refused.stderr
+                assert (digest(plan), snapshot(scratch)) == before and not any(extra.iterdir()) and not any(other.iterdir())
+    # The same capacity can be used again after the interrupted group completes.
+    enough = [*request, "--construction", "external", "--temp-dir", scratch, "--temp-capacity-bytes", "32M"]
+    run("plan", *enough, "--quiet")
+    run("fill", "--extend", *enough, "--quiet")
+    verify(next(started.glob("*.gplot")))
+    verify(next(extra.glob("*.gplot")))
+
+    # A completed group can leave unrelated data behind in a retired
+    # scratch directory. It still counts against the next writer's cap.
+    done, empty, held = (root / name for name in ("finished group", "new drive", "preserved scratch"))
+    for directory in (done, empty, held):
+        directory.mkdir()
+    run("fill", done, *common, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        "--group-members", 3, "--farming-future-filter-bits", 0, "--farming-max-eligible-groups", 2,
+        "--max-groups", 2, "--max-total-members", 6, "--capacity-bytes", "32M", "--leave-free", 0,
+        "--construction", "external", "--temp-dir", held, "--temp-capacity-bytes", "32M",
+        point="external-handoff-retired", code=86)
+    namespace, = (p for p in held.iterdir() if p.is_dir())
+    preserved = namespace / "preserved"
+    preserved.write_bytes(os.urandom(32768))
+    request = [done, empty, *common, "--construction", "auto", "--farming-max-eligible-groups", 4, "-t", held]
+    plan = private_record(done, "grow-farm.plan")
+    for published in (False, True):
+        if published:
+            run("fill", done, "--resume", *common, "--construction", "auto", "-t", held, "--quiet")
+            assert list(done.glob("*.gplot")) and preserved.is_file()
+        before = digest(plan), snapshot(held)
+        for action in (["plan"], ["fill", "--extend"]):
+            refused = run(*action, *request, "--temp-capacity-bytes", "1K", "--quiet", code=2)
+            assert str(held) in refused.stderr and "--temp-capacity-bytes" in refused.stderr, refused.stderr
+            assert (digest(plan), snapshot(held)) == before and not any(empty.iterdir())
+    run("fill", "--extend", *request, "--temp-capacity-bytes", "32M", "--quiet")
+    assert snapshot(held) == before[1]
+    verify(next(empty.glob("*.gplot")))
 
 
 def check_farm_guided_plans(run, command, verify, root):
@@ -867,6 +1221,8 @@ def check_farm_guided_plans(run, command, verify, root):
         for action in (("plan",), ("fill", "--plan-only")):
             plan = json.loads(run(*action, *bounded, "--json", code=2).stdout)
             assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
+            assert plan["construction_minimum_bytes"] > plan["construction_budget_bytes"] == int(cap[:-1]) << 20
+            assert plan["construction_budget_source"] == "--max-host-ram" and "cpu_generation_passes" not in plan
             assert "--max-host-ram" in plan["infeasibility_reason"]
         guidance = run("plan", *bounded, "-v", code=2).stdout
         assert "construction is blocked" in guidance and "raise --max-host-ram" in guidance
@@ -884,19 +1240,90 @@ def check_farm_guided_plans(run, command, verify, root):
             assert json.loads(run("plan", *retry, "-M", minimum - 1, code=2).stdout)["construction_ram"] == "insufficient"
     fits = json.loads(run("plan", *admission, "-k", 18, "-M", "512M", "--capacity-bytes", "64M", "--json").stdout)
     assert fits["farming_feasible"] and fits["feasible"] and fits["construction_ram"] == "minimum-fits", fits
+    assert fits["cpu_generation_passes"] == 1 and "cpu_single_pass_bytes" not in fits
+    # Use the reported limit for the next preview, including any extra
+    # codec RAM. Small CI runners can have less than one k28 worker free.
+    local = [*admission, "-k", 28, "--capacity-bytes", "4G", "--member-storage", "compact"]
+    preview = json.loads(run("plan", *local, "-M", "3456M", "--json", code=(0, 2)).stdout)
+    if preview["construction_ram"] == "minimum-fits":
+        assert preview["cpu_generation_passes"] == 3, preview
+        target = preview["cpu_single_pass_bytes"]
+        assert target > 3840 << 20 and target % (1 << 20) == 0
+        human = run("plan", *local, "-M", "3456M").stdout
+        assert "3 passes" in human and f"{(target + (1 << 20) - 1) >> 20} MiB including assembly" in human
+        for limit, passes in ((target - 1, 2), (target, 1)):
+            retry = json.loads(run("fill", "--plan-only", *local, "-M", limit, "--json", code=(0, 2)).stdout)
+            if retry["construction_budget_bytes"] == limit:
+                assert retry["cpu_generation_passes"] == passes, retry
+            else:
+                assert retry["construction_budget_source"] == "available host memory"
+    else:
+        assert preview["construction_budget_source"] == "available host memory", preview
+    # Selecting one CPU node must leave the same RAM available as a direct
+    # CPU job. Neither an explicit thread cap nor an unusable GPU can force
+    # a private transport partition that makes an otherwise viable job fail.
+    node = available_cpu_node(run("devices", environment=CPU_ENVIRONMENT).stdout)
+    direct = [directory, "--compute", "off", "--capacity-bytes", "4G",
+              "--group-members", 1, "--max-total-members", 1, "--leave-free", 0, "--workers", 1,
+              "--max-vram", "1M", "--member-storage", "compact", "--json"]
+    small = [*direct, "-M", "3456M"]
+    for selection in (["-d", node], ["-d", node, "--offer-ram", "4G"], ["-d", "all"], ["-d", node, "-s", 17],
+                      ["--offer-cpus", 1], ["--offer-cpus", 1, "-k", 28], ["--offer-vram", "1M"]):
+        quote = json.loads(run("plan", *small, *selection, code=(0, 2), environment=CPU_ENVIRONMENT).stdout)
+        if quote["construction_budget_source"] == "available host memory":
+            continue
+        assert quote["construction_budget_bytes"] == 3456 << 20 and quote["cpu_generation_passes"] == 3, quote
+    limited = json.loads(run("plan", *small, "-d", node, "--offer-ram", "1G",
+                             code=2, environment=CPU_ENVIRONMENT).stdout)
+    assert limited["construction_ram"] == "insufficient", limited
+    hint = re.search(r"raise --offer-ram to (\d+M)", limited["construction_next"])
+    assert hint, limited
+    if limited["construction_budget_source"] == "--offer-ram":
+        assert limited["construction_budget_bytes"] == 1 << 30
+        retry = json.loads(run("plan", *small, "-d", node, "--offer-ram", hint[1],
+                               code=(0, 2), environment=CPU_ENVIRONMENT).stdout)
+        if retry["construction_budget_source"] != "available host memory":
+            assert retry["feasible"] and retry["cpu_generation_passes"] == 3, retry
+            assert retry["cpu_single_pass_offer_bytes"] > retry["construction_minimum_bytes"]
+    # More host RAM must not turn an eligible CPU into a separate worker
+    # whose receive buffers leave the writer short of RAM.
+    for extra in (["--offer-cpus", 1], ["-d", node, "--offer-ram", "4G"]):
+        quote = json.loads(run("plan", *direct, "-M", "5G", *extra, code=(0, 2), environment=CPU_ENVIRONMENT).stdout)
+        if quote["construction_budget_source"] != "available host memory":
+            assert quote["construction_budget_bytes"] == 5 << 30 and quote["cpu_generation_passes"] == 1, quote
+    assert not list(directory.iterdir())
+    # A compact CPU producer shares the job limit with the group writer.
+    # Quoting a larger limit must not move the minimum for the same work.
+    shared = [*local, "--construction", "auto", "--window-bytes", "16M", "--json"]
+    minimum = None
+    for limit, passes in ((3200, None), (3456, 3), (3712, 2), (4096, 1), (5120, 1)):
+        quote = json.loads(run("plan", *shared, "-M", f"{limit}M", code=(0, 2)).stdout)
+        if minimum is None:
+            minimum = quote["construction_minimum_bytes"]
+            assert 3200 << 20 < minimum < 3456 << 20, quote
+        assert quote["construction_minimum_bytes"] == minimum, quote
+        if quote["construction_budget_bytes"] == limit << 20:
+            assert quote.get("cpu_generation_passes") == passes, quote
+            if passes and passes > 1:
+                assert quote["cpu_single_pass_bytes"] <= 4096 << 20, quote
+    # A manually widened assembly window still has to fit.
+    wide = json.loads(run("plan", *shared, "--window-bytes", "64M", "-M", "4G", code=(0, 2)).stdout)
+    if wide["construction_budget_bytes"] == 4 << 30:
+        assert wide["cpu_generation_passes"] == 2 and wide["cpu_single_pass_bytes"] > 4 << 30, wide
     if os.name != "nt":
         # The printed command should run verbatim with side-by-side installs,
         # quoted paths and command-line overrides of the user's [fill] defaults.
         program = directory.parent / "user's xchplot2-cuda"
         program.symlink_to(command("plan")[0])
-        for verb in ("plan", "fill"):
+        for verb in ("plan", "fill", "verify", "bench"):
             help_text = subprocess.check_output([program, verb, "--help"], text=True)
-            assert shlex.split(help_text.splitlines()[0])[:3] == ["Usage:", program.name, verb], help_text
+            assert shlex.split(help_text.splitlines()[0])[:3] == ["Usage:", str(program), verb], help_text
         config = root / "user's settings.toml"
-        config.write_text('[fill]\npace = "1/day"\nio-overlap = "off"\nmax-vram = "1G"\n')
+        config.write_text('[fill]\npaths-from = "unrelated.list"\npace = "1/day"\nio-overlap = "off"\n'
+                          'max-vram = "1G"\nharvester = "missing-profile.json"\n')
         review = root / "user's plan"
         overrides = ["--config", config, "--max-vram", "0", "--vram-margin", "0",
-                     "--pace", "unlimited", "--io-overlap", "on", "--checkpoint-bytes", "auto"]
+                     "--pace", "unlimited", "--io-overlap", "on", "--checkpoint-bytes", "auto", "--harvester", "off"]
         preview = subprocess.run([program, "fill", "--plan-only", *map(str, admission), "-k", "18", "-M",
                                   "512M", "--capacity-bytes", "64M", "--save-plan", review, *map(str, overrides)],
                                  check=True, text=True, capture_output=True, timeout=60)
@@ -905,10 +1332,59 @@ def check_farm_guided_plans(run, command, verify, root):
         for flag, value in zip(overrides[::2], overrides[1::2]):
             assert argv[argv.index(flag) + 1] == str(value), argv
         subprocess.run([*argv[:-4], "--plan-only"], check=True, text=True, capture_output=True, timeout=60)
+        # A CPU-only preview must not pin future pool work to the CPU. Local
+        # monitoring uses the selected installation and the reviewed limits.
+        config.write_text('[fill]\nresume = true\nharvester = "missing-profile.json"\n')
+        local = ["--harvester", "local", "--chia-root", root / "reader's root",
+                 "--chia-executable", root / "missing-chia", "--backend", "auto"]
+        preview = run("plan", *unavailable, "--config", config, "--no-resume", *local,
+                      "--compute", "auto", "--compute-directory", root / "reader preview pool",
+                      "--farming-memory-bytes", 1, "--alternative", "memory", "--save-plan", root / "local.plan",
+                      environment=CPU_ENVIRONMENT)
+        argv = shlex.split(next(line[6:] for line in preview.stdout.splitlines() if line.startswith("Next: ")))
+        assert "--no-resume" in argv, argv
+        for flag, value in zip(local[::2], local[1::2]):
+            assert argv[argv.index(flag) + 1] == str(value), argv
+        replay = json.loads(run(*argv[1:-4], "--plan-only", "--json", environment=CPU_ENVIRONMENT).stdout)
+        assert replay["feasible"] and replay["memory_bytes"] == replay["required_reader_memory_bytes"], replay
+        refused = run(*argv[1:-4], "--plan-only", "--farming-memory-bytes", 1, code=2, environment=CPU_ENVIRONMENT)
+        assert "--farming-memory-bytes differs" in refused.stderr
+        # The saved layout contains an imported profile. It should not
+        # depend on that file or pick up an unrelated configured local reader.
+        config.write_text('[fill]\nreplot = true\nharvester = "local"\nchia-root = "unused root"\nchia-executable = "unused chia"\n')
+        profile = root / "portable reader.json"
+        run("plan", "--farming-cores", 3, "--save-profile", profile)
+        preview = run("fill", "--plan-only", *unavailable, "-d", "cpu", "--config", config, "--no-replot",
+                      "--harvester", profile, "--save-plan", root / "imported.plan")
+        argv = shlex.split(next(line[6:] for line in preview.stdout.splitlines() if line.startswith("Next: ")))
+        assert "--no-replot" in argv and argv[argv.index("--harvester") + 1] == "off" and str(profile) not in argv, argv
+        profile.rename(root / "offline reader.json")
+        replay = json.loads(run(*argv[1:-4], "--plan-only", "--json").stdout)
+        assert replay["feasible"] and replay["harvester_cores"] == 3, replay
+        refused = run(*argv[1:-4], "--plan-only", "--chia-root", root, code=2)
+        assert "--harvester local" in refused.stderr
+        paced = run(*argv[1:-4], "--plan-only", "--pace", "transition").stdout
+        assert "--chia-root" in paced and "--chia-executable" in paced
         assert not list(directory.iterdir())
     # A fresh automatic fill on a CPU-only host must price the same local
     # producer, even if the single NUMA node needs no private worker service.
     pool = root / "CPU-only preview pool"
+    # A default fill keeps the listener when it fits. Following the CPU
+    # recommendation should buy a single pass without disabling the pool.
+    automatic_compact = [*shared, "--compute", "auto", "--compute-directory", pool]
+    pooled = json.loads(run("plan", *automatic_compact, "-M", "3456M", "--json",
+                            code=(0, 2), environment=CPU_ENVIRONMENT).stdout)
+    if pooled["construction_ram"] == "minimum-fits":
+        direct = json.loads(run("plan", *shared, "-M", "3456M", environment=CPU_ENVIRONMENT).stdout)
+        broker = pooled["cpu_broker_bytes"]
+        assert broker > 0 and pooled["cpu_single_pass_bytes"] == direct["cpu_single_pass_bytes"] + broker
+        assert pooled["construction_minimum_bytes"] == direct["construction_minimum_bytes"]
+        for limit, passes in ((pooled["cpu_single_pass_bytes"] - 1, 2), (pooled["cpu_single_pass_bytes"], 1)):
+            retry = json.loads(run("fill", "--plan-only", *automatic_compact, "-M", limit,
+                                   code=(0, 2), environment=CPU_ENVIRONMENT).stdout)
+            if retry["construction_budget_bytes"] == limit:
+                assert retry["cpu_generation_passes"] == passes, retry
+    assert not pool.exists() and not list(directory.iterdir())
     automatic = [directory, "--compute-directory", pool, "--max-total-members", 1, "--workers", 1,
                  "--member-storage", "raw", "-k", 18, "--capacity-bytes", "64M", "-M", "16M"]
     for compute in ([], ["--compute", "off"]):
@@ -951,6 +1427,38 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "--max-host-ram" in result.stderr and not list(blocked_fill.rglob("grow-farm.plan*"))
     run("fill", *raw, "-M", "512M", "--quiet")
     verify(next(blocked_fill.glob("*.gplot")))
+    # External construction also pays for scratch readers and the write
+    # queue. A wider group can need more readers even with one CPU worker.
+    for storage, count in (("raw", 1), ("compact", 6)):
+        external = root / f"external {storage}"
+        scratch = root / f"external scratch {storage}"
+        external.mkdir()
+        scratch.mkdir()
+        job = [external, "--compute", "off", "-d", node, "--workers", 1, "-k", 18, "--capacity-bytes", "64M",
+               "--group-members", count, "--max-total-members", count, "--max-groups", 1, "--leave-free", 0,
+               "--member-storage", storage, "--window-bytes", "4M", "--construction", "external",
+               "--temp-dir", scratch, "--temp-capacity-bytes", "128M", "--destination-temp", "off",
+               "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+        quote = json.loads(run("plan", *job, "-M", "100M", "--json", code=2).stdout)
+        assert quote["construction_ram"] == "insufficient", quote
+        hint = re.search(r"raise --max-host-ram to (\d+M)", quote["construction_next"])
+        assert hint and hint[0] in run("fill", *job, "-M", "100M", code=2).stderr, quote
+        assert not list(external.iterdir()) and not list(scratch.iterdir())
+        run("fill", *job, "-M", hint[1], "--quiet")
+        published, = external.glob("*.gplot")
+        verify(published)
+    # Both independent limits can be too low. Quote them together and
+    # admit a real member at the recommended values.
+    capped = root / "limited generation"
+    capped.mkdir()
+    job = [capped, "--compute", "off", "-d", node, "--workers", 1, "-k", 18, "--capacity-bytes", "64M",
+           "--group-members", 1, "--max-total-members", 1, "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    blocked = run("fill", *job, "-M", "160M", "--offer-ram", "8M", code=2)
+    assert not list(capped.iterdir())
+    suggestions = dict(re.findall(r"raise (--[a-z-]+) to (\d+M)", blocked.stderr))
+    assert suggestions.keys() == {"--max-host-ram", "--offer-ram"}, blocked
+    run("fill", *job, "--max-host-ram", suggestions["--max-host-ram"], "--offer-ram", suggestions["--offer-ram"])
+    verify(next(capped.glob("*.gplot")))
     # A loaded local reader on the destination must not take the RAM that
     # admits the only available CPU producer. The idle log needs no RPC.
     monitored = root / "tight monitored fill"
@@ -967,11 +1475,20 @@ def check_farm_guided_plans(run, command, verify, root):
     run("fill", monitored, *admission[1:], "-k", 24, "-M", "784M", "--capacity-bytes", "256M",
         "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "--quiet", environment=environment)
     verify(next(monitored.glob("*.gplot")))
+    check_farm_replica_budget(run, verify, root)
     check_farm_scratch_recovery(run, verify, root, runtime)
     fresh = root / "fresh resource limits"
     fresh.mkdir()
-    missing = run("fill", fresh, *runtime, "-k", 18, "--max-total-members", 1, code=2)
-    assert "-f FARMER_PK -c POOL_ADDRESS" in missing.stderr and "--seed" not in missing.stderr
+    for args, code in ((["fill", fresh, *runtime, "-k", 18, "--max-total-members", 1], 2),
+                       (["plot", "-k", 18, "-o", fresh], 1)):
+        missing = run(*args, code=code).stderr
+        assert "-f FARMER_KEY -c POOL_ADDRESS" in missing and "--seed" not in missing
+        assert "chia keys show" in missing and "chia plotnft show" in missing
+        farmer = run(*args, "--pool-ph", POOL, code=code).stderr
+        assert "-f FARMER_KEY" in farmer and "-c POOL_ADDRESS" not in farmer, farmer
+        contract = run(*args, "-f", FARMER, code=code).stderr
+        assert "-c POOL_ADDRESS" in contract and "--pool-ph" in contract and "-f FARMER_KEY" not in contract, contract
+        assert not list(fresh.iterdir())
     mistaken = root / "file instead of destination"
     mistaken.write_bytes(b"unrelated file")
     mistake = run("plan", mistaken, code=2)
@@ -980,7 +1497,7 @@ def check_farm_guided_plans(run, command, verify, root):
     capped = [fresh, *runtime, "-k", 28, "--max-total-members", 1, "--capacity-bytes", "4M"]
     assert "no members forecast to fit" in run("plan", *capped).stdout
     assert "--capacity-bytes" in json.loads(run("plan", *capped, "--json").stdout)["construction_next"]
-    no_room = run("plan", fresh, *runtime, "--leave-free", shutil.disk_usage(fresh).free + (128 << 20), code=2)
+    no_room = run("plan", fresh, *runtime, "--leave-free", shutil.disk_usage(fresh).total + (128 << 20), code=2)
     assert str(fresh) in no_room.stderr and "--leave-free" in no_room.stderr and "Free space" in no_room.stderr
     assert Path(no_room.args[0]).name in no_room.stderr and " plan --replot." in no_room.stderr
     assert not list(fresh.iterdir())
@@ -988,10 +1505,12 @@ def check_farm_guided_plans(run, command, verify, root):
         # Exercise different filesystem capacities without filling either one.
         with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="xchplot2-full-drive-") as mounted:
             smaller = Path(mounted)
-            left, right = (shutil.disk_usage(path).free for path in (smaller, fresh))
-            if left + (128 << 20) < right and smaller.stat().st_dev != fresh.stat().st_dev:
+            # Other jobs can release space in /dev/shm between preview and
+            # restart. Keep this drive below the threshold for the whole test.
+            ceiling = shutil.disk_usage(smaller).total
+            if ceiling + (128 << 20) < shutil.disk_usage(fresh).free and smaller.stat().st_dev != fresh.stat().st_dev:
                 mixed = [smaller, fresh, *runtime, "-k", 18, "--group-members", 1, "--max-total-members", 1,
-                         "--max-groups", 1, "--destination-temp", "off", "--leave-free", left + (16 << 20)]
+                         "--max-groups", 1, "--destination-temp", "off", "--leave-free", ceiling + (16 << 20)]
                 preview = json.loads(run("plan", *mixed, "--json").stdout)
                 assert preview["required_destinations"] == 1
                 skipped, = preview["skipped_full_destinations"]
@@ -1011,9 +1530,12 @@ def check_farm_guided_plans(run, command, verify, root):
                    "--farming-max-eligible-groups", 2, "--construction", "external", "--json"]
         assert "--temp-dir" in run(*options, code=2).stderr
         assert "scratch" in run(*options, "--temp-dir", root / "missing", code=2).stderr
+        saved = root / "insufficient scratch.plan"
+        save = [] if command_prefix == ["fill"] else ["--save-plan", saved]
+        refused = run(*options, "--temp-dir", root, "--temp-capacity-bytes", "64KiB", *save, code=2)
+        assert "--temp-capacity-bytes" in refused.stderr and "--construction auto" in refused.stderr
+        assert "--max-host-ram" not in refused.stderr and not saved.exists() and not any(directory.iterdir())
         for allowance in ("64KiB", "64KiB/day"):
-            saved = root / "insufficient scratch.plan"
-            save = [] if command_prefix == ["fill"] else ["--save-plan", saved]
             refused = run(*options, "--temp-dir", root, "--scratch-write-limit", allowance, *save, code=2)
             assert "--scratch-write-limit" in refused.stderr and "65536 bytes remain" in refused.stderr
             assert "--construction incremental" in refused.stderr and not saved.exists()
@@ -1021,6 +1543,21 @@ def check_farm_guided_plans(run, command, verify, root):
         if command_prefix != ["fill"]:
             assert json.loads(run(*options, "--temp-dir", root).stdout)["farming_plan"]
         assert not any(directory.iterdir())
+    check_extension_collisions(run, verify, root, runtime)
+    check_external_expansion(run, verify, root, runtime)
+    for mode in (["--scratch-write-limit", 0], ["--construction", "incremental"]):
+        forecast = json.loads(run("plan", *unavailable, *mode, "--temp-dir", root, "--json").stdout)["completion_forecast"]
+        assert "scratch I/O" not in forecast["unmeasured_costs"], forecast
+    serial = root / "reused scratch"
+    serial.mkdir()
+    result = json.loads(run("fill", serial, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+                            "--construction", "external", "--batch-members", 1, "--group-members", 3,
+                            "--max-groups", 3, "--max-total-members", 9, "--farming-max-eligible-groups", 3,
+                            "--farming-future-filter-bits", 0, "--generation-overlap", "off",
+                            "--capacity-bytes", "32M", "--leave-free", 0, "--destination-temp", "off",
+                            "--temp-dir", root, "--temp-capacity-bytes", "3M", "--scratch-write-limit", "64M",
+                            "--json").stdout.splitlines()[-1])
+    assert result["members"] == 9 and 0 < result["scratch_peak_bytes"] <= 3 << 20, result
     without_scratch = root / "write-limited farm"
     without_scratch.mkdir()
     result = json.loads(run("fill", without_scratch, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL,
@@ -1077,33 +1614,41 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "scratch_write_limit_bytes" not in unbounded and allowance([]) == left
     # The interrupted writer reserved credit for its final batch. Lower
     # the window to exactly that charge and interrupt the scheduled retry.
-    interrupt_waiting_fill(command, root / "daily limit.log", "Daily scratch limit", "fill", scratch_job,
-                           *external, "--scratch-write-limit", f"{(1 << 30) - left}/day")
+    check_waiting_fill(command, root / "daily limit.log", "Daily scratch limit", "fill", scratch_job,
+                       *external, "--scratch-write-limit", f"{(1 << 30) - left}/day")
     assert allowance([], (1 << 30) - left) == 0 and allowance(daily) == left and not list(scratch_job.glob("*.gplot"))
     run("fill", scratch_job, *external, *configured)
     verify(next(scratch_job.glob("*.gplot")))
     assert 0 < allowance([]) < left
     constrained = [*limits, "--farming-memory-bytes", 1]
     before = snapshot(directory)
+    variants = root / "guided resource variants"
+    variants.mkdir()
+    # A lower cap must be possible on at least one destination, regardless of the total.
+    single = run("plan", directory, variants, *runtime, *constrained, "--max-total-members", 1,
+                 "--farming-max-eligible-groups", 2, code=2).stdout
+    assert "plan --alternative memory DIR" in single and "--alternative capacity" not in single, single
     baseline = json.loads(run("plan", directory, *constrained, "--json", code=2).stdout)
     assert not baseline["feasible"] and {item["name"] for item in baseline["model_alternatives"]} >= {"memory", "eligible-groups"}
     partial = root / "still constrained.plan"
     incomplete = json.loads(run("plan", directory, *constrained, "--alternative", "memory",
                                 "--save-plan", partial, "--json", code=2).stdout)
     assert not incomplete["feasible"] and incomplete["saved_preview"] == "" and not partial.exists()
+    guidance = run("plan", directory, *constrained, "--alternative", "memory", code=2).stdout
+    assert "plan --alternative memory,eligible-groups DIR" in guidance, guidance
     for name in ("", "unknown", "memory,", "memory,memory", "capacity,memory"):
         run("plan", directory, *constrained, "--alternative", name, "--save-plan", partial, code=2)
         assert not partial.exists() and snapshot(directory) == before
     review = root / "guided resources.plan"
-    selected = json.loads(run("plan", directory, *constrained, "--alternative", "memory,eligible-groups",
-                              "--save-plan", review, "--json").stdout)
+    selection = [directory, *constrained, "--alternative", "memory,eligible-groups"]
+    guidance = run("plan", *selection).stdout
+    assert "--save-plan FILE" in guidance and "fill --from-plan" in guidance and "Saving a plan is optional" not in guidance
+    selected = json.loads(run("plan", *selection, "--save-plan", review, "--json").stdout)
     assert selected["feasible"] and selected["selected_alternative"] == "memory,eligible-groups"
     assert selected["alternative_before"]["memory_bytes"] == 1
     assert selected["alternative_after"]["memory_bytes"] >= selected["reader_memory_bytes"]
     assert selected["alternative_after"]["max_eligible_groups"] >= selected["certified_max_eligible_groups"]
     assert snapshot(directory) == before and SEED not in review.read_text(encoding="utf-8")
-    variants = root / "guided resource variants"
-    variants.mkdir()
     # The complete joint model supplies the storage service bound; use its
     # response rather than assuming the test filesystem has a fixed latency.
     deadline_ms = int(selected["response_bound_seconds"] * 1000) + 1
@@ -1127,6 +1672,10 @@ def check_farm_guided_plans(run, command, verify, root):
         if name == "lookup-workers":
             assert following["lookup_workers"] > prior["lookup_workers"]
             assert following["required_reader_memory_bytes"] > prior["required_reader_memory_bytes"]
+            tight = [variants, *constrained, "--farming-max-eligible-groups", 2, *options]
+            guidance = run("plan", *tight, "--alternative", "memory,lookup-workers", code=2).stdout
+            assert "plan --alternative lookup-workers,memory DIR" in guidance, guidance
+            run("plan", *tight, "--alternative", "lookup-workers,memory")
         else:
             assert following["lookup_workers"] == prior["lookup_workers"]
         assert not list(variants.iterdir()) and SEED not in alternative.read_text(encoding="utf-8")
@@ -1153,6 +1702,7 @@ def check_farm_guided_plans(run, command, verify, root):
     capacity_options = [*limits, "--group-members", 1, "--max-groups", 8, "--max-total-members", 8,
                         "--farming-max-eligible-groups", 3]
     capacity_baseline = json.loads(run("plan", capacity_dir, *capacity_options, "--json", code=2).stdout)
+    assert "plan --alternative capacity DIR" in run("plan", capacity_dir, *capacity_options, code=2).stdout
     capacity_review = root / "guided capacity.plan"
     capacity = json.loads(run("plan", capacity_dir, *capacity_options, "--alternative", "capacity",
                               "--save-plan", capacity_review, "--json").stdout)
@@ -1170,7 +1720,7 @@ def check_farm_guided_plans(run, command, verify, root):
     assert snapshot(capacity_dir) == completed_capacity, "a stale capacity preview changed committed work"
 
     before = snapshot(directory)
-    upgrade = root / "guided metadata upgrade.plan"
+    upgrade = root / "farm-upgrade.plan"
     if os.name != "nt":
         import fcntl
         descriptor = os.open(directory, os.O_RDONLY)
@@ -1181,21 +1731,28 @@ def check_farm_guided_plans(run, command, verify, root):
         finally:
             os.close(descriptor)
         assert snapshot(directory) == before
+    guidance = run("plan", directory, "--upgrade-job").stdout
+    assert "--save-plan FILE" in guidance and "fill --from-plan" in guidance
     upgraded = json.loads(run("plan", directory, "--upgrade-job", "--save-plan", upgrade, "--json").stdout)
     assert upgraded["feasible"] and upgraded["metadata_upgrade"]
     assert upgraded["manifest_reserved_bytes"] >= upgraded["original_manifest_reserved_bytes"]
     assert upgraded["update_reserved_bytes"] and upgraded["progress_reserved_bytes"]
     assert snapshot(directory) == before and all(digest(path) == value for path, value in hashes.items())
-    metadata = json.loads(run("plan", "--metadata-only", "--manifest", private_record(directory, "grow-farm.plan"), "--json").stdout)
+    metadata = json.loads(run("plan", "--metadata-only", "--manifest", private_record(directory, "grow-farm.plan"),
+                              "--json", cwd=root).stdout)
     recovery = metadata["recovery"]
     assert recovery["metadata_upgrade_review_supported"] and not recovery["metadata_upgrade_applied"]
     assert recovery["saved_sealed_files"] <= len(paths) and recovery["upgrade_review_command"] and recovery["apply_review_command"]
     assert recovery["remaining_scope"] == "saved-extents-include-unstarted-forecast-not-live-completion"
     inspected = json.loads(run("status", directory, "--inspect", "--json").stdout)
     assert inspected["destinations"][0]["completed_files"] == len(paths)
+    apply = ["fill", "--from-plan", upgrade, "--no-plan-only"]
     if os.name != "nt":
         assert shlex.split(recovery["upgrade_review_command"])[-3] == str(private_record(directory, "grow-farm.plan"))
-    run("fill", upgrade, *runtime, "--quiet")
+        apply = shlex.split(recovery["apply_review_command"])[1:]
+    settings = root / "preview by default.toml"
+    settings.write_text("[fill]\nplan-only = true\nresume = true\n", encoding="utf-8")
+    run(*apply, "--config", settings, *runtime, "--quiet")
     assert all(digest(path) == value for path, value in hashes.items())
     before = snapshot(directory)
     run("fill", upgrade, *runtime, code=2)
@@ -1224,7 +1781,7 @@ def check_farm_guided_plans(run, command, verify, root):
     applied_upgrade = json.loads(run("plan", "--metadata-only", "--manifest", manifest, "--json").stdout)
     # Upgrading restores the policy for this destination. Storage with hidden
     # backing records the same v10 policy inside its v11 storage schema.
-    previous_header = current.split(b"\n", 1)[0]
+    previous_header = current.split(b"\n", 1)[0].replace(b"-v14 pos2-1.0 ", b"-v", 1)
     schemas = {b"ordinary-group-farming-v10": 10, b"ordinary-group-farming-v11-policy-10": 11}
     assert manifest.read_bytes().split(b"\n", 1)[0] == previous_header
     assert applied_upgrade["schema_version"] == schemas[previous_header]
@@ -1294,6 +1851,47 @@ def check_farm_guided_plans(run, command, verify, root):
     assert published.parent == legacy_dir and header(published)[3] == 1 and not partial.exists()
     verify(published)
     print("PASS selectable resource/capacity previews, native bindings, fenced metadata upgrade and stale-policy refusal", flush=True)
+
+
+def check_farm_revised_limits(run, verify, root, runtime):
+    # A surviving writer keeps its original independent allocation, but
+    # newly started groups still have to obey the lower job limit on resume.
+    for scenario in ("started", "new", "short"):
+        a, b = (root / f"{scenario} member {name}" for name in ("a", "b"))
+        a.mkdir()
+        b.mkdir()
+        options = [*runtime, "--destination-temp", "off"]
+        initial = [a, b, *options, "-k", 18, "--group-members", 3, "--max-groups", 1,
+                   "--capacity-bytes", "64M", "--leave-free", 0, "-S", SEED, "-f", FARMER, "--pool-ph", POOL]
+        if scenario == "short":
+            run("fill", *initial, "--max-total-members", 1)
+        else:
+            run("fill", *initial, "--max-total-members", 3, code=86,
+                point="published" if scenario == "started" else "farm-plan-published:2")
+            if scenario == "started" and not list(a.glob("*.partial")):
+                a, b = b, a
+        run("pause", a, "--policy-only", "--quiet")
+        if scenario == "short":
+            run("fill", a, *options, "--max-groups", 2, "--max-total-members", 4)
+        b.rename(root / f"{scenario} absent member")
+        run("retire", a, "--destination", b, "--quiet", code=(0, 2))
+        if scenario == "short":
+            # One short completed group is the entire newly allowed prefix.
+            preview = json.loads(run("plan", a, *options, "--max-groups", 1, "--json").stdout)
+            forecast = preview["completion_forecast"]
+            assert forecast["remaining_members"] == forecast["remaining_member_limit"] == 0, forecast
+            continue
+        run("fill", a, *options, "--max-total-members", 2, "--quiet")
+        run("resume", a, "--policy-only", "--quiet")
+        expected = 3 if scenario == "started" else 2
+        if scenario == "new":
+            run("fill", a, *options, "--resume", point="published", code=86)
+        forecast = json.loads(run("plan", a, *options, "--json").stdout)["completion_forecast"]
+        assert forecast["remaining_members"] == forecast["remaining_member_limit"] == expected, forecast
+        run("fill", a, *options, "--resume")
+        plot, = a.glob("*.gplot")
+        assert header(plot)[3] == expected
+        verify(plot)
 
 
 def check_farm_membership_lifecycle(run, command, verify, root):
@@ -1426,6 +2024,20 @@ def check_farm_membership_lifecycle(run, command, verify, root):
         raise AssertionError("returned retirement did not reach its acknowledged reclamation boundary")
     frozen_quota = removed["capacity_bytes"]
     frozen_metadata = snapshot(member)
+    # The only mounted copy belongs to a retired drive. It can identify
+    # the missing peer, but cannot accept work or coordinate an update.
+    offline_survivor = retired / "offline survivor"
+    survivor.rename(offline_survivor)
+    try:
+        for verb in ("plan", "fill"):
+            message = run(verb, member, *runtime, code=2).stderr
+            assert "Retired drives" in message and "Reconnect" in message and str(survivor) in message, message
+        partial = run("fill", member, "--resume", "--allow-missing", *runtime, "--json", code=4)
+        totals = json.loads(partial.stdout.splitlines()[-1])
+        assert totals["stop_reason"] == "pending-replicas" and totals["members"] == 0
+        assert not survivor.exists() and snapshot(member) == frozen_metadata
+    finally:
+        offline_survivor.rename(survivor)
     member.rename(absent)
     added = [retired / ("added allocation member " + str(index)) for index in range(4)]
     for path in added:
@@ -1465,6 +2077,9 @@ def check_farm_membership_lifecycle(run, command, verify, root):
         run("retire", survivor, "--destination", peer, "--quiet", code=(0, 2))
         run("fill", survivor, *runtime, "--max-total-members", 1, "--quiet")
         run("resume", survivor, "--policy-only", "--quiet")
+        preview = json.loads(run("plan", survivor, *runtime, "--json").stdout)
+        forecast = preview["completion_forecast"]
+        assert forecast["source"] == "complete" and forecast["remaining_members"] == forecast["remaining_member_limit"] == 0, forecast
         for inspection in ([], ["--inspect"]):
             status = json.loads(run("status", survivor, *inspection, "--json", code=2).stdout)
             lane, = (d for d in status["destinations"] if d["membership"] == "member")
@@ -1472,6 +2087,8 @@ def check_farm_membership_lifecycle(run, command, verify, root):
             assert lane["reason"] == "total-member-limit" and lane["completed_members"] == 1 < lane["admitted_members"]
     finally:
         offline.rename(peer)
+
+    check_farm_revised_limits(run, verify, root, runtime)
 
     controlled = root / "resume starts idle work"
     controlled.mkdir()
@@ -1614,17 +2231,138 @@ def check_farm_v8_retirement(run, command, verify, root, legacy_run=None):
     print("PASS older v8 missing-member retirement retains original grants and fences native return", flush=True)
 
 
+def check_updated_group_repair(run, verify, root, runtime):
+    # The first group under new settings is missing. Its surviving sibling
+    # shares a family number with the older group, but not its identity.
+    directory = root / "repair across settings"
+    directory.mkdir()
+    run("fill", directory, *runtime, "-k", 18, "--group-members", 1, "--max-total-members", 1,
+        "--max-groups", 1, "--headroom-bytes", 0, "--capacity-bytes", "64M", "--seed", SEED,
+        "--pool-ph", POOL, "-f", FARMER, "--quiet")
+    first, = directory.glob("*.gplot")
+    run("fill", directory, *runtime, "--update", "--strength", 3, "--farming-max-eligible-groups", 4,
+        "--max-total-members", 3, "--max-groups", 3, "--quiet")
+    second, third = sorted(set(directory.glob("*.gplot")) - {first}, key=lambda path: header(path)[4])
+    assert header(first)[0] != header(second)[0] == header(third)[0]
+    assert header(second)[4] != header(third)[4]
+    expected = sorted(digest(path) for path in (first, second, third))
+    second.unlink()
+    inspected = json.loads(run("status", directory, "--inspect", "--json").stdout)
+    assert inspected["inspection_complete"] and inspected["destinations"][0]["missing_files"] == 1
+    preview = json.loads(run("plan", directory, *runtime, "--repair-only", "--json").stdout)
+    assert preview["destinations"][0]["missing_members"] == 1
+    run("fill", directory, *runtime, "--repair-only", "--quiet")
+    assert sorted(digest(path) for path in directory.glob("*.gplot")) == expected
+    verify(third)
+
+    # The selected original can itself occupy the member-based work path.
+    group, _, _, _, collection, _ = header(first)
+    member = hashlib.sha256(bytes.fromhex(group) + bytes([0, 0, collection])).hexdigest()
+    suspect = first.rename(directory / f"grow-group-{0:020d}-p{member}.gplot")
+    with suspect.open("r+b") as stream:
+        stream.truncate(2048)
+    damaged = digest(suspect)
+    repair = [directory, *runtime, "--repair-damaged", suspect]
+    preview = json.loads(run("plan", *repair, "--json").stdout)
+    backup = Path(preview["repair_backup"])
+    assert digest(suspect) == damaged and not backup.exists()
+    run("fill", *repair, point="initialized", code=86)
+    assert digest(backup) == damaged and not suspect.exists()
+    run("fill", directory, *runtime, "--repair-only", "--quiet")
+    assert digest(backup) == damaged and sorted(digest(p) for p in directory.glob("*.gplot")) == expected
+
+
+def copy_farm_destination(source, target):
+    if os.name == "nt":
+        # Relocated job records retain their owner and protected ACLs.
+        result = subprocess.run(["robocopy", source, target, "/E", "/COPY:DATSO", "/R:0", "/W:0"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert result.returncode == 1, (result.returncode, result.stdout)
+    else:
+        shutil.copytree(source, target)
+
+
+def check_move_with_update(run, root):
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1, "--directory-only", "--no-progress"]
+    a, b, c, offline = (root / ("move queued " + name) for name in ("a", "b", "c", "offline"))
+    a.mkdir()
+    b.mkdir()
+    run("fill", a, b, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 1,
+        "--max-groups", 1, "--max-total-members", 1, "--capacity-bytes", "64M", "--leave-free", 0,
+        *runtime, point="farm-plan-published:2", code=86)
+    copy_farm_destination(a, c)
+    a.rename(offline)
+    unchanged = snapshot(offline)
+    request = json.loads(run("fill", b, "--update", "--max-groups", 2, *runtime, "--json").stdout)
+    assert request["status"] == "queued", request
+    move = [b, "--relocate", a, c, *runtime]
+    before = [snapshot(p) for p in (b, c)]
+    review = root / "queued move.plan"
+    for args in (["plan", *move, "--save-plan", review], ["fill", "--resume", *move]):
+        blocked = run(*args, code=2)
+        assert "--cancel-update" in blocked.stderr, blocked
+        assert not review.exists() and before == [snapshot(p) for p in (b, c)]
+
+    # Older writers could stage every new replica before discovering an
+    # update. Recreate this ordering, then cancel without starting a writer.
+    saved = list((b / ".xchplot2").glob("grow-farm.update-" + request["request_id"] + ".*"))
+    assert saved
+    for record in saved:
+        record.rename(root / record.name)
+    if os.name != "nt":
+        import fcntl
+        with private_record(b, "grow-farm.update.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = run("fill", "--resume", *move, code=2)
+            assert "control request locks" in blocked.stderr, blocked
+            assert all(not private_record(p, "grow-farm.plan.next").exists() for p in (b, c))
+    run("fill", "--resume", *move, point="farm-plan-all-staged", code=86)
+    for record in saved:
+        (root / record.name).rename(record)
+    plans = [private_record(p, "grow-farm.plan.next") for p in (b, c)]
+    staged = [digest(p) for p in plans]
+    status = json.loads(run("status", b, "--json", code=(0, 2)).stdout)
+    assert status["update_status"] == "queued" and "--cancel-update" in status["diagnosis"]["next_safe_action"], status
+    if os.name != "nt":
+        with private_record(c, "grow-farm.update.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert "Nothing was cancelled" in run("fill", b, "--cancel-update", code=2).stderr
+    cancelled = json.loads(run("fill", b, "--cancel-update", "--json").stdout)
+    assert cancelled["status"] == "cancelled" and cancelled["all_members_available"], cancelled
+    assert staged == [digest(p) for p in plans] and not list(c.glob("*.gplot"))
+    run("fill", b, "--resume", *runtime)
+    assert all(not p.exists() for p in plans) and snapshot(offline) == unchanged
+    for path in (b, c):
+        state = json.loads(run("status", path, "--inspect", "--json").stdout)
+        assert state["update_status"] == "cancelled", state
+        assert len(list(path.glob("*.gplot"))) == 1
+
+
 def check_farm_updates(run, command, verify, root):
+    check_move_with_update(run, root)
     directory = root / "future policy"
     directory.mkdir()
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    check_updated_group_repair(run, verify, root, runtime)
+    staged = [root / name for name in ("staged left", "staged right")]
+    for drive in staged:
+        drive.mkdir()
+    run("fill", *staged, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "32M", "--leave-free", 0, "--destination-temp", "off",
+        "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, point="farm-plan-all-staged", code=86)
+    run("pause", staged[0])
+    assert json.loads(run("status", staged[1], "--json").stdout)["control"] == "paused"
+    assert not any(list(drive.glob("*.gplot")) for drive in staged)
+    run("resume", staged[1], "--policy-only")
+    assert json.loads(run("status", staged[0], "--json").stdout)["control"] == "active"
     unused = root / "other reviewed destination"
     unused.mkdir()
     unstarted = root / "two unstarted destinations.plan"
     run("plan", directory, unused, "-k", 18, "--group-members", 2, "--max-total-members", 2,
         "--max-groups", 1, "--capacity-bytes", "32M", "--save-plan", unstarted)
     assert json.loads(run("status", unstarted, "--json").stdout)["status"] == "not-started"
+    assert not run("status", unstarted, "--quiet").stdout
     run("fill", directory, *runtime, "-k", 18, "--group-members", 2,
         "--max-groups", 1, "--max-total-members", 2, "--capacity-bytes", "32M", "--headroom-bytes", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet")
@@ -1646,6 +2384,11 @@ def check_farm_updates(run, command, verify, root):
     assert status["diagnosis"]["status"] == status["destinations"][0]["status"] == "complete"
     human = run("status", directory).stdout
     assert status["diagnosis"]["condition"] in human and "Member limit reached" in human and "2 saved members" in human
+    assert "Membership:" not in human and "not-queried" not in human and "--verbose" in human
+    assert not run("status", directory, "--quiet").stdout
+    detail = run("status", directory, "--verbose").stdout
+    assert "Membership:" in detail and "1 file, 2 members" in detail and "local time" in detail, detail
+    assert "Unix milliseconds" not in detail and "Unix seconds" not in detail
     assert status["diagnosis"]["next_safe_action"] == "No action needed for this fill."
     assert "controller_recovery" not in status
     inspected = json.loads(run("status", directory, "--inspect", "--json").stdout)
@@ -1686,6 +2429,7 @@ def check_farm_updates(run, command, verify, root):
     assert snapshot(directory) == before, "refused storage preview changed saved work"
     lowered = json.loads(run("plan", directory, "--max-total-members", 1, "--json").stdout)
     assert lowered["feasible"] and lowered["destinations"][0]["members"] >= header(original)[3]
+    assert "fill with the same destinations and limits" in run("plan", directory, "--max-total-members", 1).stdout
     assert snapshot(directory) == before, "lower future target preview changed saved work"
     run("fill", directory, "--max-total-members", 1, *runtime, "--quiet")
     assert digest(original) == original_hash and list(directory.glob("*.gplot")) == [original]
@@ -1709,12 +2453,26 @@ def check_farm_updates(run, command, verify, root):
     assert planned["destinations"][0]["files"] == 2 and planned["destinations"][0]["members"] == 5
     assert planned["destinations"][0]["group_members"] == 3
     assert json.loads(run("plan", "--assess-jobs", review, "--json").stdout)["feasible"]
+    for action in ("pause", "resume", "retire", "drain"):
+        for selector in ((review,), ("-F", review), ("--from-plan", review)):
+            refused = run(action, *selector, "--policy-only", code=2)
+            assert "job destination" in refused.stderr, refused
+    for selector in ((review,), ("--from-plan", review), (directory,), ("--manifest", private_record(directory, "grow-farm.plan")),
+                     (directory, "--update"), (directory, "--extend"), (directory, "--cancel-update"),
+                     ("--relocate", directory, unused)):
+        for action in (("plan",), ("fill", "--plan-only"), ("fill",)):
+            refused = run(*action, "--no-resume", *selector, *runtime, code=2)
+            assert "--no-resume" in refused.stderr, refused
+    for action in ("--update", "--cancel-update"):
+        refused = run("fill", "--replot", action, directory, code=2)
+        assert "--replot requires" in refused.stderr, refused
     assert snapshot(directory) == before and SEED not in review.read_text(encoding="utf-8")
     run("fill", review, *runtime, "--quiet", point="farm-plan-all-staged", code=86)
     assert digest(original) == original_hash and private_record(directory, "grow-farm.plan.next").is_file()
     def diagnose_job():
         unchanged = snapshot(directory)
         report = json.loads(run("doctor", directory, "--json").stdout)
+        assert report["plot_format"] == "pos2-1.0"
         assert snapshot(directory) == unchanged, "doctor changed saved work"
         saved, = (row for row in report["checks"] if row["name"] == "Saved job")
         return saved
@@ -1763,7 +2521,14 @@ def check_farm_updates(run, command, verify, root):
             for operation in ("plan", "fill"):
                 assert "update is pending" in run(operation, directory, "--repair-only", *runtime, code=2).stderr
             assert json.loads(run("status", directory, "--json").stdout)["update_status"] == "queued"
-            run("fill", "--cancel-update", directory)
+            with private_record(directory, "grow-farm.update.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                refused = run("fill", "--cancel-update", directory, "--json", code=2)
+                assert "Nothing was cancelled" in refused.stderr and not refused.stdout, refused
+            assert json.loads(run("status", directory, "--json").stdout)["update_status"] == "queued"
+            cancelled = run("fill", "--cancel-update", directory, "--json")
+            assert json.loads(cancelled.stdout)["status"] == "cancelled" and not cancelled.stderr, cancelled
+            assert json.loads(run("fill", "--cancel-update", directory, "--json").stdout)["status"] == "none"
             cancelled = json.loads(run("status", directory, "--json").stdout)
             assert cancelled["update_status"] == "cancelled"
             assert next(record for record in cancelled["updates"] if record["id"] == queued["request_id"])["status"] == "cancelled"
@@ -1830,7 +2595,9 @@ def check_farm_updates(run, command, verify, root):
         unknown = json.loads(run("status", directory, "--json", code=2).stdout)
         assert not unknown["destinations"][-1]["observation_available"] and unknown["destinations"][0]["status"] == "complete"
         assert unknown["diagnosis"]["status"] == "observations-unavailable" and "--inspect" in unknown["diagnosis"]["next_safe_action"]
-        assert "Partial counts" in run("status", directory, code=2).stdout
+        partial = run("status", directory, code=2).stdout
+        assert "Partial counts" in partial and partial.count(unknown["diagnosis"]["next_safe_action"]) == 1
+        assert deep["destinations"][-1]["directory"] in partial
     finally:
         held.rename(progress)
     watched_before = snapshot(directory), snapshot(added)
@@ -1869,17 +2636,26 @@ def check_farm_updates(run, command, verify, root):
     run("fill", progress_review, *runtime, "--quiet")
     assert digest(active) == completed_hash and list(progressing.glob("*.gplot")) == [active], "progress-only review rebase changed completed plots"
 
-    for refused_update in (False, True):
-        live = root / ("refused active policy" if refused_update else "active future policy")
+    live_cases = [("active future policy", False, False), ("refused active policy", True, False)]
+    if os.name != "nt":
+        live_cases.append(("active after retirement", False, True))
+    for label, refused_update, after_retirement in live_cases:
+        live = root / label
         live.mkdir()
-        live_log = root / ("refused-live-policy.log" if refused_update else "live-policy.log")
+        live_log = root / (label + ".log")
+        construction = [*runtime, "--construction", "incremental", "--batch-members", 1]
+        policy = ["-k", 18, "--strength", 2, "--group-members", 8, "--max-groups", 2,
+                  "--max-total-members", 11, "--capacity-bytes", "128M", "--headroom-bytes", 0,
+                  "--farming-max-eligible-groups", 4, "--seed", SEED, "-f", FARMER, "--pool-ph", POOL]
+        if after_retirement:
+            # Removing the first lane changes the live worker's index.
+            retired = root / "retired before active policy"
+            retired.mkdir()
+            run("fill", retired, live, *construction, *policy, point="farm-plan-published:2", code=86)
+            run("retire", live, "--destination", retired, "--policy-only")
+            policy = ["--resume"]
         with live_log.open("w", encoding="utf-8") as output:
-            process = subprocess.Popen(command("fill", live, *runtime, "-k", 18, "--strength", 2,
-                                               "--construction", "incremental", "--batch-members", 1,
-                                               "--group-members", 8, "--max-groups", 2, "--max-total-members", 11,
-                                               "--capacity-bytes", "128M", "--headroom-bytes", 0,
-                                               "--farming-max-eligible-groups", 4, "--seed", SEED,
-                                               "-f", FARMER, "--pool-ph", POOL, "--json"),
+            process = subprocess.Popen(command("fill", live, *construction, *policy, "--json"),
                                        stdout=output, stderr=subprocess.STDOUT)
             try:
                 stopped = False
@@ -1901,8 +2677,11 @@ def check_farm_updates(run, command, verify, root):
                     attached = run("fill", live, *runtime, "--json", code=(0, 2))
                     attached_status = json.loads(attached.stdout.splitlines()[-1])
                     assert attached_status["farming_status"] and attached_status["read_only"] and attached_status["live_writer_health_checked"]
-                    owner = attached_status["destinations"][0]["owner"]
+                    owner = next(row["owner"] for row in attached_status["destinations"] if row["directory"] == str(live))
                     assert owner["lock_held"] and owner["local_process_proven"] and owner["status"] in ("live", "unresponsive-owner")
+                    if after_retirement:
+                        # Startup acknowledges retirement before the first claim.
+                        retired_before = snapshot(retired)
                 request = run("fill", "--update", live, "--group-members", 3, "--strength", 3,
                               "--max-groups", 3, "--max-total-members", 11 if refused_update else 14,
                               "--capacity-bytes", 1 if refused_update else "128M", *runtime, "--json",
@@ -1946,7 +2725,10 @@ def check_farm_updates(run, command, verify, root):
         assert sorted(header(path)[2:4] for path in paths) == sorted(expected), live_log.read_text(encoding="utf-8")
         status = json.loads(run("fill", "--status", live, "--json").stdout)
         assert status["update_status"] == ("refused" if refused_update else "applied")
-        assert status["destinations"][0]["completed_members"] == (11 if refused_update else 14)
+        active = next(row for row in status["destinations"] if row["directory"] == str(live))
+        assert active["completed_members"] == (11 if refused_update else 14)
+        if after_retirement:
+            assert snapshot(retired) == retired_before
         assert any(record["status"] == ("refused" if refused_update else "applied") for record in status["updates"])
         if refused_update:
             assert status["update_reason"]
@@ -1973,13 +2755,50 @@ def check_unavailable_partial(run, verify, root):
     before = snapshot(offline)
     try:
         paused = run("fill", "-r", "--allow-missing", available, *runtime, "--json", code=4)
-        totals = [json.loads(row) for row in paused.stdout.splitlines() if row.startswith("{")][-1]
+        records = [json.loads(row) for row in paused.stdout.splitlines() if row.startswith("{")]
+        action = next(row["next_action"] for row in records if row.get("farming_plan"))
+        assert "temporary space" in action and "work already in progress" in action and "--allow-missing" in action, action
+        totals = records[-1]
         assert totals["stop_reason"] == "pending-replicas" and totals["members"] == 0
         assert snapshot(offline) == before and not owner.exists() and not list(available.glob("*.gplot*"))
     finally:
         offline.rename(owner)
     run("fill", "-r", available, *runtime, "--quiet")
     assert all(header(next(member.glob("*.gplot")))[3] == 2 for member in members)
+
+    # A published checkpoint within a repair is not a complete replacement.
+    # Unavailable shared scratch must not shorten the saved group.
+    original, = available.glob("*.gplot")
+    expected = digest(original)
+    original.unlink()
+
+    def check_repair_wait():
+        for command in (("status", "--inspect"), ("plan", *runtime, "--repair-only")):
+            report = json.loads(run(*command, available, "--json", code=2).stdout)
+            action = next(row["next_action"] for row in report["destinations"] if row["directory"] == str(available))
+            assert "Reconnect" in action and "temporary space" in action and "--allow-missing" not in action
+
+    owner.rename(offline)
+    try:
+        check_repair_wait()
+    finally:
+        offline.rename(owner)
+    run("fill", available, "--repair-only", *runtime, point="published", code=86)
+    partial, = available.glob("*.gplot.partial")
+    assert header(partial)[3] == 1
+    prefix = digest(partial)
+    owner.rename(offline)
+    try:
+        check_repair_wait()
+        for mode in ("--repair-only", "--resume"):
+            run("fill", available, mode, "--allow-missing", *runtime, "--quiet", code=4)
+            assert not list(available.glob("*.gplot")) and digest(partial) == prefix
+    finally:
+        offline.rename(owner)
+    run("fill", available, "--repair-only", *runtime, "--quiet")
+    rebuilt, = available.glob("*.gplot")
+    assert digest(rebuilt) == expected and not partial.exists()
+    verify(rebuilt)
 
     paused = root / "paused partial publication"
     paused.mkdir()
@@ -2012,7 +2831,25 @@ def check_paused_destination(run, verify, root):
         run("fill", left, right, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3,
             "--max-groups", 1, "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL,
             "-S", SEED, point="farm-plan-published", code=86)
+        if mode == "incremental":
+            run("drain", left, "--policy-only", "--quiet")
+            draining = run("plan", left, *runtime).stdout
+            assert "Plan: draining" in draining and "Next:" not in draining and "After resuming:" in draining, draining
+            report = json.loads(run("plan", left, *runtime, "--json").stdout)
+            assert report["control"] == "draining" and all(d["control"] == "draining" for d in report["destinations"])
+            run("resume", left, "--policy-only", "--quiet")
         run("pause", left, "--destination", right, "--policy-only", "--quiet")
+        partial_plan = run("plan", left, *runtime).stdout
+        assert "partly on hold" in partial_plan and "Next:" in partial_plan and "--destination" in partial_plan, partial_plan
+        run("pause", left, "--policy-only", "--quiet")
+        held = run("plan", left, *runtime).stdout
+        assert "Plan: paused" in held and "Next:" not in held and "After resuming:" in held, held
+        report = json.loads(run("plan", left, *runtime, "--json").stdout)
+        actions = {Path(lane["directory"]): lane["next_action"] for lane in report["destinations"]}
+        assert report["control"] == "paused" and all(d["control"] == "paused" for d in report["destinations"])
+        assert "--destination" not in actions[left] and actions[left].count("--policy-only") == 1, actions
+        assert "--destination" in actions[right] and actions[right].count("--policy-only") == 2, actions
+        run("resume", left, "--policy-only", "--quiet")
         run("fill", left, "--resume", *runtime, "--quiet", point=point, code=86)
         partial, = left.glob("*.gplot.partial")
         visible = mode == "incremental"
@@ -2053,6 +2890,299 @@ def check_paused_destination(run, verify, root):
         assert all(lane["pending_files"] == 0 and lane["completed_members"] == 3 for lane in status["destinations"])
 
 
+def check_farm_remounts(run, verify, root, runtime):
+    keys = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED]
+    limits = ["-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+              "--capacity-bytes", "64M", "--leave-free", 0, "--directory-only"]
+    a, b, c = (root / name for name in ("remount a", "remount b", "remount c"))
+    a.mkdir()
+    b.mkdir()
+    run("fill", a, b, *keys, *limits, *runtime)
+    original = [digest(next(d.glob("*.gplot"))) for d in (a, b)]
+    b.rename(c)
+    review = root / "rebound.plan"
+    before = [snapshot(d) for d in (a, c)]
+    for options in ([a, c, "--save-plan", review], [review]):
+        report = json.loads(run("plan", *options, *runtime, "--json").stdout)
+        assert [row["directory"] for row in report["destinations"]] == [str(a), str(c)]
+    assert [snapshot(d) for d in (a, c)] == before
+    run("fill", review, *runtime)
+
+    # One selector must find both owners after exchanging mount points.
+    a.rename(b)
+    c.rename(a)
+    run("pause", a, "--destination", a, "--policy-only")
+    status = json.loads(run("status", a, "--inspect", "--json").stdout)
+    assert [(d["directory"], d["control"]) for d in status["destinations"]] == [
+        (str(b), "active"), (str(a), "paused")]
+    run("resume", b, "--destination", a, "--policy-only")
+    run("fill", a, "-r", "--allow-missing", *runtime)
+    assert [digest(next(d.glob("*.gplot"))) for d in (b, a)] == original
+
+    if sys.platform == "linux":
+        # A former member can have a new writer. Its directory lock must
+        # not keep the active member restarting at every policy boundary.
+        import fcntl
+
+        retired, live = root / "retired drive", root / "active drive"
+        retired.mkdir()
+        live.mkdir()
+        run("fill", retired, live, *keys, *limits, *runtime)
+        run("retire", live, "--destination", retired, "--policy-only", "--quiet")
+        run("fill", live, "-r", *runtime)
+        previous = snapshot(retired)
+        fd = os.open(retired, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run("fill", live, "--update", "--max-groups", 2, "--max-total-members", 2, *runtime, timeout=30)
+        finally:
+            os.close(fd)
+        assert len(list(live.glob("*.gplot"))) == 2 and snapshot(retired) == previous
+
+    if os.name == "posix" and os.geteuid() != 0:
+        # A mounted drive can still be unavailable for inventory. Rechecking
+        # its mount must not preempt admitted work on the other drive.
+        bad, good = root / "inaccessible drive", root / "healthy peer"
+        bad.mkdir()
+        good.mkdir()
+        run("fill", bad, good, *keys, *limits, *runtime, point="farm-plan-published:2", code=86)
+        blocked = bad / "temporarily unreadable"
+        blocked.mkdir()
+        blocked.chmod(0)
+        try:
+            # A refresh is optional on plain fill, never on an explicitly
+            # requested change. Neither may revise a partial inventory.
+            before = private_record(good, "grow-farm.plan").read_bytes()
+            refused = run("plan", good, "--max-total-members", 2, *runtime, code=2)
+            assert str(blocked) in refused.stderr
+            preview = json.loads(run("plan", good, *runtime, "--json", code=2).stdout)
+            action = preview["next_action"]
+            assert str(blocked) in action and "--allow-missing" in action and "temporary space" not in action, action
+            intact = snapshot(good)
+            for strict in ("--resume", "--repair-only"):
+                refused = run("fill", good, strict, *runtime, code=2, timeout=30)
+                assert str(blocked) in refused.stderr and snapshot(good) == intact, refused
+            started = run("fill", good, "--directory-only", *runtime, point="initialized", code=86, timeout=30)
+            assert str(blocked) in started.stderr and private_record(good, "grow-farm.plan").read_bytes() == before
+            result = run("fill", good, "-r", "--allow-missing", *runtime, code=4, timeout=30)
+            assert str(blocked) in result.stderr and not list(bad.glob("*.gplot"))
+            published, = good.glob("*.gplot")
+            verify(published)
+        finally:
+            blocked.chmod(0o700)
+        run("fill", good, "-r", *runtime)
+        verify(next(bad.glob("*.gplot")))
+
+    # A policy handoff can finish while a paused external checkpoint still
+    # names its old directory. A second process must be able to resume it.
+    scratch = root / "remount scratch"
+    scratch.mkdir()
+    external = [*runtime, "--construction", "external", "-t", scratch, "--temp-capacity-bytes", "64M"]
+    for mode in ("automatic", "paused", "interrupted"):
+        old, current = root / (mode + " old"), root / (mode + " moved")
+        old.mkdir()
+        run("fill", old, *keys, *limits, "--group-members", 3, "--max-total-members", 3, *external,
+            point="external-run-after-checkpoint", code=86)
+        if mode == "paused":
+            run("pause", old, "--policy-only")
+        old.rename(current)
+        if mode == "automatic":
+            run("plan", current, *external, "--capacity-bytes", "65M")
+            run("fill", current, *external)
+        else:
+            handoff = dict(point="farm-plan-published", code=86) if mode == "interrupted" else {}
+            run("fill", current, "-r", "--relocate", old, current, *external, **handoff)
+            lane, = json.loads(run("status", current, "--inspect", "--json").stdout)["destinations"]
+            assert lane["pending_files"] == 1 and lane["directory"] == str(current), lane
+            if mode == "paused":
+                run("resume", current, "--policy-only")
+        run("fill", current, "-r", *external)
+        plot, = current.glob("*.gplot")
+        assert not old.exists() and header(plot)[3] == 3
+        verify(plot)
+
+
+def check_farm_remount_previews(run, verify, root, runtime):
+    a, b, c, d = (root / ("preview " + name) for name in "abcd")
+    a.mkdir()
+    b.mkdir()
+    run("fill", a, b, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--leave-free", 0, "--directory-only", *runtime,
+        point="farm-plan-published:2", code=86)
+
+    # Neither saved directory can locate the other drive after both move.
+    a.rename(c)
+    b.rename(d)
+    review = root / "both drives moved.plan"
+    run("plan", c, d, "--save-plan", review, *runtime)
+    for selector in ([review], ["--from-plan", review]):
+        status = json.loads(run("status", *selector, "--inspect", "--json").stdout)
+        assert status["inspection_complete"]
+        assert [lane["directory"] for lane in status["destinations"]] == [str(c), str(d)]
+    # The second member can still identify the first without its local plan.
+    local = private_record(c, "grow-farm.plan")
+    parked = local.rename(root / "first member policy copy")
+    try:
+        status = json.loads(run("status", review, "--inspect", "--json").stdout)
+        assert status["inspection_complete"]
+        plan = json.loads(run("plan", review, *runtime, "--json").stdout)
+        for report in (status, plan):
+            assert [lane["directory"] for lane in report["destinations"]] == [str(c), str(d)]
+            assert all(lane["available"] for lane in report["destinations"])
+        assert not local.exists()
+    finally:
+        parked.rename(local)
+    c.rename(a)
+    d.rename(b)
+
+    run("retire", a, "--destination", b, "--policy-only")
+    run("fill", a, "-r", *runtime, point="initialized", code=86)
+    # A retired drive keeps the parent revision after the active drive
+    # commits its new path. Only the new policy owns the writer's progress.
+    before = snapshot(b)
+    a.rename(d)
+    run("fill", d, *runtime)
+    report = json.loads(run("status", d, "--inspect", "--json").stdout)
+    live, retired = report["destinations"]
+    assert report["inspection_complete"] and live["completed_members"] == 1 and retired["detached_reclaimed"]
+    run("fill", d, "-r", *runtime)
+    assert snapshot(b) == before
+    d.rename(a)
+
+    # A retired drive can move without changing its committed history.
+    b.rename(c)
+    before = snapshot(c)
+    review = root / "retired drive moved.plan"
+    for options in ([a, c, "--max-total-members", 2, "--save-plan", review], [review]):
+        report = json.loads(run("plan", *options, *runtime, "--json").stdout)
+        live, retired = report["destinations"]
+        assert live["directory"] == str(a) and live["available"]
+        assert retired["membership"] == "detached" and retired["detached_reclaimed"]
+    absent = c.rename(root / "retired drive offline")
+    try:
+        report = json.loads(run("plan", review, *runtime, "--json").stdout)
+        live, retired = report["destinations"]
+        assert live["directory"] == str(a) and live["available"]
+        assert retired["membership"] == "detached" and not retired["available"]
+    finally:
+        absent.rename(c)
+
+    # Reusing the old mount must leave the refreshed policy readable.
+    a.rename(b)
+    run("fill", b, *runtime, point="farm-plan-published", code=86)
+    for options, code in ((["status", b, "--inspect"], 2), (["plan", b, *runtime], 0)):
+        report = json.loads(run(*options, "--json", code=code).stdout)
+        live, retired = report["destinations"]
+        assert report["required_destinations"] == 1 and live["directory"] == str(b) and live["available"]
+        assert retired["membership"] == "detached" and not retired["available"]
+    assert snapshot(c) == before
+
+    # A limit change still selects the live drive and leaves the retired
+    # drive's policy untouched, including across a second interruption.
+    review = root / "reused mount.plan"
+    limits = ["--max-groups", 2, "--max-total-members", 2]
+    for options in ([b, *limits, "--save-plan", review], [review]):
+        report = json.loads(run("plan", *options, *runtime, "--json").stdout)
+        live, retired = report["destinations"]
+        assert live["directory"] == str(b) and live["available"]
+        assert retired["membership"] == "detached" and not retired["available"]
+    joint = json.loads(run("plan", "--assess-jobs", review, "--json").stdout)
+    assert joint["offline_destinations"] == 1
+    run("fill", b, *limits, *runtime, point="initialized", code=86)
+    run("fill", b, "-r", *runtime)
+    outputs = list(b.glob("*.gplot"))
+    assert len(outputs) == 2 and snapshot(c) == before
+    for output in outputs:
+        verify(output)
+
+
+def check_farm_staggered_return(run, command, verify, root, runtime):
+    first, second, away = (root / ("swap " + name) for name in "abc")
+    retired = root / "swap retired"
+    first.mkdir()
+    second.mkdir()
+    retired.mkdir()
+    run("fill", first, second, retired, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18,
+        "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+        "--capacity-bytes", "64M", "--leave-free", 0, "--directory-only", *runtime,
+        point="farm-plan-published:3", code=86)
+    run("pause", first, "--policy-only")
+    run("retire", first, "--destination", retired, "--policy-only")
+    run("fill", first, "-r", *runtime)
+    before = snapshot(retired)
+    run("resume", first, "--policy-only")
+    # A detached drive occupying a missing member's path is not a
+    # selector for that member. Reject even a queued retirement.
+    first.rename(away)
+    retired.rename(first)
+    try:
+        unchanged = [snapshot(p) for p in (first, second, away)]
+        refused = run("retire", second, "--destination", first, "--policy-only", code=2)
+        assert "distinct paths" in refused.stderr, refused
+        assert [snapshot(p) for p in (first, second, away)] == unchanged
+    finally:
+        first.rename(retired)
+        away.rename(first)
+    # A newly named control target can identify a returning drive, but
+    # cannot select another job or extend this one.
+    second.rename(away)
+    try:
+        run("pause", first, "--destination", away, "--policy-only")
+        run("resume", "--manifest", private_record(first, "grow-farm.plan"),
+            "--destination", away, "--policy-only")
+        unchanged = [snapshot(p) for p in (first, retired, away)]
+        unrelated = root / "unrelated control"
+        unrelated.mkdir()
+        refused = run("pause", first, "--destination", unrelated, "--policy-only", code=2)
+        assert "does not belong" in refused.stderr and not list(unrelated.iterdir())
+        assert [snapshot(p) for p in (first, retired, away)] == unchanged
+    finally:
+        away.rename(second)
+    run("pause", first, "--destination", second, "--policy-only")
+    first.rename(away)
+    second.rename(first)
+    report = json.loads(run("status", first, "--inspect", "--json", code=2).stdout)
+    paused, = [drive for drive in report["destinations"] if drive["available"] and drive["membership"] == "member"]
+    assert paused["control"] == "paused" and "distinct paths" in paused["next_action"]
+    assert "--destination" not in paused["next_action"]
+    refused = run("resume", first, "--destination", first, "--policy-only", code=2)
+    assert "distinct paths" in refused.stderr
+
+    check_wait_dashboard(command("fill", first, "--directory-only", *runtime, "--tui"), disconnect=first)
+    # No discovery root or second CLI selector. The running coordinator
+    # still knows where to look for the displaced drive.
+    log = root / "staggered return.log"
+    with log.open("w", encoding="utf-8") as errors:
+        process = subprocess.Popen(command("fill", first, "--directory-only", *runtime), stderr=errors,
+                                   stdout=subprocess.DEVNULL, env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="initialized"))
+        def wait_for(message):
+            deadline = time.monotonic() + 30
+            while message not in log.read_text(encoding="utf-8"):
+                assert process.poll() is None and time.monotonic() < deadline, log.read_text(encoding="utf-8")
+                time.sleep(0.05)
+
+        try:
+            wait_for("waiting for saved drives")
+            if os.name != "nt":
+                # A historical copy cannot replace the last active member.
+                offline = first.rename(root / "swap offline")
+                wait_for("waiting for a saved drive to return")
+                offline.rename(first)
+            away.rename(second)
+            assert process.wait(timeout=30) == 86, log.read_text(encoding="utf-8")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=30)
+    run("resume", first, "--destination", first, "--policy-only")
+    run("fill", first, "-r", *runtime)
+    assert snapshot(retired) == before
+    for drive in (first, second):
+        plot, = drive.glob("*.gplot")
+        verify(plot)
+
+
 def check_farm_returning_drives(run, command, verify, root):
     check_unavailable_partial(run, verify, root)
     check_paused_destination(run, verify, root)
@@ -2061,6 +3191,9 @@ def check_farm_returning_drives(run, command, verify, root):
                "--construction", "incremental", "--batch-members", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--destination-temp", "off"]
 
+    check_farm_remounts(run, verify, root, runtime)
+    check_farm_remount_previews(run, verify, root, runtime)
+    check_farm_staggered_return(run, command, verify, root, runtime)
     members = [root / "excluded resume a", root / "excluded resume b"]
     for member in members:
         member.mkdir()
@@ -2087,6 +3220,19 @@ def check_farm_returning_drives(run, command, verify, root):
         names.add(plot.name)
     assert len(names) == 3
     plot, = separate.glob("*.gplot")
+    # Even an empty or malformed scratch holder must reach the checkpoint
+    # inspection. It cannot be ruled out by the public header scan.
+    for suffix in (".external", ".external.retired-invalid"):
+        holder = plot.with_name(plot.name + suffix)
+        holder.mkdir()
+        before = snapshot(separate)
+        try:
+            inspected = json.loads(run("status", separate, "--inspect", "--json", code=2).stdout)
+            assert not inspected["inspection_complete"]
+            run("plan", separate, *runtime, code=2)
+            assert snapshot(separate) == before
+        finally:
+            holder.rmdir()
     nested = separate / "reader subdirectory"
     nested.mkdir()
     unrelated = nested / "independent.gplot"
@@ -2402,7 +3548,40 @@ def check_empty_capacity_probe(run, root, keys, construction):
     print("PASS capacity-stop recovery and retirement preserve unclaimed files", flush=True)
 
 
+def check_repair_forecasts(run, root):
+    directory = root / "repair forecasts"
+    directory.mkdir()
+    fill = ["fill", directory, "--compute", "off", "-d", "cpu", "-j", 1, "-M", "512M",
+            "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--destination-temp", "off"]
+    # The group limit is tighter than the member limit. Space for more
+    # members must never make an audited survivor look like future work.
+    run(*fill, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 1,
+        "--max-groups", 3, "--max-total-members", 8, "--capacity-bytes", "48M", "--leave-free", 0,
+        point="farm-group-sealed", code=86)
+    # Observe publication order. Filenames do not encode group ordinals.
+    first, = directory.glob("*.gplot")
+    start = digest(first)
+    run(*fill, point="farm-group-sealed", code=86)
+    prefix = {digest(path) for path in directory.glob("*.gplot")}
+    assert len(prefix) == 2 and start in prefix
+    run(*fill)
+    original = {digest(path) for path in directory.glob("*.gplot")}
+    last, = original - prefix
+    for args, missing in (([], [start]), (["--repair-only"], [start, last])):
+        current = {digest(path): path for path in directory.glob("*.gplot")}
+        for identity in missing:
+            current[identity].unlink()
+        result = run(*fill, *args, "--phase-timing", "on", "--json")
+        plan, totals = map(json.loads, result.stdout.splitlines())
+        assert plan["completion_forecast"]["remaining_members"] == len(missing), plan
+        assert totals["new_durable_members"] == len(missing), totals
+        forecasts = re.findall(r"forecast_remaining_members=(\d+) forecast_rollover_members=(\d+)", result.stderr)
+        assert forecasts == [(str(n), str(n - 1)) for n in range(len(missing), 0, -1)], result.stderr
+        assert {digest(path) for path in directory.glob("*.gplot")} == original
+
+
 def check_repair_only(run, verify, root):
+    check_repair_forecasts(run, root)
     directory = root / "repair without growing"
     directory.mkdir()
     runtime = ["--compute", "off", "--backend", "cpu", "--workers", 1, "-M", "512M",
@@ -2412,9 +3591,9 @@ def check_repair_only(run, verify, root):
     run(*fill, "--repair-only", code=2)
     assert not list(directory.iterdir())
 
-    # Simulate a stopped fill that still has room for two new groups.
+    # Simulate a stopped fill that still has room for three new groups.
     run(*fill, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 1,
-        "--max-groups", 3, "--max-total-members", 3, "--capacity-bytes", "64M", "--leave-free", 0,
+        "--max-groups", 4, "--max-total-members", 4, "--capacity-bytes", "64M", "--leave-free", 0,
         point="farm-group-sealed", code=86)
     original, = directory.glob("*.gplot")
     expected = digest(original)
@@ -2422,34 +3601,71 @@ def check_repair_only(run, verify, root):
     before = snapshot(directory)
     for incompatible in ("--replot", "--no-resume", "--update"):
         assert "--repair-only" in run(*fill, "--repair-only", incompatible, code=2).stderr
-    preview = json.loads(run("plan", directory, *runtime, "--repair-only", "--json").stdout)
+    settings = root / "repair settings.toml"
+    export = root / "ordinary.plan"
+    settings.write_text('[plan]\nsave-plan = "ordinary.plan"\nreplot=true\ndiscover-farm=true\n', encoding="utf-8")
+    preview = json.loads(run("plan", directory, *runtime, "--repair-only", "--json", "--config", settings, cwd=root).stdout)
     assert preview["repair_only"] and preview["destinations"][0]["missing_members"] == 1, preview
+    assert "--repair-only" in run("plan", directory, *runtime, "--repair-only", "--save-plan", export, code=2).stderr
+    assert not export.exists()
     assert snapshot(directory) == before
 
     run(*fill, "--repair-only", point="publication-ready", code=86)
-    assert "Repair complete" in run(*fill, "--repair-only").stderr
+    # A pending replacement already occupies its sealed ordinal. It no longer
+    # looks missing, but continuing a normal fill would also start new groups.
+    status = json.loads(run("status", directory, "--inspect", "--json").stdout)
+    lane, = status["destinations"]
+    assert lane["pending_files"] == 1 and lane["missing_files"] == 0, lane
+    action = lane["next_action"]
+    assert "--repair-only" in action and str(directory) in action and status["diagnosis"]["next_safe_action"] == action
+    for options in ([], ["--repair-only"]):
+        preview = json.loads(run("plan", directory, *runtime, *options, "--json").stdout)
+        assert preview["destinations"][0]["next_action"] == action, preview
+    report = run(*fill, "--repair-only").stderr
+    assert "finish the interrupted group" in report and "Repair complete" in report, report
     rebuilt, = directory.glob("*.gplot")
     assert digest(rebuilt) == expected
     verify(rebuilt)
     written = rebuilt.stat().st_mtime_ns
-    run(*fill, "--repair-only")
+    # Nothing needs generation, even though there is capacity to grow.
+    idle = json.loads(run("plan", directory, *runtime, "--repair-only", "-M", "16M", "--json").stdout)
+    assert idle["feasible"] and idle["completion_forecast"]["remaining_members"] == 0
+    run(*fill, "--repair-only", "-M", "16M")
     assert list(directory.glob("*.gplot")) == [rebuilt] and rebuilt.stat().st_mtime_ns == written
 
     # Identification comes from the sealed membership and memo even
     # when a farmer has renamed the file and lost most of its payload.
-    suspect = directory / "renamed by farmer.gplot"
+    nested = directory / "relocated files"
+    nested.mkdir()
+    suspect = nested / "renamed by farmer.gplot"
     rebuilt.rename(suspect)
     with suspect.open("r+b") as stream:
         stream.truncate(1024)
     damaged = digest(suspect)
+    status = json.loads(run("status", directory, "--inspect", "--json", code=2).stdout)
+    action = status["destinations"][0]["next_action"]
+    assert str(suspect) in action and "--repair-damaged" in action and "--repair-only" in action, action
+    if os.name != "nt":
+        assert f"'{directory}' '--repair-damaged' '{suspect}'" in action, action
     outside = root / "same group on a different drive.gplot"
     shutil.copyfile(suspect, outside)
+    for scope in ([], ["--destination", directory]):
+        run("pause", directory, *scope, "--policy-only", "--quiet")
+        for command in ("plan", "fill"):
+            blocked = run(command, directory, *runtime, "--repair-damaged", suspect, code=2)
+            assert "--policy-only" in blocked.stderr and "--repair-damaged" in blocked.stderr, blocked
+            assert ("--destination" in blocked.stderr) == bool(scope), blocked
+            assert digest(suspect) == damaged and not list((directory / ".xchplot2").glob("preserved-*.backup"))
+        run("resume", directory, *scope, "--policy-only", "--quiet")
     before = snapshot(directory)
     plan = ["plan", directory, *runtime, "--repair-damaged"]
     assert "matched" in run(*plan, outside, code=2).stderr
     assert "one" in run(*plan, suspect, "--repair-damaged", outside, code=2).stderr
-    preview = json.loads(run(*plan, suspect, "--json").stdout)
+    preview = json.loads(run(*plan, suspect, "--json", "--config", settings, cwd=root).stdout)
+    assert not export.exists()
     assert preview["repair_only"] and Path(preview["repair_damaged"]).samefile(suspect), preview
+    action = preview["destinations"][0]["next_action"]
+    assert "--repair-damaged" in action and str(suspect) in action, action
     backup = Path(preview["repair_backup"])
     assert backup.parent.samefile(directory / ".xchplot2") and not backup.exists()
     assert snapshot(directory) == before
@@ -2476,7 +3692,8 @@ def check_repair_only(run, verify, root):
     restored, = directory.glob("*.gplot")
     assert digest(restored) == expected and digest(backup) == damaged
     verify(restored)
-    run(*fill)
+    for _ in range(2):
+        run(*fill, point="farm-group-sealed", code=86)
     assert len(list(directory.glob("*.gplot"))) == 3
     assert digest(backup) == damaged
 
@@ -2484,10 +3701,16 @@ def check_repair_only(run, verify, root):
     other, healthy = (p for p in directory.glob("*.gplot") if p != restored)
     intact = digest(healthy), healthy.stat().st_mtime_ns
     expected_other = digest(other)
+    restored.unlink()
+    # Two healthy groups follow the gap. Only its replacement and one new
+    # member can fit, regardless of the amount of free space on the drive.
+    forecast = json.loads(run("plan", directory, *runtime, "--json").stdout)["completion_forecast"]
+    assert forecast["committed_remaining_members"] == 1, forecast
+    assert forecast["remaining_members"] == forecast["remaining_member_limit"] == 2, forecast
+    assert forecast["remaining_members_at_observed_sizes"] == [2, 2], forecast
     with other.open("r+b") as stream:
         stream.truncate(2048)
     damaged_other = digest(other)
-    restored.unlink()
     report = run(*fill, "--repair-damaged", other).stderr
     assert "Original preserved at" in report and "Repair complete" in report, report
     replacements = [p for p in directory.glob("*.gplot") if p != healthy]
@@ -2496,6 +3719,27 @@ def check_repair_only(run, verify, root):
     assert {digest(p) for p in backup.parent.glob("preserved-*.backup")} == {damaged, damaged_other}
     for replacement in replacements:
         verify(replacement)
+
+    # A new, unsealed group uses the same workspace a repair would need.
+    # Follow the suggested resume and check that it also revisits the gap.
+    run(*fill, "--resume", point="initialized", code=86)
+    healthy.unlink()
+    status = json.loads(run("status", directory, "--inspect", "--json").stdout)
+    lane, = status["destinations"]
+    assert lane["pending_files"] == lane["missing_files"] == 1, lane
+    action = lane["next_action"]
+    assert "--resume" in action and str(directory) in action and "--repair-only" not in action, action
+    preview = json.loads(run("plan", directory, *runtime, "--json").stdout)
+    assert preview["destinations"][0]["next_action"] == action, preview
+    before = snapshot(directory, observations=False)
+    assert action in run(*fill, "--repair-only", code=2).stderr
+    assert snapshot(directory, observations=False) == before
+    report = run(*fill, "--resume").stderr
+    assert "finish the interrupted group before rebuilding" in report, report
+    plots = list(directory.glob("*.gplot"))
+    assert len(plots) == 4
+    recovered, = (plot for plot in plots if digest(plot) == intact[0])
+    verify(recovered)
 
     # Removing an earlier drive from the active writers must not change
     # which drive owns the file selected for repair.
@@ -2514,6 +3758,12 @@ def check_repair_only(run, verify, root):
     first.rename(offline)
     before = snapshot(offline)
     try:
+        for selector in (["--repair-only"], ["--repair-damaged", plot]):
+            blocked = run("fill", second, *runtime, *selector, code=2)
+            assert selector[0] in blocked.stderr and "--allow-missing" in blocked.stderr, blocked
+            if len(selector) > 1:
+                assert str(plot) in blocked.stderr, blocked
+            assert digest(plot) == damaged
         result = run("fill", second, *runtime, "--repair-damaged", plot, "--resume", "--allow-missing", code=4)
         assert "Repair incomplete" in result.stderr, result
         assert snapshot(offline) == before and not first.exists()
@@ -2522,12 +3772,148 @@ def check_repair_only(run, verify, root):
         rebuilt, = second.glob("*.gplot")
         assert digest(rebuilt) == expected
         verify(rebuilt)
+        # An offline member may still need repairs, even if every group
+        # we can inspect is present. Do not forecast a completed fill.
+        preview = json.loads(run("plan", second, *runtime, "--repair-only", "--json", code=2).stdout)
+        resumed = run("fill", second, *runtime, "--repair-only", "--resume", "--allow-missing", "--json", code=4)
+        totals = [json.loads(row) for row in resumed.stdout.splitlines() if row.startswith("{")][-1]
+        assert totals["stop_reason"] == "pending-replicas"
+        for report in (preview, totals):
+            forecast = report["completion_forecast"]
+            assert forecast["waiting"] and forecast["seconds"] is None and forecast["source"] != "complete", forecast
     finally:
         offline.rename(first)
     assert "Repair complete" in run("fill", first, *runtime, "--repair-only").stderr
 
 
+def check_repair_grants(run, verify, root):
+    runtime = ["--compute", "off", "--devices", "cpu", "-j", 1, "-M", "512M",
+               "--construction", "incremental", "--batch-members", 1, "--destination-temp", "off",
+               "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
+    # A partially built new group cannot spend an earlier group's space.
+    directory = root / "repair before growth"
+    directory.mkdir()
+    options = [directory, *runtime, "-k", 18, "--group-members", 2,
+               "--max-total-members", 4, "--max-groups", 2, "--leave-free", 0]
+    forecast = json.loads(run("plan", *options, "--capacity-bytes", "16M", "--json").stdout)
+    capacity = forecast["manifest_reserved_bytes"] + 2 * forecast["destinations"][0]["group_bytes"] + 1000
+    run("fill", *options, "--capacity-bytes", capacity, "-f", FARMER, "--pool-ph", POOL, "-S", "bb" * 32,
+        point="initialized:3", code=86)
+    first, = directory.glob("*.gplot")
+    expected = digest(first)
+    first.rename(root / "first seal")
+    run("fill", directory, *runtime, "--resume")
+    groups = {header(p)[3]: p for p in directory.glob("*.gplot")}
+    assert sorted(groups) == [1, 2] and digest(groups[2]) == expected
+    verify(groups[1])
+
+    # The same width can end up just above or below its estimate. Exercise
+    # both cases with a grant one byte below the eight-member forecast.
+    for seed, count in (("be" * 32, 8), (SEED, 7)):
+        directory = root / f"tight repair {count}"
+        directory.mkdir()
+        options = [directory, *runtime, "-k", 18, "--strength", 4, "--group-members", 8,
+                   "--max-total-members", 8, "--max-groups", 1, "--leave-free", 0]
+        forecast = json.loads(run("plan", *options, "--capacity-bytes", "16M", "--json").stdout)
+        metadata = forecast["manifest_reserved_bytes"]
+        capacity = metadata + forecast["destinations"][0]["group_bytes"] - 1
+        review = root / f"tight {count}.plan"
+        run("plan", *options, "--capacity-bytes", capacity, "--save-plan", review)
+        run("fill", "--from-plan", review, *runtime, "-f", FARMER, "--pool-ph", POOL, "--seed", seed)
+        original, = directory.glob("*.gplot")
+        assert header(original)[3] == count
+        expected = digest(original)
+        size = original.stat().st_size
+        if count == 7 and sys.platform.startswith("linux"):
+            # A budget that holds an existing plot still needs space for
+            # the checkpoint if the plot disappears after review.
+            final_only = metadata + max(size, original.stat().st_blocks * 512)
+            exact = root / "final only.plan"
+            run("plan", directory, *runtime, "--capacity-bytes", final_only, "--save-plan", exact)
+        original.rename(root / f"preserved {count}")
+        if count == 7:
+            plan = private_record(directory, "grow-farm.plan")
+            before = plan.read_bytes()
+            if sys.platform.startswith("linux"):
+                import resource
+                replay = run("fill", "--from-plan", exact, *runtime, code=2)
+                assert "rebuild missing groups" in replay.stderr and plan.read_bytes() == before, replay
+                refused = run("plan", directory, *runtime, "--capacity-bytes", final_only, code=2)
+                assert "rebuild missing groups" in refused.stderr, refused
+                old = resource.getrlimit(resource.RLIMIT_FSIZE)
+                try:
+                    for limit in (size // 2, final_only - metadata):
+                        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, old[1]))
+                        for operation in (["plan", "--repair-only"], ["fill", "--update", "--capacity-bytes", "32M"]):
+                            refused = run(*operation, directory, *runtime, code=2)
+                            assert "file-size limit" in refused.stderr and plan.read_bytes() == before, refused
+                finally:
+                    resource.setrlimit(resource.RLIMIT_FSIZE, old)
+            # The last completed observation can protect a replacement
+            # larger than its estimate. A new checkpoint cannot free it.
+            for limit in (metadata + size - 1, 1 << 20):
+                if limit == 1 << 20:
+                    run("fill", directory, *runtime, "--repair-only", point="initialized", code=86)
+                for command in (["plan"], ["fill", "--update"]):
+                    refused = run(*command, directory, *runtime, "--capacity-bytes", limit, code=2)
+                    assert "rebuild missing groups" in refused.stderr and plan.read_bytes() == before, refused
+        run("fill", directory, *runtime, "--quiet")
+        restored, = directory.glob("*.gplot")
+        assert digest(restored) == expected
+        if count == 8:
+            if sys.platform.startswith("linux"):
+                charge = max(restored.stat().st_size, restored.stat().st_blocks * 512)
+            with restored.open("r+b") as stream:
+                stream.truncate(2048)
+            suspect = digest(restored)
+            repair = [directory, *runtime, "--repair-damaged", restored]
+            preview = json.loads(run("plan", *repair, "--json").stdout)
+            if sys.platform.startswith("linux"):
+                import resource
+                old = resource.getrlimit(resource.RLIMIT_FSIZE)
+                try:
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (charge, old[1]))
+                    for operation in ("plan", "fill"):
+                        refused = run(operation, *repair, code=2)
+                        assert "file-size limit" in refused.stderr and digest(restored) == suspect, refused
+                        assert not Path(preview["repair_backup"]).exists()
+                finally:
+                    resource.setrlimit(resource.RLIMIT_FSIZE, old)
+            run("fill", *repair)
+            assert digest(Path(preview["repair_backup"])) == suspect
+            restored, = directory.glob("*.gplot")
+            assert digest(restored) == expected
+        verify(restored)
+
+    if sys.platform.startswith("linux"):
+        # Only the active drive needs to fit under this process's file limit.
+        import resource
+        paused, active = root / "paused repairs", root / "active repairs"
+        paused.mkdir()
+        active.mkdir()
+        run("fill", paused, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+            "--group-members", 7, "--max-groups", 1, "--max-total-members", 7,
+            "--capacity-bytes", "64M", "--leave-free", 0)
+        run("fill", "--extend", paused, active, *runtime, "--group-members", 1,
+            "--max-total-members", 1, "--farming-max-eligible-groups", 8)
+        run("pause", paused, "--destination", paused, "--policy-only")
+        for lane in (paused, active):
+            original, = lane.glob("*.gplot")
+            original.rename(root / f"{lane.name}.saved")
+        old = resource.getrlimit(resource.RLIMIT_FSIZE)
+        try:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (3000000, old[1]))
+            run("plan", paused, *runtime, "--repair-only")
+            run("fill", paused, *runtime, "--repair-only", code=4)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, old)
+        replacement, = active.glob("*.gplot")
+        assert digest(replacement) == digest(root / f"{active.name}.saved") and not list(paused.glob("*.gplot"))
+        verify(replacement)
+
+
 def check_missing_sealed_groups(run, verify, root):
+    check_repair_grants(run, verify, root)
     check_repair_only(run, verify, root)
     directory = root / "missing sealed plots"
     directory.mkdir()
@@ -2553,7 +3939,7 @@ def check_missing_sealed_groups(run, verify, root):
         assert result["diagnosis"]["status"] == ("missing-outputs" if missing_files else "complete"), result["diagnosis"]
         if missing_files:
             assert lane["status"] == "missing-outputs" and "--policy-only" in lane["next_action"], lane
-            assert str(directory) in lane["next_action"] and "Rebuild" in lane["next_action"]
+            assert str(directory) in lane["next_action"] and "--repair-only" in lane["next_action"], lane
         for preview in (["plan", directory], ["fill", directory, "--plan-only"]):
             planned = json.loads(run(*preview, *runtime, "--json").stdout)["destinations"][0]
             assert (planned["missing_files"], planned["missing_members"]) == (missing_files, missing_members)
@@ -2644,6 +4030,17 @@ def check_missing_sealed_groups(run, verify, root):
     for path in plots:
         path.unlink()
     inspect(3, 5)
+    # Missing files still need space under the settings of their original
+    # groups, even if later plots will have different sizes.
+    saved = plan.read_bytes()
+    allowance = json.loads(run("plan", directory, *runtime, "--json").stdout)["manifest_reserved_bytes"] + (1 << 20)
+    reduced = [directory, *runtime, "--capacity-bytes", allowance, "--group-members", 1]
+    review = root / "insufficient repair.plan"
+    for operation in (["plan", *reduced, "--save-plan", review], ["fill", *reduced, "--plan-only"],
+                      ["fill", *reduced]):
+        refused = run(*operation, code=2)
+        assert "rebuild missing groups" in refused.stderr and "--capacity-bytes" in refused.stderr, refused
+        assert plan.read_bytes() == saved and not review.exists() and not list(directory.glob("*.gplot"))
     run(*fill, "--repair-only", "--quiet")
     inspect(0, 0)
     assert sorted(digest(p) for p in directory.glob("*.gplot")) == expected
@@ -2670,6 +4067,18 @@ def check_missing_sealed_groups(run, verify, root):
     held_status = next(item for item in state["destinations"] if item["directory"] == str(first))
     assert held_status["status"] == "paused" and held_status["missing_files"] == 1
     assert "--destination" in held_status["next_action"] and str(first) in held_status["next_action"]
+    assert "--policy-only" in held_status["next_action"] and "--repair-only" in held_status["next_action"]
+    preview = json.loads(run("plan", second, *runtime, "--repair-only", "--json").stdout)
+    assert next(row["next_action"] for row in preview["destinations"] if row["directory"] == str(first)) == held_status["next_action"]
+    away = root / "healthy farm offline"
+    second.rename(away)
+    try:
+        for command in (("status", "--inspect"), ("plan", *runtime, "--repair-only")):
+            report = json.loads(run(*command, first, "--json", code=2).stdout)
+            action = next(row["next_action"] for row in report["destinations"] if row["directory"] == str(first))
+            assert "--policy-only" in action and "--allow-missing" in action and "--repair-only" in action
+    finally:
+        away.rename(second)
     backup.rename(held)
     original = held.stat()
     run("resume", first, "--destination", first, "--policy-only", "--quiet")
@@ -2718,6 +4127,140 @@ def check_configured_destinations(run, root):
               "--capacity-bytes", "32M", "--leave-free", 0]
     configured = ["--farm-config", config, *runtime]
     unchanged = snapshot(healthy)
+    # A default list can name an existing job. Naming a different directory
+    # must never silently extend that job or start work on the saved drives.
+    selected, previous = area / "one drive", area / "previous job"
+    selected.mkdir()
+    previous.mkdir()
+    keys = ["-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
+    settings = area / "default destinations.toml"
+    # A fill-only override leaves migration defaults in the config for next
+    # time. Explicitly asking for a migration reader still needs a migration.
+    settings.write_text('[fill]\nreplot = true\nchia-root = "unused root"\nchia-executable = "unused chia"\n'
+                        'farm-adapter = "chia"\nfarm-adapter-timeout-ms = 4000\nresource-setting = "unused"\n')
+    ordinary = ["fill", "--no-replot", "--plan-only", "--config", settings, *runtime, *limits, selected]
+    assert json.loads(run(*ordinary, "--json").stdout)["feasible"] and not list(selected.iterdir())
+    assert "--farm-adapter" in run(*ordinary, "--farm-adapter", "chia", code=2).stderr
+    assert "--chia-root" in run(*ordinary, "--chia-root", area, code=2).stderr
+    paths = area / "existing.list"
+    paths.write_text(str(previous) + "\n", encoding="utf-8")
+    settings.write_text('[defaults]\npaths-from = "existing.list"\n', encoding="utf-8")
+    defaults = ["--config", settings, *runtime, *limits]
+    run("fill", *defaults, *keys, "--quiet", cwd=area)
+    saved = snapshot(previous)
+    assert list(previous.glob("*.gplot"))
+    for selectors, data in [([selected], None), (["--directory-only", "--", selected], None),
+                            (["--paths0-from", "-"], str(selected) + "\0")]:
+        preview = json.loads(run("fill", "--plan-only", "--no-resume", *defaults, "--json", *selectors,
+                                 cwd=area, input=data).stdout)
+        assert [d["directory"] for d in preview["destinations"]] == [str(selected)], preview
+    run("fill", "--directory-only", selected, *defaults, *keys, "--no-resume", "--quiet", cwd=area)
+    assert list(selected.glob("*.gplot")) and snapshot(previous) == saved
+    assert snapshot(healthy) == unchanged
+    # From inside a saved member an unrelated exclusion must not remove
+    # the implicit selector. A migration-only option still needs a review.
+    run("fill", "--resume", "--exclude-destination", previous, *runtime, "--quiet", cwd=selected)
+    for option, value in (("--replot-confirmation", "directory"), ("--replot-verification", "strict"),
+                          ("--replot-max-source-files", 1)):
+        refused = run("fill", selected, "--plan-only", *runtime, option, value, code=2)
+        assert "requires --replot or a saved migration" in refused.stderr, refused.stderr
+
+    # Run the printed handoff with a real configuration. Both the reviewed
+    # layout and the execution choices differ from the defaults.
+    handoff = area / "handoff"
+    handoff.mkdir()
+    scratch = area / "chosen scratch"
+    scratch.mkdir()
+    recipe = area / "job.plan"
+    settings.write_text("[defaults]\ndiscover-farm=false\nwatch=true\ninspect=true\ntimeout-ms=180000\n"
+                        f"exclude-destination = {json.dumps(str(previous), ensure_ascii=False)}\n"
+                        "compute-broker=auto\nmax-host-ram=min\ntemp-dir=absent\n"
+                        "k=20\nstrength=3\ncollection=5\ngroup-members=2\nmax-groups=2\nmax-total-members=2\n"
+                        "capacity-bytes=64M\nheadroom-bytes=1M\nfarming-reader=cached\nfarming-wake-ms=1000\n"
+                        "[fill]\nplan-only=true\nsave-plan=other.plan\npool-ph=" + POOL + "\n",
+                        encoding="utf-8-sig")
+    workspace = ["-t", scratch, "--temp-capacity-bytes", "64M", "--destination-temp", "off",
+                 "-s", 2, "-g", 0, "--farming-reader", "stateless", "--farming-wake-ms", 0]
+    saved_plan = run("plan", handoff, *defaults, "--save-plan", recipe, *workspace).stdout
+    args = ["fill", "-F", recipe, "--no-plan-only", *defaults, *workspace]
+    if os.name != "nt":
+        line = next(line for line in saved_plan.splitlines() if line.startswith("Next: "))
+        suggested = shlex.split(line.removeprefix("Next: "))
+        assert suggested[-4:] == ["-f", "FARMER_KEY", "-c", "POOL_ADDRESS"]
+        args = suggested[1:-4]
+        assert "--no-plan-only" in args
+        assert args[args.index("--temp-dir") + 1] == str(scratch.resolve())
+        assert args[args.index("--temp-capacity-bytes") + 1] == str(64 << 20)
+        assert args[args.index("--destination-temp") + 1] == "off"
+        assert args[args.index("--capacity-bytes") + 1] == str(32 << 20)
+        assert args[args.index("--leave-free") + 1] == "0"
+        assert args[args.index("--farming-wake-ms") + 1] == "0"
+    contract = "txch1gfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpyysjzgfpq443tqx"
+    # The suggested command explicitly starts work. A user who omits
+    # that override still gets the configured preview, even from a file.
+    for selector in (["--from-plan", recipe], [recipe]):
+        preview = run("fill", *selector, *defaults, *workspace, "-f", FARMER, "-c", contract)
+        assert "Next:" in preview.stdout and not list(handoff.iterdir())
+        conflict = run("fill", *selector, *defaults, *workspace, "--save-plan", area / "duplicate.plan", code=2)
+        assert "--save-plan and --from-plan" in conflict.stderr, conflict
+    conflict = run("fill", "--from-plan", recipe, *runtime, "--capacity-bytes", "64M", "-f", FARMER, "-c", contract, code=2)
+    assert "--capacity-bytes differs from the saved preview" in conflict.stderr and not list(handoff.glob("*.gplot"))
+    # A saved selector fixes the layout, but still honors protections added
+    # after the preview. Neither output nor scratch can be dropped silently.
+    for protected in (handoff, scratch):
+        rejected = run(*args, "--exclude-destination", protected, "-f", FARMER, "-c", contract, code=2)
+        assert "excluded" in rejected.stderr and str(protected) in rejected.stderr, rejected.stderr
+        assert not list(handoff.iterdir()) and not list(scratch.iterdir())
+    run(*args, "-f", FARMER, "-c", contract)
+    assert len(list(handoff.glob("*.gplot"))) == 1 and snapshot(previous) == saved
+    manifest = private_record(handoff, "grow-farm.plan")
+    settings.write_text("[fill]\nexclude-destination = " + json.dumps(str(previous), ensure_ascii=False) + "\n", encoding="utf-8")
+    for selection in ([handoff], ["--manifest", manifest]):
+        run("fill", "--resume", *selection, "--config", settings, *runtime, "-f", FARMER, "-c", contract)
+    settings.write_text("[fill]\nexclude-destination = " + json.dumps(str(handoff), ensure_ascii=False) + "\n", encoding="utf-8")
+    rejected = run("fill", "--resume", "--manifest", manifest, "--config", settings, *runtime,
+                   "-f", FARMER, "-c", contract, code=2)
+    assert "excluded" in rejected.stderr and str(handoff) in rejected.stderr, rejected.stderr
+    unchanged_job = snapshot(handoff)
+    for action in ("resume", "retire"):
+        rejected = run(action, "--manifest", manifest, "--config", settings, code=2)
+        assert "excluded" in rejected.stderr and str(handoff) in rejected.stderr, rejected.stderr
+        assert snapshot(handoff) == unchanged_job
+    completed = run("plan", handoff, *runtime).stdout
+    assert "Plan: complete" in completed and "No additional members" in completed and "Next:" not in completed, completed
+    assert "0.00 s to final publication" not in completed, completed
+    update = run("plan", handoff, *runtime, "--update", "--max-total-members", 1).stdout
+    assert "Next:" in update and "Plan: complete" not in update, update
+
+    # An empty plot path must never fall back to the reader's data directory.
+    reader = area / "reader data"
+    reader.mkdir()
+    configure(["", healthy])
+    for command in ("plan", "fill"):
+        refused = run(command, *configured, *limits, "-f", FARMER, "--pool-ph", POOL, code=2,
+                      environment={"CHIA_ROOT": str(reader)})
+        assert "empty plot directory" in refused.stderr and "harvester.plot_directories" in refused.stderr
+    assert not list(reader.iterdir()) and snapshot(healthy) == unchanged
+
+    # A file in a directory list cannot switch the job to a saved plan or inventory.
+    preview_file = area / "reviewed farm.plan"
+    run("plan", healthy, *runtime, *limits, "--save-plan", preview_file)
+    for selection in ([preview_file], ["--from-plan", preview_file], ["--directory-only", "-F", preview_file],
+                      ["--directory-only", preview_file, "--no-directory-only"]):
+        plan = json.loads(run("fill", "--plan-only", *runtime, *selection, "--json").stdout)
+        assert [d["directory"] for d in plan["destinations"]] == [str(healthy)]
+    for selection, paths in (([preview_file, "--directory-only"], None), (["--paths-from", "-"], f"{preview_file}\n"),
+                             (["--paths0-from", "-"], f"{preview_file}\0")):
+        refused = run("fill", *selection, *runtime, "-f", FARMER, "--pool-ph", POOL, input=paths, code=2)
+        assert str(preview_file) in refused.stderr and "--from-plan" in refused.stderr
+        refused = run("plan", "--replot", "--no-discover-farm", *selection, *runtime, input=paths, code=2)
+        assert str(preview_file) in refused.stderr and "--replot-inventory" in refused.stderr
+    for selector, reason in ((["--discover-drives", healthy], "omit saved previews"),
+                             (["--farm-config", config], "require a new plan")):
+        refused = run("plan", preview_file, *selector, *runtime, code=2)
+        assert reason in refused.stderr
+    assert snapshot(healthy) == unchanged
+
     configure([absent, healthy, absent])
     for extra, reason in (([], "unavailable"), (["--exclude-destination", absent], "excluded")):
         preview = json.loads(run("plan", *configured, *limits, *extra, "--json").stdout)
@@ -2777,6 +4320,49 @@ def check_farming_policies(run, root):
                "--leave-free", 0, "--harvester", "off", "--collection", 255]
     default = json.loads(run("plan", *options, "--json").stdout)
     assert (default["objective"], default["standby_seconds"], default["wake_ms"]) == ("auto", 900, 0)
+    granted = json.loads(run("plan", *options, "--group-members", 10, "--json").stdout)
+    lane = granted["destinations"][0]
+    assert lane["allocation_grant_members"] > lane["admitted_members"]
+    cpu = granted["cpu_work_seconds_per_sp"]
+    io = granted["io_work_seconds_per_sp"]
+    interval = granted["challenge_seconds"]
+    assert math.isclose(granted["expected_cpu_utilization"], cpu / (granted["harvester_cores"] * interval))
+    assert math.isclose(granted["expected_worker_utilization"], (cpu + io) / (granted["lookup_workers"] * interval))
+    assert "estimated_unused_bytes" not in granted["group_sizing"], "an explicit group limit is not a shortage"
+
+    # Additional reader RAM alone would allow the larger layout. The example
+    # must be repeatable without changing the original profile or the plan.
+    reader = root / "limited reader.json"
+    reader.write_text(json.dumps(dict(default["farming_profile"], memory_bytes=90 << 20,
+                                      lookup_memory_per_member=40 << 20, filter_bits=1, future_filter_bits=0)))
+    trial = [destination, *runtime, "--harvester", reader, "-k", 28, "--capacity-bytes", "4G", "--leave-free", 0]
+    plain = json.loads(run("plan", *trial, "--json").stdout)
+    compared = json.loads(run("plan", *trial, "--compare", "--json").stdout)
+    assert plain["destinations"] == compared["destinations"] and plain["destinations"][0]["members"] == 1
+    assert plain["farming_profile"]["memory_bytes"] == compared["farming_profile"]["memory_bytes"] == 90 << 20
+    sizing = plain["group_sizing"]
+    assert sizing["destinations_with_unused_space"] == 1 and sizing["estimated_unused_bytes"] > 2 << 30
+    assert "reader_example" not in sizing["larger_layout"]
+    larger = compared["group_sizing"]["larger_layout"]
+    assert larger["members"] == 4 and "working memory" in larger["reason"]
+    needed = larger["reader_example"]["reader_memory_bytes"]
+    assert needed == larger["reader_memory_bytes"]
+    expanded = json.loads(run("plan", *trial, "--farming-memory-bytes", needed, "--json").stdout)
+    assert expanded["destinations"][0]["members"] == larger["members"]
+    assert "estimated_unused_bytes" not in expanded["group_sizing"]
+    assert "initial layout leaves" in run("fill", *trial, "--plan-only").stdout
+    detail = run("plan", *trial, "--compare").stdout
+    assert "larger layout" in detail and f"{needed / (1 << 20):.2f} MiB of reader RAM" in detail and "1 bit at planning" in detail
+    # Reaching the file count still permits a wider group on that disk. A
+    # member limit is different. Show only the settings that need changing.
+    single = [*trial, "--max-groups", 1, "--compare"]
+    narrow = run("plan", *single, "--farming-memory-bytes", needed - 1).stdout
+    assert f"--farming-memory-bytes {needed}" in narrow and f"{needed - 1} bytes" in narrow
+    assert "--farming-cores" not in narrow and "--farming-lookup-workers" not in narrow
+    capped = json.loads(run("plan", *single, "--max-total-members", 1, "--json").stdout)
+    assert "estimated_unused_bytes" not in capped["group_sizing"]
+    assert "plan DIR --compare" in run("fill", *trial, "--plan-only", "--compare", code=2).stderr
+    assert not list(destination.iterdir())
     assert "Farming policy: auto" in run("plan", *options).stdout
     assert default["reader"] == "stateless" and default["index_bytes"] == (32 << 20)
     sparse_plan = root / "sparse.plan"
@@ -2785,10 +4371,21 @@ def check_farming_policies(run, root):
     for report in (fresh, replay):
         assert report["reader"] == report["farming_profile"]["reader"] == "sparse"
         assert report["index_bytes"] == report["reader_checkpoint_bytes"] == 16400
+        assert report["reader_assessed_checkpoint_bytes"] == report["reader_checkpoint_bytes"]
         assert report["reader_memory_bytes"] < default["reader_memory_bytes"]
     assert "--farming-reader" in run("plan", sparse_plan, "--farming-reader", "cached", code=2).stderr
     assert "cannot hold every index" in run("plan", *options, "--farming-reader", "sparse",
                                              "--farming-index-cache-bytes", 16399).stdout
+    # The one forecast file fits the cache, but the next reserved file does not.
+    growing = [destination, *runtime, "-k", 28, "--capacity-bytes", "2G", "--leave-free", 0,
+               "--group-members", 10, "--harvester", "off", "--farming-reader", "sparse"]
+    cold = json.loads(run("plan", *growing, "--farming-index-cache-bytes", 16400, "--json").stdout)
+    warm = json.loads(run("plan", *growing, "--farming-index-cache-bytes", 32800, "--json").stdout)
+    assert cold["destinations"][0]["files"] == 1 and cold["destinations"][0]["allocation_grant_files"] == 2
+    assert cold["reader_checkpoint_bytes"] == 16400 and cold["reader_assessed_checkpoint_bytes"] == 32800
+    assert cold["response_bound_seconds"] > warm["response_bound_seconds"]
+    assert "cannot hold every index" in run("plan", *growing, "--farming-index-cache-bytes", 16400).stdout
+    assert "retains all checkpoints" in run("plan", *growing, "--farming-index-cache-bytes", 32800).stdout
     # Three single-member files need two independent IDs at one filter bit.
     limited = [destination, *runtime, "-k", 28, "--group-members", 1, "--max-total-members", 3,
                "--leave-free", 0, "--capacity-bytes", "4G", "--harvester", "off",
@@ -2801,6 +4398,27 @@ def check_farming_policies(run, root):
     assert replay["max_eligible_groups"] == replay["certified_max_eligible_groups"] == 2
     strict = json.loads(run("plan", *limited, "--farming-max-eligible-groups", 1, "--json", code=2).stdout)
     assert not strict["feasible"] and strict["max_eligible_groups"] == 1
+
+    # A second file would exceed the lookup limit. A normal restart must
+    # still be able to build the first file under its saved allowance.
+    repeat = root / "reader-limited restart"
+    repeat.mkdir()
+    constrained = [repeat, *runtime, "-k", 28, "--capacity-bytes", "4G", "--leave-free", 0,
+                   "--max-total-members", 2, "--harvester", "off", "--farming-filter-bits", 8,
+                   "--farming-future-filter-bits", 0, "--farming-max-eligible-groups", 1,
+                   "--farming-chain-us-per-member", 5000000]
+    run("fill", *constrained, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
+    manifest = private_record(repeat, "grow-farm.plan")
+    saved = manifest.read_bytes()
+    original = json.loads(run("plan", repeat, *runtime, "--json").stdout)
+    assert original["feasible"] and original["destinations"][0]["files"] == 1
+    expanded = json.loads(run("plan", repeat, *runtime, "--update", "--json", code=2).stdout)
+    assert not expanded["feasible"] and expanded["destinations"][0]["files"] == 2
+    assert "configured limit is 1" in run("fill", repeat, *runtime, "--update", code=2).stderr
+    assert manifest.read_bytes() == saved and not private_record(repeat, "grow-farm.plan.next").exists()
+    restarted = run("fill", repeat, *runtime, point="farm-plan-all-staged", code=86)
+    assert "Rechecking the saved layout" in restarted.stderr and manifest.read_bytes() == saved
+
     for policy in ("auto", "idle", "latency", "energy"):
         args = [*options, "--farming-objective", policy, "--farming-standby-seconds", 1800, "--farming-wake-ms", 250]
         plan = root / f"{policy}.plan"
@@ -2909,10 +4527,10 @@ def check_collection_sequence(run, root):
 
 
 def interrupt_paced_fill(command, log, pace, *args):
-    interrupt_waiting_fill(command, log, f"Pacing {pace}", *args, "--pace", pace)
+    check_waiting_fill(command, log, f"Pacing {pace}", *args, "--pace", pace)
 
 
-def interrupt_waiting_fill(command, log, message, *args, inspect=None):
+def check_waiting_fill(command, log, message, *args, inspect=None, expected_error=None):
     with log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command(*args), stdout=output, stderr=output,
                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -2923,8 +4541,11 @@ def interrupt_waiting_fill(command, log, message, *args, inspect=None):
                 time.sleep(0.05)
             if inspect:
                 inspect()
-            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
-            assert process.wait(timeout=30) != 0
+            if expected_error:
+                assert process.wait(timeout=30) == 2 and expected_error in log.read_text(encoding="utf-8")
+            else:
+                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                assert process.wait(timeout=30) != 0
         finally:
             if process.poll() is None:
                 process.kill()
@@ -2942,7 +4563,24 @@ def check_fill_pace(run, command, verify, root):
     create = ["fill", *drives, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 2,
               "--max-total-members", 2, "--capacity-bytes", "48M", "--leave-free", 0,
               "--destination-temp", "off", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
-    interrupt_paced_fill(command, root / "paced.log", "1/day", *create)
+    def pause_peer():
+        run("pause", drives[0], "--destination", drives[1], "--policy-only")
+        # The new coordinator view should explain why the remaining drive
+        # is idle, even when the requested schedule has not changed.
+        until = time.monotonic() + 30
+        while True:
+            status = json.loads(run("status", drives[0], "--json").stdout)
+            active, paused = status["destinations"]
+            if paused["diagnosis"]["status"] == "paused" and active["diagnosis"]["status"] == "pacing":
+                page = check_web_status(command, root / "paused-web.log", drives[0], "--inspect", parent=root, refresh=True)
+                actions = page.partition('<section id="actions">')[2].partition("</section>")[0]
+                assert "Controller recovery" in page and "resume" in actions and "--destination" in actions and "paced B" in actions, actions
+                return
+            assert time.monotonic() < until, status
+            time.sleep(0.2)
+
+    check_waiting_fill(command, root / "paced.log", "Pacing 1/day", *create, "--pace", "1/day", inspect=pause_peer)
+    run("resume", drives[0], "--destination", drives[1], "--policy-only")
     published, = [p for drive in drives for p in drive.glob("*.gplot")]
     original = digest(published)
     fallback = run("fill", drives[0], *runtime, "--pace", "transition", "--chia-root", root / "missing node", timeout=60)
@@ -2950,6 +4588,54 @@ def check_fill_pace(run, command, verify, root):
     assert digest(published) == original and all(len(list(d.glob("*.gplot"))) == 2 for d in drives)
     for drive in drives:
         verify(next(drive.glob("*.gplot")))
+
+    # Rebuilding lost groups is productive work even without any new
+    # capacity. A duration must space those admissions across both drives.
+    paths = [p for drive in drives for p in drive.glob("*.gplot")]
+    expected = sorted(digest(p) for p in paths)
+    for i, path in enumerate(paths):
+        path.rename(root / f"paced backup {i}")
+    repair = ["fill", drives[0], *runtime, "--repair-only"]
+
+    def inspect_repair():
+        until = time.monotonic() + 30
+        while True:
+            checked = json.loads(run("status", drives[0], "--inspect", "--json").stdout)
+            if all(d["diagnosis"]["status"] == "pacing" for d in checked["destinations"]):
+                break
+            assert time.monotonic() < until, checked
+            time.sleep(0.2)
+        assert checked["diagnosis"]["status"] == "pacing"
+        assert sum(d["missing_files"] for d in checked["destinations"]) == 3
+        assert all("--repair-only" not in d["next_action"] for d in checked["destinations"])
+
+    check_waiting_fill(command, root / "paced repair.log", "Pacing 1d", *repair, "--pace", "1d", inspect=inspect_repair)
+    # A replacement may have a new publication timestamp in its name.
+    restored, = [p for drive in drives for p in drive.glob("*.gplot")]
+    assert digest(restored) in expected
+    run(*repair, "--pace", "unlimited", timeout=60)
+    assert sorted(digest(p) for drive in drives for p in drive.glob("*.gplot")) == expected
+
+    # A backup restored at the selected path while the earlier gap is
+    # repaired must not become the target of a new repair on replan.
+    selected, = (p for p in restored.parent.glob("*.gplot") if p != restored)
+    peer, = (d for d in drives if d != restored.parent)
+    backup = root / "returned while waiting.gplot"
+    shutil.copyfile(selected, backup)
+    good = digest(backup), backup.stat().st_ino
+    restored.unlink()
+    with selected.open("r+b") as stream:
+        stream.truncate(2048)
+
+    def restore_while_waiting():
+        backup.replace(selected)
+        run("pause", restored.parent, "--destination", peer, "--policy-only")
+
+    check_waiting_fill(command, root / "restored during repair.log", "Pacing 1/day", "fill", restored.parent,
+                       *runtime, "--repair-damaged", selected, "--pace", "1/day",
+                       inspect=restore_while_waiting, expected_error="selected file changed")
+    assert (digest(selected), selected.stat().st_ino) == good
+    assert not list((restored.parent / ".xchplot2").glob("preserved-*.backup"))
 
 
 def check_fill_permissions(run, verify, root):
@@ -3289,6 +4975,16 @@ def check_plot_collection_set(run, verify, root):
     nested.mkdir()
     renamed = files[-1].rename(nested / "moved.gplot")
     assert "already in use" in run("plot", *named, code=2).stderr
+    if os.name == "nt":
+        # The shared identity still occupies the missing collection even
+        # when a writer prevents a pin or the group signature is damaged.
+        with renamed.open("r+b") as stream:
+            assert "collection 0 is already in use" in run("plot", *named, code=2).stderr
+            stream.write(b"pos2")
+            stream.flush()
+            assert "collection 0 is already in use" in run("plot", *named, code=2).stderr
+            stream.seek(0)
+            stream.write(b"PoS2")
     renamed.rename(files[-1])
     job.with_suffix(".saved").rename(job)
     job.with_suffix(".sealed").rename(reservation)
@@ -3307,6 +5003,12 @@ def check_plot_collection_set(run, verify, root):
     assert fourth[0] == rows[0][0] and fourth[4] == 1
     separate = header(Path(run("plot", *args, "--collection-set", "drive-B").stdout.strip()))
     assert separate[0] != rows[0][0] and separate[4] == 0
+    if os.name == "nt":
+        # An active writer on collection 254 blocks neither another
+        # collection in this set nor the same number in another group.
+        with files[0].open("r+b"):
+            run("plot", *named, "--resume")
+            run("plot", *args, "--collection-set", "drive-B", "--resume")
     print("PASS manual collection sets, wrap, distinct keys, collision refusal and resume", flush=True)
 
 
@@ -3459,6 +5161,7 @@ def check(binary, root, reference=None, suite="all"):
             assert "matching fill" in comparison_text and "Double generation and delivery" in comparison_text, comparison_text
             assert "Estimated completion" in comparison_text and "local time if started now" in comparison_text
             paced = forecast_rows("fill", "--plan-only", directory, *forecast_args, *limits, "--pace", "1/day")[0]
+            assert paced["completion_forecast"]["paced"] and not preview["paced"]
             assert paced["completion_forecast"]["estimated_completion_local"] is None
         else:
             assert comparison is None and not profiles
@@ -3485,6 +5188,7 @@ def check(binary, root, reference=None, suite="all"):
             paced.mkdir()
             finished = forecast_rows("fill", paced, *keys, *forecast_args, *limits, "--pace", "2/s")[-1]
             assert finished["new_durable_members"] == 2
+            assert finished["plan_comparison"] is None and finished["schedule_comparison"] is None, finished
             after = forecast_rows("plan", directory, *forecast_args, *limits, "--compare")[0]
             assert after["hardware_comparison"]["samples"] == attempt
             assert after["observed_configurations"] == profiles
@@ -3512,6 +5216,8 @@ def check(binary, root, reference=None, suite="all"):
         assert finished["new_durable_members"] == 2 and finished["completion_forecast"]["seconds"] == 0
         resumed = forecast_rows("fill", "--resume", directory, *forecast_args)[-1]
         assert resumed["new_durable_members"] == 0 and resumed["inherited_members"] == 2
+        complete = run("plan", directory, *forecast_args, "--compare", "--no-tui", environment=forecast_env).stdout
+        assert "No additional members are needed" in complete and "Complete a fill" not in complete
     for subcommand in [("plan",), ("plot",), ("fill",), ("status",), ("pause",), ("drain",), ("resume",), ("retire",), ("grow",), ("batch",),
                        ("bench",), ("test",), ("doctor",), ("verify",), ("devices",), ("parity-check",), ("completions",),
                        ("compute",), ("compute", "broker"), ("compute", "join"),
@@ -3606,14 +5312,15 @@ def check(binary, root, reference=None, suite="all"):
     run("grow", inventory_root / "legacy with spaces.plot", "--farm-adapter-timeout-ms", 120000, code=2)
     for mode in ("--status", "--metadata-only", "--calibrate"):
         run("plan", mode, inventory_file, "--farm-adapter-timeout-ms", 120000, code=2)
+    program = "xchplot2-cuda" if Path(binary).name == "xchplot2-cuda" else "xchplot2"
+    (root / "pool-index.json").write_text("[]", encoding="utf-8")
     for shell in ("bash", "zsh", "fish"):
         completions = run("completions", shell).stdout
         assert "farm-adapter-timeout-ms" in completions
         prefix = "-l " if shell == "fish" else "--"
-        assert all(prefix + name in completions for name in ("directory-only", "no-directory-only", "no-incremental",
+        assert all(prefix + name in completions for name in ("directory-only", "no-directory-only", "no-resume", "no-incremental",
             "idle-only", "no-idle-only", "scratch-write-limit", "replot-objective", "web", "web-dir", "compare"))
         if shell == "bash" and os.name != "nt" and shutil.which("bash"):
-            program = "xchplot2-cuda" if Path(binary).name == "xchplot2-cuda" else "xchplot2"
             assert f"complete -F _{program} {program}\n" in completions
             complete = completions + r'''
 COMP_WORDS=(xchplot2 "$@")
@@ -3624,9 +5331,40 @@ printf '%s\n' "${COMPREPLY[@]}"
             for words, expected in ((["doctor", "--no-liv"], ["--no-live"]),
                                     (["doctor", "--inspe"], ["--inspect"]),
                                     (["doctor", "--compute-di"], ["--compute-directory"]),
+                                    (["status", "--from-p"], ["--from-plan"]),
+                                    (["pause", "--from-p"], ["--from-plan"]),
+                                    (["drain", "--from-p"], ["--from-plan"]),
+                                    (["resume", "--from-p"], ["--from-plan"]),
+                                    (["retire", "--from-p"], []),
+                                    (["retire", "--destina"], ["--destination"]),
+                                    (["resume", "--exclude-d"], ["--exclude-destination"]),
+                                    (["pause", "--exclude-d"], []),
+                                    (["pause", "--replot"], []),
                                     (["verify", "--no-inc"], ["--no-incremental"]),
+                                    (["market", "earn", "--devices", "gpu0"], ["gpu0"]),
+                                    (["market", "estimate", "-d", "gpu1"], ["gpu1"]),
+                                    (["market", "find", "--directory", "pool-ind"], ["pool-index.json"]),
+                                    (["market", "save", "nearby", "--directory", "pool-ind"], ["pool-index.json"]),
+                                    (["compute", "discover", "--directory", "pool-ind"], []),
+                                    (["compute", "join", "--dev"], ["--device"]),
+                                    (["compute", "join", "--farmer"], []),
+                                    (["compute", "join", "--offer-backend", "gp"], ["gpu"]),
+                                    (["compute", "join", "--harvester", "lo"], ["local"]),
+                                    (["compute", "join", "--harvester", "of"], []),
+                                    (["compute", "join", "--harvester", "pool-ind"], []),
+                                    (["plan", "--harvester", "of"], ["off"]),
+                                    (["fill", "--harvester", "pool-ind"], ["pool-index.json"]),
                                     (["plan", "--directory-o"], ["--directory-only"]),
+                                    (["plan", "--no-res"], ["--no-resume"]),
                                     (["plan", "--scratch-write-limit", "0"], ["0"]),
+                                    (["bench", "--devices", "gpu0"], ["gpu0"]),
+                                    (["bench", "--cpu-workers", "ma"], ["max"]),
+                                    (["bench", "--comp"], ["--compute-only"]),
+                                    (["bench", "--replot"], []),
+                                    (["fill", "--cpu-w"], []),
+                                    (["fill", "--work"], ["--workers"]),
+                                    (["fill", "--status", "--web-d"], ["--web-dir"]),
+                                    (["fill", "--directory-only", "plots", "--no-res"], ["--no-resume"]),
                                     (["fill", "--scratch-write-limit", "un"], ["unlimited"]),
                                     (["fill", "--no-directory-o"], ["--no-directory-only"]),
                                     (["fill", "--directory-only", "--", "--directory-o"], [])):
@@ -3635,6 +5373,23 @@ printf '%s\n' "${COMPREPLY[@]}"
                 assert answer.stdout.split() == expected, (words, answer.stdout)
         if shell == "fish":
             assert not re.search(r" -[ls]\s+(?:-|$)", completions, re.MULTILINE), "fish completion has an unnamed option"
+            if os.name != "nt" and shutil.which("fish"):
+                for words, expected in (("market find --directory pool-ind", ["pool-index.json"]),
+                                        ("status --from-p", ["--from-plan"]),
+                                        ("resume --from-p", ["--from-plan"]),
+                                        ("drain --from-p", ["--from-plan"]),
+                                        ("retire --from-p", []),
+                                        ("compute pause --from-p", []),
+                                        ("compute discover --directory pool-ind", []),
+                                        ("compute join --harvester lo", ["local"]),
+                                        ("compute join --harvester pool-ind", [])):
+                    answer = subprocess.run(["fish", "--no-config", "-c",
+                                             'set -g fish_complete_path; source -; complete -C "$argv[1]"',
+                                             f"{program} {words}"], input=completions, cwd=root,
+                                            text=True, capture_output=True, check=True, timeout=5)
+                    assert [line.split("\t")[0] for line in answer.stdout.splitlines()] == expected, (words, answer.stdout)
+        if shell == "zsh" and os.name != "nt" and shutil.which("zsh"):
+            subprocess.run(["zsh", "-fn"], input=completions, cwd=root, text=True, check=True, timeout=5)
     unprojected = root / "unprojected-migration.plan"
     run("plan", inventory_root, "--replot", inventory_file, "--save-plan", unprojected,
         "--compute", "off", code=2)
@@ -3653,10 +5408,13 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert [report["max_vram_bytes"] for report in reports] == [None, 1 << 30, None]
     assert f"{reports[0]['gpu_build']} build, k18 strength 2" in detailed.stderr
     assert "without group assembly" in detailed.stderr and "pipeline: cpu" in detailed.stderr
+    assert re.search(r"Estimated space for 1 plot before compression: 1\.\d+ MiB", detailed.stderr), detailed.stderr
+    assert "Estimated space for" not in measured.stderr
     assert all(report.keys() == reports[0].keys() for report in reports)
     assert all(report["passes"][0].keys() == reports[0]["passes"][0].keys() for report in reports)
     for report in reports:
         assert report["gpu_build"] in ("cuda", "sycl")
+        assert report["plot_format"] == "pos2-1.0"
         times = report["passes"][0]["workers"][0]["stage_seconds_per_plot"]
         assert times["generation"] > 0 and times["compression"] > 0 and times["output_slot_wait"] == 0, times
         assert times["transfer_wait"] == 0, times
@@ -3675,6 +5433,25 @@ printf '%s\n' "${COMPREPLY[@]}"
     assert "per-plot spread:" in detailed.stderr and "progress:" not in detailed.stderr
     assert "progress:" in quiet.stderr and "steady-state:" in quiet.stderr and "warmup:" not in quiet.stderr
     assert all("test-only" in result.stderr and "test-size rate" in result.stderr for result in (measured, detailed, quiet))
+    # With one plot each, the later worker finishes outside the steady window.
+    # A CPU or memory limit can leave just one worker on either pass.
+    short = bench.copy()
+    short[short.index("--cpu-workers") + 1] = 2
+    comparison = run(*short, "--compute-only", "-v")
+    first, second = json.loads(comparison.stdout)["passes"]
+    assert "LOWER BOUND" not in comparison.stderr and "every worker busy" not in comparison.stderr
+    for label, summary in (("[bench] steady-state:", first), ("[bench] end-to-end:", first),
+                           ("estimated write time", first), ("[bench] compute-only:", second)):
+        line = next(line for line in comparison.stderr.splitlines() if label in line)
+        workers = summary["workers"]
+        counted = sum(worker["measured"] for worker in workers)
+        assert summary["workers_unmeasured"] == len(workers) - counted, summary
+        if counted < len(workers):
+            assert f"[rate from {counted} of {len(workers)} workers]" in line, line
+        else:
+            assert "[rate from " not in line, line
+    if first["workers_unmeasured"] or second["workers_unmeasured"]:
+        assert "disk overhead unavailable" in comparison.stderr, comparison
     # The suggested RAM limit must be usable as printed on this host.
     too_small = run(*bench, "-M", "1M", code=2)
     retry = re.search(r"try --max-host-ram (\d+M)", too_small.stderr)
@@ -3969,12 +5746,15 @@ printf '%s\n' "${COMPREPLY[@]}"
     saved_review = review.read_bytes()
     run("plan", *review_options, "--save-plan", review, code=2)
     assert review.read_bytes() == saved_review
-    inspected = json.loads(run("plan", review, "--json").stdout)
+    # Hold the live CPU and codec allowance constant across the three
+    # spellings. Available memory can change between invocations.
+    inspect_options = ["--max-host-ram", "512M", "--json"]
+    inspected = json.loads(run("plan", review, *inspect_options).stdout)
     assert inspected["group_sizing"]["reason"] == "saved-layout"
     assert inspected["destinations"] == reviewed["destinations"]
     assert inspected["farming_profile"] == reviewed["farming_profile"]
-    assert json.loads(run("plan", "--from-plan", review, "--json").stdout) == inspected
-    assert json.loads(run("plan", "-F", review, "--json").stdout) == inspected
+    assert json.loads(run("plan", "--from-plan", review, *inspect_options).stdout) == inspected
+    assert json.loads(run("plan", "-F", review, *inspect_options).stdout) == inspected
     if os.name != "nt":
         # Type detection must retain the ordinary saved-plan reader's regular,
         # no-follow input boundary before attempting even a short header read.
@@ -4056,6 +5836,16 @@ printf '%s\n' "${COMPREPLY[@]}"
     run("fill", "-r", review_a, "--compute", "off", "-d", "cpu", "--quiet")
     assert (snapshot(review_a, observations=False), snapshot(review_b, observations=False)) == completed
     read_only_completed = snapshot(review_a), snapshot(review_b)
+    # Revised assumptions alone still belong to the saved review. The
+    # private job keeps the original snapshot until the review is applied.
+    revised_profile = dict(reviewed_profile, assumptions=[*reviewed_profile["assumptions"], "New assumptions"])
+    revised_file = root / "revised profile.json"
+    revised_file.write_text(json.dumps(revised_profile), encoding="utf-8")
+    revised_plan = root / "revised profile.plan"
+    for selection in ([review_a, "--harvester", revised_file, "--save-plan", revised_plan],
+                      ["--metadata-only", revised_plan], [revised_plan]):
+        assert json.loads(run("plan", *selection, "--json").stdout)["farming_profile"] == revised_profile
+    assert json.loads(run("plan", review_a, "--json").stdout)["farming_profile"] == frozen_profile
     refreshed = root / "completed job forecast.plan"
     run("plan", "--manifest", private_record(review_a, "grow-farm.plan"), "--save-plan", refreshed, "--json")
     refreshed_joint = json.loads(run("plan", "--assess-jobs", refreshed, "--json").stdout)
@@ -4086,6 +5876,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert 0 < latency["p50_ns"] <= latency["p95_ns"] == latency["p99_ns"] == latency["max_ns"]
     calibrated_profile = calibrated["farming_profile"]
     scope = calibrated_profile["reader_calibration"]
+    assert scope["plot_format"] == calibrated["plot_format"] == "pos2-1.0"
     assert calibrated_profile["schema_version"] == 3 and measured["direct_reads"] is None  # Two samples only.
     assert (scope["k"], scope["strength"]) == header(calibration_plot)[1:3]
     assert scope["sampled_members"] == calibrated["sampled_members"]
@@ -4165,6 +5956,10 @@ printf '%s\n' "${COMPREPLY[@]}"
             still_complete = json.loads(run("fill", "-r", *capacity_options, "--json").stdout.splitlines()[-1])
             assert still_complete["members"] == 8 and still_complete["generated_members"] == 0
             assert still_complete["peak_file_bytes"] >= allocation and digest(capacity_path) == completed[capacity_path.name][3]
+            automatic = json.loads(run("fill", capacity_dir, "-d", "cpu", "-M", "512M", "-j", 1,
+                                       "--compute", "off", "--json").stdout.splitlines()[-1])
+            assert automatic["members"] == 8 and automatic["generated_members"] == 0
+            assert digest(capacity_path) == completed[capacity_path.name][3]
         else:
             assert ctypes.get_errno() in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL), os.strerror(ctypes.get_errno())
     print("PASS compression top-up, window-limited sealing and unchanged resume", flush=True)
@@ -4507,8 +6302,8 @@ printf '%s\n' "${COMPREPLY[@]}"
             assert before_publish.st_mtime_ns == after_publish.st_mtime_ns, "publication rewrote a completed payload"
     print("PASS atomic publication, occupied-name refusal and rename-boundary recovery", flush=True)
 
-    # Explicit NUMA and mixed local selectors share the bounded executor path,
-    # without changing plot identity or requiring enrollment/listeners.
+    # Direct NUMA and mixed local generation preserve plot identity without
+    # requiring enrollment or listeners.
     cpu = available_cpu_node(devices)
     selectors = [cpu]
     if gpu:
@@ -4556,7 +6351,8 @@ printf '%s\n' "${COMPREPLY[@]}"
             clone.unlink(missing_ok=True)
 
     combined, successive = root / "combined.gplot", root / "successive.gplot"
-    for copy in (combined, successive):
+    growing = root / "growing.gplot"
+    for copy in (combined, successive, growing):
         with grouped_one.open("rb") as source, copy.open("xb") as target:
             shutil.copyfileobj(source, target)
         shutil.copymode(grouped_one, copy)
@@ -4572,8 +6368,14 @@ printf '%s\n' "${COMPREPLY[@]}"
     manifest = root / "fresh-three.tsv"
     manifest.write_text(f'{k} {strength} 0 {meta} gplot-v2-grouped {group_id} "{memo}" '
                         f'{json.dumps(str(root), ensure_ascii=False)} "fresh-three.gplot" 3\n', encoding="utf-8")
-    run("batch", manifest, *construction)
+    fresh = run("batch", manifest, *construction)
+    assert "TiB/hour effective" in fresh.stderr, fresh.stderr
     assert digest(combined) == digest(successive) == digest(root / "fresh-three.gplot")
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("fresh-three.gplot", growing.name), encoding="utf-8")
+    extension = run("batch", manifest, *construction, "--resume")
+    assert digest(growing) == digest(combined)
+    assert "2 new durable members" in extension.stderr and "1 inherited member" in extension.stderr, extension.stderr
+    assert "including inherited members" in extension.stderr and "TiB/hour effective" not in extension.stderr, extension.stderr
     run("grow", grouped_one, "--max-members", 3, *construction, point="publication-hidden", code=86)
     assert not grouped_one.exists() and Path(str(grouped_one) + ".partial").is_file()
     concise_grow = run("grow", grouped_one, "--max-members", 3, *construction)
@@ -4706,11 +6508,13 @@ printf '%s\n' "${COMPREPLY[@]}"
     # completed ordinary output files from this compatible source policy.
     metadata = json.loads(run("plan", "--metadata-only", "--manifest", private_record(a, "grow-farm.plan"), "--json").stdout)
     assert metadata["producer_build"] == foreign_producer and metadata["plan_compatible"]
+    assert metadata["schema_version"] == 14 and metadata["plot_format"] == "pos2-1.0"
     legacy = root / "legacy foreign farm.plan"
     legacy.write_bytes(rewrite_plan(original_plan, legacy=True))
     legacy_before = snapshot(a), snapshot(b), legacy.read_bytes()
     legacy_metadata = json.loads(run("plan", "--metadata-only", "--manifest", legacy, "--json").stdout)
     assert legacy_metadata["schema_version"] == 5 and not legacy_metadata["plan_compatible"]
+    assert legacy_metadata["plot_format"] == metadata["plot_format"]
     assert legacy_metadata["recovery"]["required_original_build"] == foreign_producer
     assert not legacy_metadata["recovery"]["metadata_upgrade_review_supported"]
     refused_legacy = json.loads(run("plan", "--manifest", legacy, "--json", code=2).stdout)
@@ -4727,6 +6531,18 @@ printf '%s\n' "${COMPREPLY[@]}"
         return b'"' + value.encode().replace(b"\\", b"\\\\").replace(b'"', b'\\"') + b'"'
 
     rows = farming_plan_rows(original_plan[:-65])
+    foreign_format = root / "other plot format.plan"
+    other = list(rows)
+    other[0] = other[0].replace(b"pos2-1.0", b"example-9")
+    foreign_format.write_bytes(checksummed(other))
+    unchanged = snapshot(a), snapshot(b), foreign_format.read_bytes()
+    inspected = json.loads(run("plan", "--metadata-only", "--manifest", foreign_format, "--json").stdout)
+    assert inspected["plot_format"] == "example-9" and not inspected["plan_compatible"]
+    assert inspected["recovery"]["kind"] == "matching-plot-format-required"
+    assert not inspected["recovery"]["metadata_upgrade_review_supported"]
+    blocked = run(*resume, "--manifest", foreign_format, code=2)
+    assert "example-9" in blocked.stderr and "pos2-1.0" in blocked.stderr
+    assert unchanged == (snapshot(a), snapshot(b), foreign_format.read_bytes())
     assert rows[8].split()[1] == b"1" and rows[13] == b"0\n"
     no_metadata = list(rows)
     no_metadata[8] = no_metadata[8].split()[0] + b" 0\n"
@@ -4761,6 +6577,12 @@ printf '%s\n' "${COMPREPLY[@]}"
         assert not private_record(directory, "grow-farm.plan.next").exists()
         if os.name != "nt":
             assert private_record(directory, "grow-farm.plan").stat().st_mode & 0o777 == 0o600
+    # A worker upgrade or rollback must leave a mismatched job inspectable.
+    for directory in (a, b):
+        private_record(directory, "grow-farm.plan").write_bytes(foreign_format.read_bytes())
+    foreign_before = snapshot(a), snapshot(b)
+    check_other_format_diagnosis(run, a, private_record(a, "grow-farm.plan"))
+    assert (snapshot(a), snapshot(b)) == foreign_before
     # Rewriting only the producer makes the journal's policy digest foreign.
     # Refuse that incoherent fixture without writes, then restore the exact
     # original plans. Local seals are authoritative and must remain intact.
@@ -4969,13 +6791,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         run("pause", relocated, "--destination", relocated, "--quiet", "--config", profile_config)
         copied = farm / ("copied native destination " + str(index))
         source = farm / ("offline copy source " + str(index))
-        if os.name == "nt":
-            # Relocated job records retain their owner and protected ACLs.
-            result = subprocess.run(["robocopy", relocated, copied, "/E", "/COPY:DATSO", "/R:0", "/W:0"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            assert result.returncode == 1, (result.returncode, result.stdout)
-        else:
-            shutil.copytree(relocated, copied)
+        copy_farm_destination(relocated, copied)
         assert copied.stat().st_ino != relocated.stat().st_ino
         relocated.rename(source)
         source_snapshot = snapshot(source)
@@ -4987,6 +6803,8 @@ printf '%s\n' "${COMPREPLY[@]}"
         run("fill", "--from-plan", review_path, "--compute", "off", *construction, "--quiet", point=point, code=86)
         pending_before = tuple(snapshot(directory) for directory in (copied, b, c))
         pending = json.loads(run("status", copied, "--json", code=(0, 2)).stdout)
+        refused = run("fill", "--cancel-update", copied, code=2)
+        assert "destination move" in refused.stderr, refused
         assert tuple(snapshot(directory) for directory in (copied, b, c)) == pending_before
         assert pending["update_status"] != "unavailable", pending
         run(*resume, copied)
@@ -5057,7 +6875,15 @@ printf '%s\n' "${COMPREPLY[@]}"
         before = snapshot(left)
         available_hashes = {}
         if point.startswith("farm-plan-"):
-            run(*recovery, "--allow-missing", left, code=2)
+            stopped = run(*recovery, "--allow-missing", left, code=2)
+            assert "--allow-missing" not in stopped.stderr and "Reconnect" in stopped.stderr, stopped
+            status = json.loads(run("status", left, "--inspect", "--json", code=2).stdout)
+            assert "Reconnect" in status["diagnosis"]["next_safe_action"], status["diagnosis"]
+            assert all("--allow-missing" not in lane["next_action"] for lane in status["destinations"])
+            waiting = run("plan", left, code=2)
+            assert "Reconnect" in waiting.stdout and "--allow-missing" not in waiting.stdout, waiting
+            preview = json.loads(run("plan", left, "--json", code=2).stdout)
+            assert "Reconnect" in preview["next_action"] and "--allow-missing" not in preview["next_action"]
             assert snapshot(left) == before
         else:
             saved_plan = private_record(left, "grow-farm.plan").read_bytes()
@@ -5311,6 +7137,11 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
     flags()
     saved = private_record(output, "grow-replot.review")
     raw_before = digest(saved)
+    original = snapshot(output)
+    for protected, use in ((child, "source"), (output, "destination")):
+        refused = run("fill", "--from-plan", saved, *options, "--exclude-destination", protected, code=2)
+        assert f"migration {use} is excluded" in refused.stderr and str(protected) in refused.stderr, refused.stderr
+        assert source.exists() and snapshot(output) == original
     check_replot_offline_source(run, saved, parent, output)
     control_path = private_record(output, "grow-farm.plan.next")
     refused = run("plan", "--revalidate", "--from-plan", saved, "--harvester", local_profile, *adapter, *options,
@@ -5437,7 +7268,7 @@ def poll_replot_status(run, *selectors, code=0):
     return status
 
 
-def check_replot_wait_dashboard(command, directory):
+def check_wait_dashboard(argv, disconnect=None):
     if sys.platform != "linux":
         return
     import fcntl
@@ -5452,22 +7283,42 @@ def check_replot_wait_dashboard(command, directory):
     primary, terminal = pty.openpty()
     initial = termios.tcgetattr(terminal)
     fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 128, 0, 0))
-    process = subprocess.Popen(command("fill", directory, "--compute", "off", "--tui"),
-                               stdin=terminal, stderr=terminal, stdout=terminal, preexec_fn=foreground,
+    process = subprocess.Popen(argv, stdin=terminal, stderr=terminal, stdout=terminal, preexec_fn=foreground,
                                env={**os.environ, "TERM": "xterm", "NO_COLOR": "1"})
+    offline = None
     try:
-        received = bytearray()
-        deadline = time.monotonic() + 120
-        markers = (b"Waiting for confirmation", b"Awaiting farm", b"Fill retries automatically.", b"Delete ahead")
-        while not all(marker in received for marker in markers):
-            assert process.poll() is None and time.monotonic() < deadline, bytes(received[-3000:])
-            if select.select([primary], [], [], 0.2)[0]:
-                received.extend(os.read(primary, 32768))
+        def until(*markers):
+            received = bytearray()
+            deadline = time.monotonic() + 120
+            while not all(marker in received for marker in markers):
+                assert process.poll() is None and time.monotonic() < deadline, (markers, bytes(received[-3000:]))
+                if select.select([primary], [], [], 0.2)[0]:
+                    received.extend(os.read(primary, 32768))
+            return received
+
+        if disconnect:
+            received = until(b"Waiting for saved drives to return", b"6 Actions")
+            offline = disconnect.rename(disconnect.with_name("offline during wait"))
+            received.extend(until(b"Waiting for a saved drive to return"))
+        else:
+            received = until(b"Waiting for confirmation", b"Awaiting farm", b"Fill retries automatically.",
+                             b"Delete ahead", b"6 Actions")
         screen = received.split(b"\x1b[?1049h")
-        assert len(screen) == 2 and b"\x1b[?1049l" not in screen[1], "replot left the dashboard while waiting"
-        assert b"[fill]" not in screen[1] and b"Delete ahead" in screen[1], bytes(screen[1][-3000:])
-        assert b"Fill retries automatically." in screen[1] and b"6 Actions" in screen[1], bytes(screen[1][-3000:])
+        assert len(screen) == 2 and b"\x1b[?1049l" not in screen[1], "fill left the dashboard while waiting"
+        assert b"[fill]" not in screen[1], bytes(screen[1][-3000:])
         assert SEED.encode() not in received.lower()
+        if disconnect:
+            os.write(primary, b"5")
+            until(b"Farm ledger", b"Offline")
+            os.write(primary, b"q")
+            until(b"\x1b[?1049l", b"Press Enter")
+            os.write(primary, b"\r")
+            until(b"\x1b[?1049h", b"Offline")
+            os.write(primary, b"1")
+            until(b"Waiting for a saved drive to return")
+            offline.rename(disconnect)
+            offline = None
+            until(b"Waiting for saved drives to return")
         process.send_signal(signal.SIGINT)
         assert process.wait(timeout=30) != 0
         assert termios.tcgetattr(terminal) == initial
@@ -5477,6 +7328,8 @@ def check_replot_wait_dashboard(command, directory):
             process.wait(timeout=30)
         os.close(primary)
         os.close(terminal)
+        if offline:
+            offline.rename(disconnect)
 
 
 def check_replot_confirmation_wait(run, process, review):
@@ -6082,7 +7935,7 @@ def check_replot_preparation_space(binary, directory, farm, adapter, options):
         subprocess.run(["umount", volume], check=True)
 
 
-def replot_cursor_fixture(directory, legacy, executable, options, name):
+def replot_cursor_fixture(directory, legacy, executable, options, name, groups=3):
     farm = directory / f"{name} plots"
     farm.mkdir()
     (farm / "legacy.plot").write_bytes(legacy)
@@ -6092,20 +7945,107 @@ def replot_cursor_fixture(directory, legacy, executable, options, name):
                                               json.dumps(str(farm)) + "\n", encoding="utf-8")
     members = options[options.index("--group-members") + 1]
     args = ["fill", farm, "--replot", "--chia-root", reader, "--chia-executable", executable, *options,
-            "--max-groups", 3, "--max-total-members", 3 * members, "--replot-delete-ahead", "off", "--replot-verification", "strict",
+            "--max-groups", groups, "--max-total-members", groups * members, "--replot-delete-ahead", "off", "--replot-verification", "strict",
             "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
     return farm, reader / "fixture.json", args
+
+
+def check_large_replot_inventory(run, directory, legacy, executable, options):
+    farm, registry, args = replot_cursor_fixture(directory, legacy, executable, options, "large inventory", groups=1)
+    registry.write_text(json.dumps({"roots": [str(farm)]}), encoding="utf-8")
+    # Long names keep the plan above 16 MiB even when the filesystem omits export handles.
+    for index in range(18000):
+        (farm / f"entry-{index:0128d}").touch()
+    before = snapshot(farm)
+    inventory = directory / "large inventory.plan"
+    catalog = json.loads(run("plan", "--inventory", farm, "-M", "16G", "--save-plan", inventory, "--json").stdout)
+    assert len(catalog["plots"]) == 18001, len(catalog["plots"])
+    assert inventory.stat().st_size > 16 * 1024 * 1024
+    assert snapshot(farm) == before, "large inventory serialization changed its source entries"
+    del catalog, before
+
+    # An interrupted handoff must fit the original controller budget, even
+    # after the completed migration switches to ordinary fill recovery.
+    run(*args, point="replot-job-prepared", code=86)
+    ram = options[options.index("-M") + 1]
+    resume = [farm, "--devices", "cpu", "--compute", "off", "-M", ram]
+    run("fill", *resume)
+    report = json.loads(run("status", farm, "-M", ram, "--inspect", "--json").stdout)
+    assert report["completed_receipt_chain_verified"] and report["durable_phase"] == "complete"
+    output, = farm.glob("*.gplot")
+    inherited = digest(output), output.stat().st_mtime_ns
+    run("plan", *resume)
+    run("fill", *resume)
+    assert (digest(output), output.stat().st_mtime_ns) == inherited
+    assert not (farm / "legacy.plot").exists() and list(farm.glob("*.gplot")) == [output]
 
 
 def check_replot_pace(run, command, directory, legacy, executable, options):
     farm, registry, args = replot_cursor_fixture(directory, legacy, executable, options, "paced migration")
     registry.write_text(json.dumps({"roots": [str(farm)]}), encoding="utf-8")
-    interrupt_paced_fill(command, directory / "migration pace.log", "transition", *args)
+    log = directory / "migration pace.log"
+
+    def inspect():
+        probe = ["--live", "--compute", "off", "--timeout-ms", 10000]
+        for action, reason, scoped in (("pause", "paused", False), ("drain", "drained", False),
+                                       ("resume", "waiting-pace", False), ("pause", "paused", True),
+                                       ("resume", "waiting-pace", True)):
+            scope = ["--destination", farm] if scoped else []
+            run(action, farm, *scope, "--policy-only")
+            until = time.monotonic() + 30
+            while True:
+                current = poll_replot_status(run, farm)
+                if current["journal_snapshot_consistent"] and current["coordinator"]["wait_reason"] == reason:
+                    assert current["completed_replacements"] == 1 and not current["queued_outputs"]
+                    live = poll_replot_status(run, farm, *probe)
+                    assert live["live_service_health"] == "prerequisites-observed", live
+                    for observed in (current, live):
+                        diagnosis = observed["diagnosis"]
+                        assert diagnosis["status"] == reason and diagnosis["blocking"] == (action != "resume"), diagnosis
+                        if action != "resume":
+                            command = diagnosis["next_safe_action"]
+                            assert "resume" in command and ("--destination" in command) == scoped, command
+                            assert str(farm) in command and observed["next_safe_action"] == command
+                    break
+                assert time.monotonic() < until, current
+                time.sleep(0.1)
+        # Resume must announce the countdown again without restarting the schedule.
+        assert log.read_text(encoding="utf-8").count("Pacing transition") >= 2
+
+    check_waiting_fill(command, log, "Pacing transition", *args, "--pace", "transition", inspect=inspect)
     first, = farm.glob("*.gplot")
     original = digest(first)
     status = json.loads(run("status", farm, "--json").stdout)
     assert status["completed_replacements"] == 1 and not status["queued_outputs"]
-    run("fill", farm, "--pace", "unlimited")
+    assert status["coordinator"]["wait_reason"] is None
+    finished = run("fill", farm, "--pace", "unlimited", "--progress")
+    assert len(list(farm.glob("*.gplot"))) == 3 and digest(first) == original
+    totals = [(int(members), int(files)) for members, files in
+              re.findall(r"(\d+) members assembled; (\d+) files published", finished.stderr)]
+    assert totals and all(files >= 1 for _, files in totals), finished.stderr
+    assert totals[-1] == (sum(header(path)[3] for path in farm.glob("*.gplot")), 3), finished.stderr
+
+
+def check_replot_queue_drain(run, directory, legacy, executable, options):
+    farm, registry, args = replot_cursor_fixture(directory, legacy, executable, options, "draining queue")
+    registry.write_text(json.dumps({"roots": [str(farm)], "farmer_unloaded": True}), encoding="utf-8")
+    run(*args, point="replot-queue-admitted", code=86)
+    first, = farm.glob("*.gplot")
+    original = digest(first)
+    run("drain", farm, "--policy-only")
+    registry.write_text(json.dumps({"roots": [str(farm)]}), encoding="utf-8")
+    # The first confirmation moves a bare queue reservation to the cursor.
+    # Interrupt its adoption before publication and drain it on restart.
+    run("fill", farm, "--pace", "1/day", point="replot-queue-adopted", code=86)
+    adopted = json.loads(run("status", farm, "--json").stdout)
+    assert adopted["effective_control"] == "draining" and adopted["completed_replacements"] == 1
+    assert not adopted["queued_outputs"] and adopted["active_verified_stage"] and adopted["active_full_proof_validated"]
+    assert adopted["diagnosis"]["status"] == "draining" and "fill" in adopted["next_safe_action"]
+    assert shlex.split(adopted["next_safe_action"])[-2:] == ["fill", str(farm)]
+    run("fill", farm, "--pace", "1/day", point="replot-receipt-synced", code=86)
+    assert len(list(farm.glob("*.gplot"))) == 2 and digest(first) == original
+    run("resume", farm, "--policy-only")
+    run("fill", farm)
     assert len(list(farm.glob("*.gplot"))) == 3 and digest(first) == original
 
 
@@ -6145,10 +8085,10 @@ def check_replot_scratch_wait(run, command, directory, legacy, executable, optio
             assert time.monotonic() < until, current
             time.sleep(0.1)
 
-    interrupt_waiting_fill(command, directory / "migration scratch wait.log", "Daily scratch limit",
-                           "fill", farm, "--scratch-write-limit", "128MiB/day", inspect=inspect)
-    interrupt_waiting_fill(command, directory / "restored scratch wait.log", "Daily scratch limit",
-                           "fill", farm, inspect=inspect)
+    check_waiting_fill(command, directory / "migration scratch wait.log", "Daily scratch limit",
+                       "fill", farm, "--scratch-write-limit", "128MiB/day", inspect=inspect)
+    check_waiting_fill(command, directory / "restored scratch wait.log", "Daily scratch limit",
+                       "fill", farm, inspect=inspect)
     assert list(farm.glob("*.gplot")) == [first] and digest(first) == original
     run("fill", farm, *daily)
     assert len(list(farm.glob("*.gplot"))) == 3 and digest(first) == original
@@ -6166,6 +8106,11 @@ def check_replot_receipt_cursor(run, directory, legacy, executable, options):
     output, = queued["queued_outputs"]
     assert queued["journal_snapshot_consistent"] and queued["inspection_complete"] and queued["active_replacement"] is None
     assert output["batch"] == queued["completed_replacements"] == 1 and output["published"] and output["full_proof_validated"] and not output["issue"]
+    summary = run("status", farm).stdout
+    details = run("status", farm, "--verbose").stdout
+    assert "Old plots retired:" in summary and "not-queried" not in summary and "--verbose" in summary
+    assert "completed replacement " not in summary and "completed replacement " in details
+    assert "next replacement " in details and not run("status", farm, "--quiet").stdout
     run("resume", farm, "--policy-only")
     origin = private_record(farm, "grow-replot.review")
     profile = private_record(Path(queued["controller_authority"]["directory"]), "local-profile.json")
@@ -6186,6 +8131,7 @@ def check_replot_receipt_cursor(run, directory, legacy, executable, options):
                 modified = digest(path)
             refused = json.loads(run("status", farm, "--json", code=2).stdout)
             assert not refused["inspection_complete"] and refused["queued_outputs"][0]["issue"]
+            assert refused["queued_outputs"][0]["issue"] in run("status", farm, code=2).stdout
             run(*review, code=2)
             run("fill", farm, code=2)
             after = json.loads(run("status", farm, "--json", code=2).stdout)
@@ -6209,11 +8155,13 @@ def check_replot_receipt_cursor(run, directory, legacy, executable, options):
     try:
         missing = json.loads(run("status", farm, "--json", code=2).stdout)
         assert not missing["inspection_complete"] and missing["destination_completions"][0]["issue"]
+        assert missing["destination_completions"][0]["issue"] in run("status", farm, code=2).stdout
     finally:
         moved.rename(path)
     run("fill", farm)
     finished = json.loads(run("status", farm, "--json").stdout)
     assert finished["completed_replacements"] == finished["completed_full_proof_validated_groups"] == 3
+    assert "Groups with a full proof: 3" in run("status", farm).stdout
 
 
 def check_replot_mixed_group_sizes(run, directory, farm):
@@ -6424,21 +8372,7 @@ def check_replot(binary, root, reference=None):
                     process.kill()
                     process.wait(timeout=30)
         assert SEED not in log.read_text(encoding="utf-8").lower()
-
-    # The caller's large memory grant must survive public serialization too.
-    large_root = directory / "large inventory"
-    large_root.mkdir()
-    # Long names keep the plan above 16 MiB even when the filesystem omits export handles.
-    for index in range(18000):
-        (large_root / f"entry-{index:0128d}").touch()
-    large_before = snapshot(large_root)
-    large_file = directory / "large inventory.plan"
-    large = run("plan", "--inventory", large_root, "-M", "16G", "--save-plan", large_file, "--json")
-    large_catalog = json.loads(large.stdout)
-    assert len(large_catalog["plots"]) == 18000, len(large_catalog["plots"])
-    saved_bytes = large_file.stat().st_size
-    assert saved_bytes > 16 * 1024 * 1024, saved_bytes
-    assert snapshot(large_root) == large_before, "large inventory serialization changed its source entries"
+        return text
 
     def published_output(review_file, reviewed, index=0, status=None):
         # Only live status can name a sealed replacement. Check the result against the approved lane and extent.
@@ -6535,6 +8469,11 @@ def check_replot(binary, root, reference=None):
     local = json.loads(run("doctor", *adapter, "-c", contract, "--json").stdout)
     assert any(row["name"] == "Plot NFT" and "--live" in row["detail"] for row in local["checks"]), local
     assert not any(row["name"] == "PoS2 solver" for row in local["checks"])
+    missing = json.loads(run("doctor", "--live", "--chia-root", reader, "--chia-executable", directory / "absent",
+                             "-c", contract, "--json", code=2).stdout)
+    statuses = {row["name"]: row["status"] for row in missing["checks"]}
+    assert not missing["ok"] and statuses["Chia config"] == "ok" and statuses["Chia CLI"] == "error", missing
+    assert statuses["Plot NFT"] == "warning" and "Harvester" not in statuses, missing
     config_file = reader / "config" / "config.yaml"
     original = config_file.read_text(encoding="utf-8")
     config_file.write_text(original + "selected_network: &selected_network testnet11\nfarmer:\n  selected_network: *selected_network\n"
@@ -6642,7 +8581,9 @@ def check_replot(binary, root, reference=None):
                "--devices", "cpu", "--compute", "off", "-M", ram, "--headroom-bytes", 0,
                "--capacity-bytes", ram + 256 * mib, "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
     available_chia, other_chia = check_replot_reader_discovery(run, directory, farm, reader, executable, options)
+    check_large_replot_inventory(run, directory, legacy, executable, options)
     check_replot_pace(run, command, directory, legacy, executable, options)
+    check_replot_queue_drain(run, directory, legacy, executable, options)
     check_replot_scratch_wait(run, command, directory, legacy, executable, options)
     check_replot_receipt_cursor(run, directory, legacy, executable, options)
     check_existing_group_registry(run, directory, legacy, executable, profile, options)
@@ -6747,6 +8688,11 @@ def check_replot(binary, root, reference=None):
     run("fill", automatic, "--replot", *automatic_limits, *identity,
         environment={**available_chia, "CHIA_ROOT": str(automatic_reader)}, point="replot-job-prepared", code=86)
     prepared_automatic = private_record(automatic, "grow-replot.review").read_bytes()
+    # Live status on an idle job uses the saved local selection without
+    # opening the machine's default pool or acquiring an executor.
+    idle = json.loads(run("status", automatic, "--live", "--timeout-ms", 30000, "--json", code=2).stdout)
+    assert idle["diagnosis"]["status"] == "history-unknown"
+    assert idle["compute"]["scope"] == "saved-job" and idle["compute"]["diagnosis"]["status"] == "disabled", idle["compute"]
     health_log = directory / "automatic-health.log"
     with health_log.open("w", encoding="utf-8") as output:
         process = subprocess.Popen(command("fill", automatic), stdout=output, stderr=output, env={**os.environ, **other_chia})
@@ -6798,6 +8744,37 @@ def check_replot(binary, root, reference=None):
     assert not (automatic / "legacy.plot").exists() and digest(source) == source_hash
     automatic_output, = automatic.glob("*.gplot")
     run("verify", automatic_output, "--full", "--trials", 100)
+    # Handoff sends directory fills to ordinary recovery. A new file identity
+    # still needs the saved reader and farmer, even with no retirements left.
+    backup = automatic_output.rename(directory / "completed migration backup")
+    restored = automatic / "nested groups" / "restored copy.gplot"
+    restored.parent.mkdir()
+    shutil.copy2(backup, restored)
+    assert not restored.samefile(backup)
+    before_restore = snapshot(automatic)
+    pending = json.loads(run("status", automatic, "--inspect", "--json", code=2).stdout)
+    assert pending["durable_phase"] == "complete" and pending["diagnosis"]["status"] == "restore-confirmation-pending"
+    assert str(restored) in pending["completed_outputs"][0]["issue"]
+    action = pending["next_safe_action"]
+    resume = shlex.split(action)[-3:]
+    assert resume == ["fill", "--from-plan", str(private_record(automatic, "grow-replot.review"))]
+    manifest = private_record(automatic, "grow-farm.plan")
+    inspected = json.loads(run("status", "--manifest", manifest, "--inspect", "--json", code=2).stdout)
+    assert inspected["diagnosis"]["next_safe_action"] == pending["diagnosis"]["next_safe_action"] == action
+    for extra in ([], ["--replot"]):
+        refused = run("fill", automatic, *extra, "--devices", "cpu", "--compute", "off", code=2)
+        assert action in refused.stderr and str(restored) in refused.stderr, refused
+    assert snapshot(automatic) == before_restore
+    automatic_fixture.write_text(json.dumps({"roots": [str(automatic), str(restored.parent)]}), encoding="utf-8")
+    # This budget covers the controller and farming checks. Generating a
+    # member with the default construction workspace would exceed it.
+    run(*resume, "--devices", "cpu", "--compute", "off", "-M", "640M")
+    confirmed = json.loads(run("status", automatic, "--json").stdout)
+    assert confirmed["diagnosis"]["status"] == "migration-complete"
+    assert confirmed["completed_outputs"][0]["current_native_observation"] == "matching-confirmed-restore"
+    assert confirmed["journal_digest"] == pending["journal_digest"] and confirmed["completed_receipt_chain_verified"]
+    run("fill", automatic, "--devices", "cpu", "--compute", "off")
+    assert digest(restored) == digest(backup) and not automatic_output.exists() and not (automatic / "legacy.plot").exists()
     flags()
     print("PASS automatic migration limits, live farming pause/recovery, private resume and full proofs", flush=True)
     # The normal fill command owns inventory, private preparation and resume.
@@ -6840,10 +8817,60 @@ def check_replot(binary, root, reference=None):
         "-S", SEED, point="replot-job-prepared", code=86)
     run("fill", second, *options, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
     untouched = snapshot(first), snapshot(second)
-    assert "ordinary farming metadata" in run("fill", first, "--compute", "off", code=2).stderr
+    refusal = run("fill", first, "--compute", "off", code=2).stderr
+    assert "different saved fill job" in refusal and "Keep both jobs intact" in refusal, refusal
+    assert shlex.split(refusal.rsplit("check the drive with ", 1)[1])[-2:] == ["status", str(second)], refusal
     assert untouched == (snapshot(first), snapshot(second))
     run("fill", second, "--compute", "off", "--devices", "cpu")
     assert list(second.glob("*.gplot")) and not private_record(second, "grow-replot.review").exists()
+    # A crash midway through initial staging leaves a direct review on
+    # every destination but no journal at all on the last destination.
+    def interrupted_pair(name):
+        left, right = directory / f"{name} left", directory / f"{name} right"
+        left.mkdir()
+        right.mkdir()
+        (left / "legacy.plot").write_bytes(legacy)
+        (right / "keep.txt").write_bytes((excluded / "keep.txt").read_bytes())
+        flags(roots=[str(farm), str(left), str(right)])
+        run("fill", left, right, "--replot", "--exclude-destination", farm, "--harvester", pair_file,
+            *adapter, *options, "--max-groups", 2, "--max-total-members", 2, "-f", FARMER, "--pool-ph", POOL,
+            "-S", SEED, point="replot-journal-all-staged", code=86)
+        missing = private_record(right, "grow-replot.plan.next")
+        missing.unlink()
+        return left, right, missing
+
+    left, right, missing = interrupted_pair("starting")
+    other = private_record(right, "grow-replot.review")
+    original_review = other.read_bytes()
+    other.write_bytes(private_record(first, "grow-replot.review").read_bytes())
+    refused = run("fill", left, "--compute", "off", code=2)
+    assert "review" in refused.stderr and not missing.exists()
+    other.write_bytes(original_review)
+    partial = json.loads(run("status", left, "--json").stdout)
+    assert partial["replica_publication_pending"] and partial["diagnosis"]["status"] == "publication-pending"
+    run("fill", left, "--compute", "off", point="replot-controller-authority-durable", code=86)
+    assert private_record(right, "grow-replot.plan").is_file()
+    assert digest(left / "legacy.plot") == source_hash
+
+    # A revised policy must still recover the original private job when
+    # the controller has not saved its own copy yet.
+    left, right, missing = interrupted_pair("revised")
+    initial = private_record(left, "grow-replot.review")
+    original = initial.read_bytes()
+    revised = directory / "partial start successor.plan"
+    settings = ["--harvester", pair_file, *adapter, "--max-groups", 2, "--max-total-members", 2]
+    before = snapshot(left), snapshot(right)
+    run("plan", "--revalidate", "--from-plan", initial, *settings, "--save-plan", revised)
+    pending = json.loads(run("status", revised, "--json").stdout)
+    assert pending["selected_policy_binding"] == "pending" and pending["diagnosis"]["status"] == "publication-pending"
+    assert shlex.split(pending["next_safe_action"])[-3:] == ["fill", "--from-plan", str(revised)]
+    assert (snapshot(left), snapshot(right)) == before and not missing.exists()
+    run("fill", "--from-plan", revised, *settings, point="replot-controller-authority-durable", code=86)
+    current = json.loads(run("status", revised, "--json").stdout)
+    assert current["selected_policy_binding"] == "active"
+    controller = Path(current["controller_authority"]["directory"])
+    assert private_record(controller, "grow-replot.review").read_bytes() == initial.read_bytes() == original
+    assert private_record(right, "grow-replot.plan").is_file() and digest(left / "legacy.plot") == source_hash
     flags(roots=[str(farm), str(direct), str(excluded)])
     unchanged = snapshot(farm), snapshot(direct), snapshot(excluded)
     preview = json.loads(run("plan", *direct_args, "--json").stdout)
@@ -6868,9 +8895,45 @@ def check_replot(binary, root, reference=None):
     prepared = private_record(direct, "grow-replot.review")
     assert prepared.is_file() and prepared.stat().st_mode & 0o077 == 0 and not private_record(direct, "grow-replot.plan").exists()
     assert digest(direct / "legacy.plot") == source_hash and (snapshot(farm), snapshot(excluded)) == (unchanged[0], unchanged[2])
+    # Before a journal exists, the only saved format is inside the private
+    # review. Keep its inner and outer checksums valid for this inspection.
+    saved_review = prepared.read_bytes()
+    body = saved_review[:-65]
+    review_body = shlex.split(body.decode())[1].encode()
+    prefix = b"ordinary-group-farming-v14 pos2-1.0 "
+    other = b"ordinary-group-farming-v14 example-9 "
+    assert review_body.count(prefix) == 1
+    changed = body.replace(prefix, other).replace(hashlib.sha256(review_body).hexdigest().encode(),
+                                                 hashlib.sha256(review_body.replace(prefix, other)).hexdigest().encode())
+    prepared.write_bytes(changed + hashlib.sha256(changed).hexdigest().encode() + b"\n")
+    foreign_before = snapshot(direct)
+    check_other_format_diagnosis(run, direct, prepared, replot=True)
+    assert snapshot(direct) == foreign_before
+    prepared.write_bytes(saved_review)
     prepared_hash = digest(prepared)
     protected = snapshot(direct)
+    controls = directory / "migration controls.toml"
+    protections = (
+            ("replot-delete-ahead=off", "exceeding the requested --replot-delete-ahead off"),
+            ("replot-objective=continuity", "exceeding the requested --replot-delete-ahead off"),
+            ("replot-max-source-bytes=1", "--replot-max-source-bytes conflicts"),
+            ("replot-verification=strict", "--replot-verification or proof schedule conflicts"),
+            ("replot-confirmation=file", "--replot-confirmation conflicts"))
+    for policy, detail in protections:
+        for selector in (("--from-plan", prepared), (prepared,), (direct,), ("--resume", direct)):
+            action = "replot=true\nresume=true\n" if prepared in selector or "--resume" in selector else ""
+            controls.write_text(f"[fill]\n{action}{policy}\n", encoding="utf-8")
+            blocked = run("fill", *selector, "--config", controls, "--plan-only", "--compute", "off", code=2)
+            assert detail in blocked.stderr, (policy, selector, blocked.stderr)
+            assert snapshot(direct) == protected
+    controls.write_text("[fill]\nreplot-confirmation=directory\nreplot-max-source-bytes=1G\n", encoding="utf-8")
+    run("fill", "--resume", direct, "--config", controls, "--plan-only", "--compute", "off")
+    assert snapshot(direct) == protected
+    controls.write_text("[fill]\nreplot=true\n", encoding="utf-8")
     for operation in ("plan", "fill"):
+        repair = run(operation, direct, "--repair-only", "--config", controls, "--compute", "off", code=2)
+        assert "--repair-only applies to ordinary saved fills" in repair.stderr, repair.stderr
+        assert snapshot(direct) == protected
         for stop in ("--no-resume", "--no-replot"):
             assert stop in run(operation, direct, stop, "--compute", "off", code=2).stderr
             assert snapshot(direct) == protected
@@ -6886,6 +8949,7 @@ def check_replot(binary, root, reference=None):
         assert not private_record(direct, "grow-replot.plan").exists()
     status = json.loads(run("status", direct, "--json").stdout)
     assert status["durable_phase"] == "no-journal-found" and digest(prepared) == prepared_hash
+    assert json.loads(run("status", "--json", cwd=direct).stdout)["durable_phase"] == status["durable_phase"]
     dotted = str(direct) + "/./.xchplot2/../.xchplot2/./grow-replot.review"
     assert json.loads(run("status", "--from-plan", dotted, "--json").stdout)["durable_phase"] == status["durable_phase"]
     private_alias = directory / "private metadata alias"
@@ -6909,7 +8973,39 @@ def check_replot(binary, root, reference=None):
     for stop in ("--no-resume", "--no-replot"):
         assert stop in run("fill", direct, stop, "--compute", "off", code=2).stderr
         assert snapshot(direct) == staged
-    check_replot_wait_dashboard(command, direct_alias)
+    # Resume must check the same deletion ceiling as fill before publishing
+    # a control, even when the coordinator is stopped or the review is named.
+    controls.write_text("[fill]\nreplot-delete-ahead=off\n", encoding="utf-8")
+    run("pause", direct, "--config", controls)
+    paused = snapshot(direct)
+    for policy, detail in (*protections, ("replot=false\nreplot-inventory=unused.json", "--no-replot conflicts")):
+        controls.write_text(f"[fill]\n{policy}\n", encoding="utf-8")
+        blocked = run("resume", "--policy-only", "--config", controls, cwd=direct, code=2)
+        assert detail in blocked.stderr, (policy, blocked.stderr)
+        assert snapshot(direct) == paused
+    for settings, selector in (
+            ("[fill]\nreplot-delete-ahead=off\n", ("--from-plan", prepared, "--policy-only")),
+            ("reclaim-before-bytes=0\n", (direct,)),
+            ("replot-delete-ahead=auto\n[defaults]\nreplot-delete-ahead=off\n", (prepared, "--destination", direct))):
+        controls.write_text(settings, encoding="utf-8")
+        blocked = run("resume", *selector, "--config", controls, code=2)
+        assert "exceeding the requested --replot-delete-ahead off" in blocked.stderr
+        assert snapshot(direct) == paused
+    stopped = json.loads(run("status", direct, "--json", "--config", controls).stdout)
+    # The all-staged interruption still needs reconciliation. Finishing it
+    # will not clear the pause, so show both actions in the right order.
+    assert stopped["effective_control"] == "paused" and stopped["diagnosis"]["blocking"]
+    assert stopped["diagnosis"]["status"] == "publication-pending", stopped["diagnosis"]
+    action = stopped["next_safe_action"]
+    assert "--from-plan" in action and "paused" in action and "'resume'" in action, action
+    assert action.index("--from-plan") < action.index("'resume'")
+    controls.write_text("[fill]\nexclude-destination=" + json.dumps(str(direct), ensure_ascii=False) + "\n", encoding="utf-8")
+    blocked = run("resume", "--from-plan", prepared, "--config", controls, code=2)
+    assert "excluded" in blocked.stderr and str(direct) in blocked.stderr and snapshot(direct) == paused
+    controls.write_text("[defaults]\nreplot-delete-ahead=off\n[fill]\nreplot-delete-ahead=auto\npaths-from=absent.list\n",
+                        encoding="utf-8")
+    run("resume", direct, "--policy-only", "--config", controls)
+    check_wait_dashboard(command("fill", direct_alias, "--compute", "off", "--tui"))
     assert digest(direct / "legacy.plot") == source_hash
     waiting_log = directory / "direct waiting.log"
     with waiting_log.open("w", encoding="utf-8") as output:
@@ -6923,6 +9019,9 @@ def check_replot(binary, root, reference=None):
             publications = {path: digest(path) for path in direct.glob("*.gplot")}
             assert 1 <= len(publications) <= 2 and digest(direct / "legacy.plot") == source_hash
             status = check_replot_confirmation_wait(run, waiting, prepared)
+            controls.write_text("[defaults]\nreplot-delete-ahead=auto\n[fill]\nreclaim-before-bytes=0\n", encoding="utf-8")
+            blocked = run("resume", direct, "--config", controls, code=2)
+            assert "exceeding the requested --replot-delete-ahead off" in blocked.stderr
             # Directory confirmation lets the next group start while the farmer
             # catches up. Only published batches must have released their stage.
             artifacts = replot_artifacts(direct, status["job_id"])
@@ -7001,6 +9100,29 @@ def check_replot(binary, root, reference=None):
     queue_execute = ["fill", "--from-plan", queue_review, *queue_options]
     run(*queue_execute, "--harvester", queue_profile_file, *queue_adapter,
         "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="replot-controller-authority-durable", code=86)
+    # A control can reach a drive before the controller copy is written.
+    # Losing that drive must not let another command reuse its sequence.
+    run("pause", "--from-plan", queue_review, "--policy-only", point="farm-control-published", code=86)
+    first, = (path for path in queue_dirs if private_record(path, "grow-farm.update.controls").exists())
+    second, = (path for path in queue_dirs if path != first)
+    first_offline, second_offline = directory / "first offline", directory / "second offline"
+    first.rename(first_offline)
+    second.rename(second_offline)
+    detached = run("resume", "--from-plan", queue_review, "--policy-only", code=2)
+    assert "Reconnect one original destination" in detached.stderr, detached
+    second_offline.rename(second)
+    run("resume", "--from-plan", queue_review, "--policy-only")
+    first_offline.rename(first)
+    conflict = json.loads(run("status", queue_review, "--json").stdout)
+    assert conflict["control_conflicts"] == ["control"] and conflict["effective_control"] == "paused"
+    assert conflict["diagnosis"]["status"] == "control-conflict", conflict["diagnosis"]
+    advice = shlex.split(conflict["next_safe_action"])
+    action = advice[advice.index("pause"):advice.index("--policy-only") + 1]
+    assert action == ["pause", "--from-plan", str(queue_review), "--policy-only"], advice
+    run(*action)
+    resolved = json.loads(run("status", queue_review, "--json").stdout)
+    assert not resolved["control_conflicts"] and resolved["effective_control"] == "paused"
+    run("resume", "--from-plan", queue_review, "--policy-only")
     parked = queue_dirs[0].with_name("queue left offline")
     queue_dirs[0].rename(parked)
     queue_flags(farmer_unloaded=True)
@@ -7022,10 +9144,17 @@ def check_replot(binary, root, reference=None):
     assert list(queue_dirs[0].iterdir()) == [foreign] and foreign.read_bytes() == b"foreign legacy metadata"
     foreign.unlink()
     queue_dirs[0].rmdir()
+    # Job-wide drain must let the admitted replacement finish even while
+    # the drive at the receipt cursor remains offline.
+    run("drain", "--from-plan", queue_review, "--policy-only")
     for point in ("replot-queue-verified", "replot-queue-publication-renamed", "replot-queue-published"):
         run(*queue_execute, point=point, code=86)
         assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
         if point == "replot-queue-verified":
+            parked.rename(queue_dirs[0])
+            draining = json.loads(run("status", queue_review, "--json").stdout)
+            assert shlex.split(draining["next_safe_action"])[-3:] == ["fill", "--from-plan", str(queue_review)], draining["diagnosis"]
+            queue_dirs[0].rename(parked)
             artifacts = replot_artifacts(queue_dirs[1], queue_plan["job_id"])
             stage = artifacts / f"stage-{admitted['batch']}.building"
             queued_rows = verified_record_rows(private_record(queue_dirs[1], "grow-replot.plan"))
@@ -7040,6 +9169,7 @@ def check_replot(binary, root, reference=None):
             after = json.loads(run("status", queue_review, "--json", code=2).stdout)
             assert before["journal_digest"] == after["journal_digest"] and not after["queued_outputs"][0]["published"]
             assert digest(parked / "legacy.plot") == source_hash and not queue_dirs[0].exists()
+    run("resume", "--from-plan", queue_review, "--policy-only")
     queue_log = directory / "queue waiting.log"
 
     def queue_status():
@@ -7099,14 +9229,34 @@ def check_replot(binary, root, reference=None):
     report = json.loads(run("doctor", queue_dirs[1], "--json", environment=account).stdout)
     saved, = (row for row in report["checks"] if row["name"] == "Saved job")
     assert saved["status"] == "warning" and "original controller" in saved["detail"], saved
+    remote = run("resume", "--from-plan", queue_review, "--policy-only", environment=account, code=2)
+    assert "original controller" in remote.stderr, remote.stderr
     assert not other_account.exists() and tuple(snapshot(path) for path in [*queue_dirs, queue_authority]) == queue_before
     successor = json.loads(run("plan", "--revalidate", "--from-plan", queue_review, "--harvester", queue_profile_file,
                                *queue_adapter, *queue_options, "--save-plan", queue_successor, "--json").stdout)
     assert not successor["activated"] and tuple(snapshot(path) for path in [*queue_dirs, queue_authority]) == queue_before
+    queue_origin = queue_review
     queue_review = queue_successor
+    run("pause", "--from-plan", queue_origin, "--policy-only")
+    pending = json.loads(run("status", "--from-plan", queue_review, "--json").stdout)
+    assert pending["effective_control"] == "paused" and pending["selected_policy_binding"] == "pending"
+    assert shlex.split(pending["next_safe_action"])[-3:] == ["fill", "--from-plan", str(queue_review)], pending["next_safe_action"]
+    refused = run("resume", "--from-plan", queue_review, "--policy-only", code=2)
+    assert pending["next_safe_action"] in refused.stderr, refused.stderr
     queue_execute = ["fill", "--from-plan", queue_review, *queue_options]
     run(*queue_execute, "--harvester", queue_profile_file, *queue_adapter, point="replot-policy-activated", code=86)
     assert {path: digest(path) for path in healthy_hashes} == healthy_hashes and digest(queue_source) == source_hash
+    held = json.loads(run("status", "--from-plan", queue_review, "--json").stdout)
+    assert held["effective_control"] == "paused" and held["selected_policy_binding"] == "active"
+    assert shlex.split(held["next_safe_action"])[-3:] == ["resume", "--from-plan", str(queue_review)], held["next_safe_action"]
+    paused = tuple(snapshot(path) for path in [*queue_dirs, queue_authority])
+    for action, extra in (("resume", []), ("resume", ["--policy-only"]), ("drain", ["--policy-only"])):
+        refused = run(action, "--from-plan", queue_origin, *extra, code=2)
+        after = json.loads(run("status", "--from-plan", queue_review, "--json").stdout)
+        assert after["effective_control"] == "paused", after["effective_control"]
+        assert "--from-plan" in refused.stderr and successor["successor_digest"] in refused.stderr, refused.stderr
+        assert tuple(snapshot(path) for path in [*queue_dirs, queue_authority]) == paused
+    run("resume", "--from-plan", queue_review, "--policy-only")
     queue_dirs[0].rename(parked)
     # A healthy directory must continue past the pending-output limit while
     # its peer stays absent, including crashes between readiness and the
@@ -7116,10 +9266,28 @@ def check_replot(binary, root, reference=None):
         run(*queue_execute, point=point, code=86)
         assert not queue_dirs[0].exists() and digest(parked / "legacy.plot") == source_hash
         assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
+        progress = queue_status()
+        assert progress["unconfirmed_outputs"] == progress["awaiting_farming_confirmation"]
         if point == "replot-independent-receipt-synced":
-            queued = next(item for item in queue_status()["queued_outputs"] if item["ready"])
+            queued = next(item for item in progress["queued_outputs"] if item["ready"])
             lane_receipt = replot_artifacts(queue_dirs[1], queue_plan["job_id"]) / f"completion-{queued['batch']}"
             check_receipt_fingerprint(lane_receipt, Path(queued["path"]), lane=True)
+
+    # Finish the previously admitted queue without waiting. The next fresh
+    # group on the healthy drive must then be paced while the cursor is away.
+    def inspect_independent_pace():
+        until = time.monotonic() + 30
+        while True:
+            state = queue_status()
+            if state["journal_snapshot_consistent"] and state["coordinator"]["wait_reason"] == "waiting-pace":
+                assert not state["replicas"][0]["available"] and not state["queued_outputs"], state
+                assert state["destination_completions"][1]["completed_files"] == len(healthy_hashes) + 1, state
+                return
+            assert time.monotonic() < until, state
+            time.sleep(0.2)
+
+    check_waiting_fill(command, directory / "queue pace.log", "Pacing 1/day", *queue_execute,
+                       "--pace", "1/day", inspect=inspect_independent_pace)
     with queue_log.open("a", encoding="utf-8") as output:
         process = subprocess.Popen(command(*queue_execute), stdout=output, stderr=output,
                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
@@ -7130,6 +9298,8 @@ def check_replot(binary, root, reference=None):
             assert not queue_dirs[0].exists() and digest(parked / "legacy.plot") == source_hash
             healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.gplot")}
             assert len(healthy_hashes) == 5
+            detail = run("status", queue_review, "--verbose", code=2).stdout
+            assert all(path.name in detail for path in healthy_hashes), detail
             queue_flags(farmer_unloaded=True)
             parked.rename(queue_dirs[0])
             bounded = await_queue(process, lambda value: value["unconfirmed_outputs"] == value["pending_output_limit"] and
@@ -7142,7 +9312,25 @@ def check_replot(binary, root, reference=None):
             await_queue(process, lambda value: value["effective_control"] == "draining")
             assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
             run("pause", "--from-plan", queue_review)
-            await_queue(process, lambda value: value["effective_control"] == "paused")
+
+            def all_paused(value):
+                owners = value["coordinator"]["destinations"]
+                return (value["effective_control"] == "paused" and len(owners) == len(queue_dirs) and
+                        all(owner["lock_held"] and owner["control_acknowledged"] for owner in owners))
+
+            await_queue(process, all_paused)
+            if os.name != "nt":
+                # Lose both drives while work is paused. The controller must
+                # reacquire each original writer and keep the pause in force.
+                offline = [parked, directory / "queue right offline"]
+                for path, saved in zip(queue_dirs, offline):
+                    path.rename(saved)
+                await_queue(process, lambda value: value["coordinator"]["wait_reason"] == "waiting-drive")
+                for path, saved in zip(queue_dirs, offline):
+                    saved.rename(path)
+                await_queue(process, all_paused)
+                assert digest(queue_source) == source_hash
+                assert {path: digest(path) for path in healthy_hashes} == healthy_hashes
             process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
             assert process.wait(timeout=30) != 0
         finally:
@@ -7444,6 +9632,18 @@ def check_replot(binary, root, reference=None):
     assert review["reclaim_before_bytes"] == 0 and review["farming_value_preserved"] is None
     assert "Delete ahead is off" in run("plan", "--metadata-only", review_file).stdout
     assert "Delete ahead is off" in run("status", review_file).stdout
+    assert review["plot_format"] == "pos2-1.0" and review["plot_format_supported"]
+    foreign_review = directory / "different plot format.plan"
+    body = review_file.read_bytes()[:-65]
+    format_prefix = b"ordinary-group-farming-v14 pos2-1.0 "
+    assert body.count(format_prefix) == 1
+    body = body.replace(format_prefix, b"ordinary-group-farming-v14 example-9 ")
+    foreign_review.write_bytes(body + hashlib.sha256(body).hexdigest().encode() + b"\n")
+    inspected = json.loads(run("plan", "--metadata-only", foreign_review, "--json").stdout)
+    assert inspected["plot_format"] == "example-9" and not inspected["plot_format_supported"]
+    assert not inspected["next_command"] and "matching build" in inspected["next_safe_action"]
+    blocked = run("fill", "--from-plan", foreign_review, code=2)
+    assert "example-9" in blocked.stderr and "pos2-1.0" in blocked.stderr
     assert len(review["sources"]) == len(review["batches"]) == 1 and snapshot(farm) == before
     assert review["inventory_entries"] == len(catalog["plots"]) and review["selected_source_files"] == 1
     assert review["selected_source_allocated_bytes"] == positive_credit
@@ -7816,6 +10016,8 @@ def check_replot(binary, root, reference=None):
     assert migration_snapshot() == guarded, "stale unactivated successor changed progress"
     stale_status = json.loads(run("plan", "--status", "--from-plan", stale_successor, "--json").stdout)
     assert stale_status["selected_policy_binding"] == "stale-boundary"
+    refused = run("resume", "--from-plan", stale_successor, "--policy-only", code=2)
+    assert "--revalidate" in refused.stderr and migration_snapshot() == guarded, refused.stderr
     assert stale_status["reviewed_journal_digest"] == stale["reviewed_journal_digest"] != stale_status["journal_digest"]
     assert migration_snapshot() == guarded, "stale successor status changed progress"
     immutable = run("grow", final, "--max-members", 2, "--devices", "cpu", "--compute", "off", "-M", ram, code=2)
@@ -7933,6 +10135,26 @@ def check_replot(binary, root, reference=None):
                   "replot-handoff-one-published", "replot-handoff-complete"):
         run(*execute, point=point, code=86)
         assert digest(final) == replacement_hash
+        if point == "replot-receipt-synced":
+            # Destination completion precedes the sequential receipt. The
+            # active source must remain inspectable without being counted twice.
+            report = json.loads(run("status", successor_file, "--json").stdout)
+            assert report["completed_retirements"] == report["completed_farmable_replacements"] == 1
+            assert report["confirmed_pending_retirement"] == 0 and report["active_sources"]
+            summary = run("status", successor_file).stdout
+            assert "Old plots retired: 1 of 1." in summary and "0 finishing retirement" in summary
+        if point in ("replot-handoff-all-staged", "replot-handoff-one-published"):
+            before = migration_snapshot()
+            for name in ("plan", "status", "fill"):
+                hint = run(name, farm, code=2).stderr
+                assert "saved successor matching active policy " + successor["successor_digest"] in hint, hint
+                assert "status" in hint and "--from-plan" in hint and "To resume that reviewed job" not in hint
+            assert migration_snapshot() == before
+        if point == "replot-handoff-complete":
+            handed = json.loads(run("status", farm, "--json").stdout)
+            assert handed["diagnosis"]["status"] == "complete", handed["diagnosis"]
+            assert not handed["destinations"][0]["owner"]["lock_held"]
+            assert handed["destinations"][0]["reason"] == "fixed-assignment"
     run(*execute)
     assert not source.exists() and private_record(farm, "grow-farm.plan").is_file() and private_record(farm, "grow-replot.plan").is_file()
     assert (review_file.read_bytes(), review_file.stat().st_mtime_ns) == saved_review
@@ -8020,13 +10242,45 @@ def check_replot(binary, root, reference=None):
     (chain_reader / "fixture.json").write_text(json.dumps({
         "roots": list(map(str, [chain_old, *chain_destinations])),
         "legacy_plot_public_keys": {str(chain_sources[1]): FARMING_PLOT_KEY}}), encoding="utf-8")
-    chain_adapter = ["--chia-root", chain_reader, "--chia-executable", executable]
+    # Delay the first publication's confirmation once. Later, on request,
+    # let registry scope validation succeed and fail only the unload query.
+    chain_executable = directory / "successor chain chia"
+    chain_outputs = " ".join(shlex.quote(str(path)) + "/*.gplot" for path in chain_destinations)
+    chain_executable.write_text(
+        '#!/bin/sh\n'
+        'if [ "$4/$5" = farmer/get_harvesters ] && [ ! -f "$2/delayed" ]; then\n'
+        f'    for output in {chain_outputs}; do\n'
+        '        if [ -f "$output" ]; then : > "$2/delayed"; exit 1; fi\n'
+        '    done\n'
+        'fi\n'
+        'if [ "$4/$5" = harvester/get_plots ] && [ -f "$2/check-unload" ] && [ ! -f "$2/outage" ]; then\n'
+        '    if [ -f "$2/scope-checked" ]; then : > "$2/outage"; exit 1; fi\n'
+        '    : > "$2/scope-checked"\n'
+        'fi\n'
+        'exec ' + shlex.quote(str(executable)) + ' "$@"\n', encoding="utf-8")
+    chain_executable.chmod(0o700)
+    chain_adapter = ["--chia-root", chain_reader, "--chia-executable", chain_executable]
     chain_inventory = directory / "successor chain inventory.plan"
     chain_catalog = json.loads(run("plan", "--inventory", chain_old, *chain_adapter,
                                    "--save-plan", chain_inventory, "--json").stdout)
     chain_profile = json.loads(json.dumps(profile))
     for workload in chain_profile["farm_resources"]["workloads"]:
         workload["plot_count"] = len(chain_catalog["plots"])
+        for use in workload["uses"]:
+            if use["resource"] == cpu:
+                use.update(quality_us=1000000, proof_us=1000000)
+    # Both builds fit while at most one member is farmed. Once both are
+    # visible, supervision fits the deadline and another build would miss it.
+    # Only the second batch requires a proof under the saved policy. Its
+    # future-filter deadline requires the first batch's sources to unload.
+    chain_native = chain_profile["farm_resources"]["native"]
+    chain_native["cohorts"] = [{"max_members": count, "new_farming": demands(mib), "proof_reserve": demands(mib)}
+                               for count in (1, 2)]
+    for phase, work in ((chain_native["construction"], 55000000), (chain_native["verification"], 57000000),
+                        (chain_native["cohorts"][-1]["new_farming"], 10000000)):
+        for demand in phase:
+            if demand["resource"] == cpu:
+                demand["work_us"] = work
     chain_profile_file = directory / "successor chain profile.json"
     chain_profile_file.write_text(json.dumps(chain_profile), encoding="utf-8")
     chain_options = list(options)
@@ -8067,16 +10321,21 @@ def check_replot(binary, root, reference=None):
     assert pending["selected_policy_binding"] == "pending" and pending["reviewed_journal_digest"] == pending["journal_digest"]
     run("fill", "--from-plan", chain_first_file, "--harvester", chain_first_profile, *chain_adapter, *chain_options,
         point="replot-policy-activated", code=86)
-    run("fill", "--from-plan", chain_first_file, *chain_options, point="replot-receipt-synced", code=86)
-    first_published = published_output(chain_first_file, chain_review)
+    delayed = run("fill", "--from-plan", chain_first_file, *chain_options, point="replot-receipt-synced", code=86)
+    assert (chain_reader / "delayed").is_file() and "waiting for farming services" in delayed.stderr, delayed.stderr
+    waiting = json.loads(run("plan", "--status", "--from-plan", chain_first_file, "--json").stdout)
+    assert not waiting["queued_outputs"], "queued a proof before the old workload could unload"
+    first_published = published_output(chain_first_file, chain_review, status=waiting)
     receipt = replot_artifacts(first_published.parent, chain_review["job_id"]) / "receipt-0"
     receipt_bytes, prefix_hash = receipt.read_bytes(), digest(first_published)
     check_receipt_fingerprint(receipt, first_published, lane=False)
     # Receipt publication precedes prefix advancement. Here the next journal
     # update is exactly complete_replot_batch; stop after the controller and
     # every destination replica commit.
-    run("fill", "--from-plan", chain_first_file, *chain_options,
-        point=f"replot-journal-one-published:{len(replicas) + 1}", code=86)
+    (chain_reader / "check-unload").touch()
+    retried = run("fill", "--from-plan", chain_first_file, *chain_options,
+                  point=f"replot-journal-one-published:{len(replicas) + 1}", code=86)
+    assert (chain_reader / "outage").is_file() and "waiting for farming services" in retried.stderr, retried.stderr
     prefix = json.loads(run("plan", "--status", "--from-plan", chain_first_file, "--json").stdout)
     assert prefix["completed_replacements"] == 1 and prefix["completed_retirements"] == len(chain_sources)
     assert prefix["completed_receipt_chain_verified"] and not prefix["replica_publication_pending"]
@@ -8105,6 +10364,20 @@ def check_replot(binary, root, reference=None):
     assert embedded_origin == chain_review_file.read_bytes()[:-65]
     assert hashlib.sha256(embedded_origin).hexdigest() == chain_second["origin_review_digest"]
     assert tuple(snapshot(path) for path in [chain_old, *chain_destinations]) == before
+    # Revalidation of a successor also checks the completed prefix. An
+    # unloaded, byte-identical restore must wait for exact confirmation
+    # before it can replace the current policy, regardless of its name.
+    retained = first_published.rename(directory / "successor original")
+    unregistered = first_published.with_name("restored while controller was stopped")
+    try:
+        shutil.copy2(retained, unregistered)
+        text = wait_for_service("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile,
+                                *chain_adapter, *chain_options)
+        assert "has not loaded the restored file" in text and str(unregistered) in text, text
+        assert receipt.read_bytes() == receipt_bytes and digest(unregistered) == prefix_hash
+    finally:
+        unregistered.unlink(missing_ok=True)
+        retained.rename(first_published)
     # Publish the authority and first destination, leaving the other replica
     # staged so both old and new published destination records are exercised.
     run("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile, *chain_adapter, *chain_options,
@@ -8127,6 +10400,7 @@ def check_replot(binary, root, reference=None):
     assert all(body == private_farm for body in chain_private_farms()), "successor policy changed saved keys or fixed assignments"
     run("fill", "--from-plan", chain_second_file, "--harvester", chain_second_profile, *chain_adapter, *chain_options)
     chain_complete = json.loads(run("plan", "--status", "--from-plan", chain_second_file, "--json").stdout)
+    assert chain_complete["durable_phase"] == "complete" and chain_complete["completed_receipt_chain_verified"]
     assert [output["full_proof_validated"] for output in chain_complete["completed_outputs"]] == [False, True]
     assert chain_complete["completed_full_proof_validated_groups"] == 1
     assert not any(path.exists() for path in chain_sources)
@@ -8137,6 +10411,14 @@ def check_replot(binary, root, reference=None):
         proof = run("verify", output, "--full", "--trials", 100)
         found = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
         assert found and int(found[1]) > 0
+    backup = first_published.rename(directory / "successor backup")
+    shutil.copy2(backup, first_published)
+    for prior in (chain_review_file, chain_first_file):
+        pending = json.loads(run("status", "--from-plan", prior, "--json", code=2).stdout)
+        assert pending["diagnosis"]["status"] == "restore-confirmation-pending"
+        assert chain_second["successor_digest"] in pending["next_safe_action"] and str(prior) not in pending["next_safe_action"]
+    selected = json.loads(run("status", "--from-plan", chain_second_file, "--json", code=2).stdout)
+    assert shlex.split(selected["next_safe_action"])[-3:] == ["fill", "--from-plan", str(chain_second_file)]
     print("PASS repeated reviewed successors preserve completed receipts and private identity across interrupted replica publication", flush=True)
 
     # Journal progress alone does not bind an unfinished engine checkpoint.
@@ -8797,8 +11079,24 @@ def check_replot(binary, root, reference=None):
         assert status["outstanding_predelete_bytes"] == structural_credit
     finally:
         parked.rename(private_dir)
-    run("fill", structural_review, *options, point="replot-replacement-verified", code=86)
+    # This reviewed job has no private review in the destination. Both
+    # steps for clearing a job and drive pause must select the same plan.
+    scoped = ["--destination", planned["batches"][0]["destination"]]
+    run("pause", structural_review, "--policy-only")
+    run("pause", structural_review, *scoped, "--policy-only")
+    held = json.loads(run("status", structural_review, "--json").stdout)
+    drive, job = held["next_safe_action"].split(" then ")
+    selected = ["resume", "--from-plan", str(structural_review)]
+    assert shlex.split(drive)[-6:] == [*selected, *scoped, "--policy-only"], drive
+    assert shlex.split(job)[-3:] == selected, job
+    run(*selected, *scoped, "--policy-only")
+    run(*selected, "--policy-only")
+    # The claim alone requires a replacement, even before stage creation.
+    run("drain", structural_review, "--destination", planned["batches"][0]["destination"], "--policy-only")
+    run("fill", structural_review, *options, "--pace", "1/day", point="replot-replacement-verified", code=86)
     verified = json.loads(run("plan", "--status", "--from-plan", structural_review, "--json").stdout)
+    assert verified["coordinator"]["destinations"][0]["effective_control"] == "draining"
+    assert shlex.split(verified["next_safe_action"])[-3:] == ["fill", "--from-plan", str(structural_review)]
     assert verified["active_verified_stage"] and verified["active_full_proof_validated"] is False
     assert verified["active_replacement"]["full_proof_validated"] is False
     run("fill", structural_review, *options)
@@ -9075,6 +11373,76 @@ def check_replot(binary, root, reference=None):
     run("verify", replacement, "--full", "--trials", 100)
     print("PASS first replot offers a pool, preserves local identity and resumes with proof checks", flush=True)
 
+    # After the final receipt, handoff and a later restore still need the
+    # reviewed reader and farmer. Neither needs the generation pool.
+    enrollment = directory / "completed replot pool"
+    limits = ["-M", "2G", "--workers", 1, "--batch-members", 1, "--window-bytes", "64K",
+              "--checkpoint-bytes", "64K", "--construction", "incremental", "--destination-temp", "off"]
+    pooled, registry, start = replot_cursor_fixture(
+        directory, legacy, executable, ["-k", 18, "--group-members", 1, "--headroom-bytes", 0,
+                                        "--compute-directory", enrollment, *limits], "completed replot", groups=1)
+    registry.write_text(json.dumps({"roots": [str(pooled)]}), encoding="utf-8")
+    run(*start, point="replot-job-prepared", code=86)
+    run("compute", "configure", "--directory", enrollment, "--interface", "lo", "--discovery", "off")
+    shared = run("fill", pooled, *limits, point="replot-replacements-complete", code=86)
+    assert "xchplot2 compute join" in shared.stderr and not (pooled / "legacy.plot").exists(), shared.stderr
+    output, = pooled.glob("*.gplot")
+    review = private_record(pooled, "grow-replot.review")
+    enrollment.rename(directory / "retired replot pool")
+    run("fill", "--from-plan", review, point="replot-handoff-one-published", code=86)
+    # The new revision says complete even before its final replicas have
+    # been published. Neither entry point should switch to ordinary fill yet.
+    run("fill", pooled, point="replot-journal-all-staged:2", code=86)
+    for selector in ([pooled], ["--from-plan", review]):
+        pending = json.loads(run("status", *selector, "--inspect", "--json").stdout)
+        assert pending["durable_phase"] == "complete" and pending["replica_publication_pending"]
+        assert pending["controller_recovery"]["status"] == "migration"
+        assert pending["diagnosis"]["status"] == "publication-pending" and pending["diagnosis"]["blocking"]
+        resume = shlex.split(pending["next_safe_action"])[-3:]
+        assert resume == ["fill", "--from-plan", str(review)], pending["next_safe_action"]
+    # Restart from the controller while the destination's final revision
+    # is offline. No later phase change will reconcile it automatically.
+    controller = Path(pending["controller_authority"]["directory"])
+    controller_review = private_record(controller, "grow-replot.review")
+    saved_drive = pooled.rename(directory / "completed drive offline")
+    assert private_record(saved_drive, "grow-replot.plan.next").exists()
+    handoff_log = directory / "handoff reconnect.log"
+    with handoff_log.open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(command("fill", "--from-plan", controller_review), stdout=log, stderr=log)
+        try:
+            until = time.monotonic() + 60
+            while True:
+                assert process.poll() is None, handoff_log.read_text(encoding="utf-8")
+                current = poll_replot_status(run, "--from-plan", controller_review, code=2)
+                if current["journal_snapshot_consistent"] and current["coordinator"]["wait_reason"] == "waiting-handoff-drives":
+                    break
+                assert time.monotonic() < until, current
+                time.sleep(0.2)
+            saved_drive.rename(pooled)
+            assert process.wait(timeout=100) == 0, handoff_log.read_text(encoding="utf-8")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=30)
+    assert not private_record(pooled, "grow-replot.plan.next").exists()
+    assert not enrollment.exists()
+    manifest = private_record(pooled, "grow-farm.plan")
+    saved = review.read_bytes(), manifest.read_bytes()
+    backup = output.rename(directory / "pooled migration backup")
+    shutil.copy2(backup, output)
+    pending = json.loads(run("status", pooled, "--inspect", "--json", code=2).stdout)
+    assert pending["diagnosis"]["status"] == "restore-confirmation-pending"
+    resume = shlex.split(pending["next_safe_action"])[-3:]
+    assert resume == ["fill", "--from-plan", str(review)]
+    run(*resume)
+    confirmed = json.loads(run("status", pooled, "--json", "--live", "--timeout-ms", 30000).stdout)
+    assert confirmed["compute"]["diagnosis"]["status"] == "not-needed", confirmed["compute"]
+    assert confirmed["diagnosis"]["status"] == "migration-complete" and confirmed["completed_receipt_chain_verified"]
+    assert confirmed["journal_digest"] == pending["journal_digest"]
+    assert confirmed["completed_outputs"][0]["current_native_observation"] == "matching-confirmed-restore"
+    assert not enrollment.exists() and saved == (review.read_bytes(), manifest.read_bytes()) and digest(output) == digest(backup)
+    print("PASS restored a completed migration after losing its generation pool", flush=True)
+
 
 def check_compute(binary, root):
     # Reuse the established TLS and process lifecycle fixtures.
@@ -9270,12 +11638,19 @@ def check_compute(binary, root):
             assert int(owner) < len(peers)
             lane = writes[int(owner)]
             assert any(lane[i][0] <= int(begin) < int(end) <= lane[i + 1][0] for i in range(len(lane) - 1))
-        limited = root / "ram-limited"
-        limited.mkdir()
-        result = pool.run([binary, "fill", limited, *series, "-M", "120M", "--max-groups", 2, "--max-total-members", 2])
-        report = json.loads(result.stdout.splitlines()[-1])
-        assert report["members"] == report["generated_members"] == 2 and report["peak_modeled_bytes"] <= 120 << 20
-        assert not report["generation_overlap_batches"] and not report["generation_overlap_members"]
+        # With task storage bounded by the codec window, 120 MiB holds the
+        # writer and one successor. At 96 MiB the same files must run serially.
+        for budget, expected in ((120, 1), (96, 0)):
+            limited = root / f"ram-limited-{budget}"
+            limited.mkdir()
+            result = pool.run([binary, "fill", limited, *series, "-M", f"{budget}M",
+                               "--max-groups", 2, "--max-total-members", 2])
+            report = json.loads(result.stdout.splitlines()[-1])
+            assert report["members"] == report["generated_members"] == report["new_durable_members"] == 2
+            assert report["peak_modeled_bytes"] <= budget << 20 and report["scratch_peak_bytes"] == 0, report
+            assert report["generation_overlap_batches"] == report["generation_overlap_members"] == expected, report
+            files = {header(path): digest(path) for path in limited.glob("*.gplot")}
+            assert len(files) == 2 and files.items() <= hashes[0].items()
         print("PASS ready peer priority, ordered RAM successors on busy lanes and constrained-RAM fallback", flush=True)
         wide = common.copy()
         wide[wide.index("--group-members") + 1] = 65
@@ -9288,6 +11663,15 @@ def check_compute(binary, root):
         assert header(path)[3] == 65
         verify(path, 16)
         print("PASS external compute groups spanning the contribution run limit", flush=True)
+    except Exception:
+        # A plotting owner's timeout alone cannot distinguish an idle worker,
+        # a failed broker and a delivery that stalled after admission.
+        for name in ("broker", "worker"):
+            path = root / (name + ".log")
+            if path.is_file():
+                print(f"Direct compute {name}:\n" + path.read_text(encoding="utf-8", errors="replace")[-4096:],
+                      file=sys.stderr, flush=True)
+        raise
     finally:
         for process in reversed(processes):
             process.stop()

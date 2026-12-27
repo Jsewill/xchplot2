@@ -23,6 +23,13 @@ struct ComputeOutputOptions
             throw std::invalid_argument("-q/--quiet and -v/--verbose are mutually exclusive");
     }
 };
+// Commands that target a running service or its saved settings must not
+// pick up another route, pool or output mode from the user's configuration.
+#ifdef _WIN32
+inline constexpr char compute_no_config[] = " --config NUL";
+#else
+inline constexpr char compute_no_config[] = " --config /dev/null";
+#endif
 inline constexpr char compute_registration_conflict_help[] =
     "A broker still has another worker instance registered with this node certificate. "
     "Use xchplot2 compute leave on the previous worker if it is running. After an abrupt stop, "

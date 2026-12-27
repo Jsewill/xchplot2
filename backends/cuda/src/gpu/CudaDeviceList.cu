@@ -66,6 +66,23 @@ DeviceMemInfo query_device_memory()
     return info;
 }
 
+bool dedicated_device_memory(int device, size_t& free, size_t& total)
+{
+    // A standby can replace a lost GPU. Do not initialize another adapter
+    // or sample a failed device while starting this worker's watchdog.
+    int integrated = 0;
+    return device >= 0 && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device) == cudaSuccess &&
+           !integrated && streaming_device_memory_probe(device, free, total);
+}
+
+bool watchdog_device_memory(int device, size_t& free, size_t& total)
+{
+    // This thread belongs to one worker. Bind it before probing so the
+    // general-purpose probe never restores GPU 0 after a failover.
+    return device >= 0 && cudaSetDevice(device) == cudaSuccess &&
+           streaming_device_memory_probe(device, free, total);
+}
+
 std::optional<size_t> worker_gpu_headroom(int device, size_t resident, bool)
 {
     size_t free = 0, total = 0;

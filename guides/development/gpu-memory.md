@@ -299,17 +299,23 @@ reserves more host space, so a smaller window can be a better fit.
 Extra RAM lets the worker accumulate all 16 bands or cache up to four
 right inputs. Each input consists of eight slices of four bins each.
 The worker can put some bins on the GPU and leave the rest in RAM.
-A wider window needs fewer passes. Caching more inputs reduces how
-often each pass rebuilds the left side. Early in a pass, the cache
-can borrow space at the end of unfinished bands. The writer always
-keeps enough room for the next contribution, including a partially
-filled word. The planner accounts for this temporary space separately
-for each section and for any shorter final range.
+Wider windows can save a pass. Caching more inputs reduces how often
+each pass rebuilds the left side. The planner checks widths from one
+to 16, including the shorter final range. It estimates the work of
+rebuilding inputs and probing the index. If two layouts tie, it
+prefers the one expected to transfer fewer bytes.
 
-Once all the selected T2 bins fit on the GPU, spare VRAM can hold
-one of the four right bands of T1. The planner checks that the band
+The cache can borrow space from unused bands and the ends of
+unfinished bands. The writer keeps enough room for the next
+contribution, including a partially filled word. A few extra bins
+can then complete a whole input. For example, `-extra16` in the
+pipeline name means 16 bins stay allocated between steps.
+
+The planner can also move one of the four right bands of T1 to the
+GPU, even when some T2 bins stay in RAM. It checks that the band
 fits beyond the output rows with the VRAM margin intact. This frees
-host space for a wider pass. Look for `-gpu-t1` in the pipeline name.
+host space and avoids copying the band for each probe. Look for
+`-gpu-t1` in the pipeline name.
 
 The worker visits neighboring sources in reverse order. The last part
 of one left input is then the first part of the next right input. It

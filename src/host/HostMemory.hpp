@@ -9,7 +9,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#ifdef __linux__
+#ifndef _WIN32
 #include <sys/resource.h>
 #endif
 #ifdef __APPLE__
@@ -26,7 +26,11 @@
 
 namespace group_grow::profile_detail
 {
-struct HostMemoryBound { uint64_t capacity = 0, available = 0; bool observed = false; };
+struct HostMemoryBound
+{
+    uint64_t capacity = 0, available = 0;
+    bool observed = false, reclaim_limited = false;
+};
 
 inline uint64_t darwin_mach_available_pages(uint32_t free_count, uint32_t purgeable, uint32_t inactive, uint32_t cleaned)
 {
@@ -140,17 +144,50 @@ inline uint64_t clean_inactive_file(std::filesystem::path const& directory, bool
 inline void tighten_memory_bound(HostMemoryBound& bound, std::filesystem::path const& directory, bool unified)
 {
     auto const limit = cgroup_counter(directory / (unified ? "memory.max" : "memory.limit_in_bytes"));
-    if (!limit) return;
-    bound.capacity = std::min(bound.capacity, *limit);
+    // A systemd slice can start reclaiming memory even with an unlimited
+    // hard cap. Size new work below that boundary without reducing capacity.
+    auto const high = unified ? cgroup_counter(directory / "memory.high") : std::nullopt;
+    if (!limit && !high) return;
+    if (limit) bound.capacity = std::min(bound.capacity, *limit);
+    auto const target = std::min(limit.value_or(UINT64_MAX), high.value_or(UINT64_MAX));
     auto const usage = directory / (unified ? "memory.current" : "memory.usage_in_bytes");
     auto const before = cgroup_counter(usage);
     auto const clean = clean_inactive_file(directory, unified);
     auto const after = cgroup_counter(usage);
-    if (!before || !after) { bound.available = 0; return; }
+    if (!before || !after) { bound.available = 0; bound.reclaim_limited = false; return; }
     auto const charged = std::max(*before, *after) - std::min({clean, *before, *after});
-    bound.available = std::min(bound.available, *limit - std::min(*limit, charged));
+    auto const available = target - std::min(target, charged);
+    if (available < bound.available) {
+        bound.available = available;
+        bound.reclaim_limited = target < limit.value_or(UINT64_MAX);
+    }
 }
 #endif
+
+// Peak for this executable. Treat unavailable telemetry as zero so collecting
+// the final metrics cannot turn a successful publication into a failed job.
+inline uint64_t peak_resident_bytes()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS usage{};
+    return ::K32GetProcessMemoryInfo(::GetCurrentProcess(), &usage, sizeof(usage)) ? usage.PeakWorkingSetSize : 0;
+#else
+#ifdef __linux__
+    // getrusage can include a launcher's pre-exec peak. VmHWM belongs to
+    // the current address space, as in the external benchmark sampler.
+    if (auto const peak = linux_status_bytes("/proc/self/status", "VmHWM:"); peak && *peak) return *peak;
+#endif
+    struct rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) != 0 || usage.ru_maxrss <= 0) return 0;
+#ifdef __APPLE__
+    return uint64_t(usage.ru_maxrss);
+#else
+    auto const kib = uint64_t(usage.ru_maxrss);
+    return kib <= UINT64_MAX / 1024 ? kib * 1024 : 0;
+#endif
+#endif
+}
+
 inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
 {
     HostMemoryBound result;
@@ -207,9 +244,6 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
     }
     result.observed = result.capacity != 0;
     if (!process_limits) return result;
-    visit_cgroup_ancestors("memory", [&](auto const& directory, bool unified) {
-        tighten_memory_bound(result, directory, unified);
-    });
     auto apply_process_limit = [&](auto resource, auto usage) {
         struct rlimit bound{};
         if (::getrlimit(resource, &bound)) { result.available = 0; return; }
@@ -225,6 +259,9 @@ inline HostMemoryBound memory_bound([[maybe_unused]] bool process_limits = true)
     // writable private data mappings, including plot buffers before first touch.
     apply_process_limit(RLIMIT_AS, linux_address_space_bytes);
     apply_process_limit(RLIMIT_DATA, [] { return linux_status_bytes("/proc/self/status", "VmData:"); });
+    visit_cgroup_ancestors("memory", [&](auto const& directory, bool unified) {
+        tighten_memory_bound(result, directory, unified);
+    });
 #endif
     return result;
 }

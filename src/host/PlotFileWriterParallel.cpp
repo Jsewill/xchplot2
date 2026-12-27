@@ -1,14 +1,4 @@
-// PlotFileWriterParallel.cpp — body of the parallel plot writer + CPU
-// plotter wrapper.
-//
-// This is the SOLE TU in pos2-gpu that includes pos2-chip's plot/* and
-// pos/ProofParams.hpp headers. That chain transitively pulls in
-// pos/aes/soft_aes.hpp, which defines `soft_aesenc` / `soft_aesdec`
-// without `inline`. If more than one TU saw those definitions, the
-// final link would fail with multiple-definition errors. By keeping all
-// pos2-chip-touching code here and exposing only a raw-byte / vector API
-// to the rest of pos2-gpu, we sidestep the issue without patching
-// pos2-chip.
+// Parallel plot publication, proof verification and reader calibration.
 
 #include "host/PlotParameters.hpp"
 #include "host/PlotFileWriterParallel.hpp"
@@ -17,6 +7,7 @@
 #include "host/Cancel.hpp"
 #include "host/CpuReplay.hpp"
 #include "host/NumaTopology.hpp"
+#include "host/HostMemory.hpp"
 #include "host/BoundedProofSampling.hpp"
 #include "host/VerifyCandidateSearch.hpp"
 #include "host/BatchPlotter.hpp"
@@ -28,6 +19,7 @@
 #include "plot/ChunkCompression.hpp"
 #include "plot/PlotData.hpp"
 #include "plot/PlotFile.hpp"
+#include "host/GroupFormat.hpp"
 #include "host/GroupProofIndex.hpp"
 #include "plot/PlotIO.hpp"
 #include "plot/Plotter.hpp"
@@ -41,7 +33,6 @@
 #include <bit>
 #include <condition_variable>
 #include <chrono>
-#include <cmath>
 #include <ctime>
 #include <cstring>
 #include <filesystem>
@@ -89,7 +80,7 @@ std::filesystem::path plot_storage_path(std::string const& filename)
 // std::async with hardware_concurrency() tasks — so N concurrent
 // writers spawned N × core_count OS threads, destructively
 // oversubscribing the host. With the shared pool the total number of
-// compression threads is fixed at the available logical CPU count regardless of
+// compression threads is capped at the available logical CPU count regardless of
 // N; concurrent writers' tasks simply queue and drain through the same
 // workers (work-conserving — a lone writer still gets every core).
 //
@@ -103,11 +94,16 @@ public:
         return pool;
     }
 
-    std::size_t size() const noexcept { return workers_.size(); }
+    // Keep the same output buffer splits even when compressing on the caller.
+    unsigned default_tasks() const noexcept { return default_tasks_; }
 
     std::future<void> submit(std::function<void()> fn) {
         auto task = std::make_shared<std::packaged_task<void()>>(std::move(fn));
         std::future<void> fut = task->get_future();
+        if (workers_.empty()) {
+            (*task)();
+            return fut;
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             queue_.emplace([task] { (*task)(); });
@@ -118,10 +114,15 @@ public:
 
 private:
     WriterThreadPool() {
-        unsigned const n = std::max(1u, available_cpu_threads());
-        workers_.reserve(n);
+        workers_.reserve(default_tasks_);
         try {
-            for (unsigned i = 0; i < n; ++i) workers_.emplace_back([this] { worker_loop(); });
+            for (unsigned i = 0; i < default_tasks_; ++i) workers_.emplace_back([this] { worker_loop(); });
+        } catch (std::system_error const& error) {
+            // The pool starts before the batch team. A partial pool could
+            // hold every remaining thread slot while waiting for producers.
+            stop();
+            if (error.code() != std::errc::resource_unavailable_try_again) throw;
+            workers_.clear();
         } catch (...) {
             stop();
             throw;
@@ -156,6 +157,7 @@ private:
     std::mutex                        mu_;
     std::condition_variable           cv_;
     std::queue<std::function<void()>> queue_;
+    unsigned const                    default_tasks_ = std::max(1u, available_cpu_threads());
     std::vector<std::thread>          workers_;
     bool                              stop_ = false;
 };
@@ -201,11 +203,11 @@ bool read_raw_identity(Read const& read, BatchEntry const* expected, uint8_t& k,
     uint8_t version = 0, strength = 0, group = 0;
     uint16_t index = 0;
     std::array<uint8_t, 32> id{};
-    if (!read(magic, 4) || std::memcmp(magic, "pos2", 4) != 0 ||
+    if (!read(magic, 4) || std::memcmp(magic, PlotFile::MAGIC, 4) != 0 ||
         !read(&version, 1) || version != PlotFile::FORMAT_VERSION ||
         !read(id.data(), id.size()) || !read(&k, 1) || !read(&strength, 1) ||
         !read(&index, sizeof(index)) || !read(&group, 1) || !read(&memo_size, 1)) return false;
-    if (!supported_plot_parameters(k, strength)) return false;
+    if (!supported_plot_parameters(k, strength) || (expected && memo_size != expected->memo.size())) return false;
     std::vector<uint8_t> memo(memo_size);
     if (memo_size && !read(memo.data(), memo.size())) return false;
     return !expected || (expected->raw && id == expected->group_id && k == expected->k &&
@@ -213,13 +215,15 @@ bool read_raw_identity(Read const& read, BatchEntry const* expected, uint8_t& k,
         group == expected->collection && memo == expected->memo);
 }
 
-bool valid_raw_structure(std::string const& filename, BatchEntry const* expected, bool interruptible = false)
+bool valid_raw_structure(std::filesystem::path const& path, uint64_t size, BatchEntry const* expected, bool interruptible = false)
 {
-    std::error_code ec;
-    auto const path = plot_storage_path(filename);
-    uint64_t const size = std::filesystem::file_size(path, ec);
-    if (ec || size < 51) return false;
+    if (size < 51 + (expected ? expected->memo.size() : 0)) return false;
     std::ifstream in(path, std::ios::binary);
+    // Resume bounds every read against the observed size. An I/O failure
+    // inside those bounds cannot authorize replacement of an existing file.
+    // Verification can encounter a short header. Propagate actual read
+    // failures even when there is no saved identity to compare.
+    in.exceptions(expected ? std::ios::badbit | std::ios::failbit : std::ios::badbit);
     auto read = [&](void* data, size_t bytes) {
         in.read(static_cast<char*>(data), static_cast<std::streamsize>(bytes));
         return bool(in);
@@ -245,7 +249,7 @@ bool valid_raw_structure(std::string const& filename, BatchEntry const* expected
     return end == size;
 }
 
-bool valid_group_structure(std::string const& filename, BatchEntry const* expected);
+bool valid_group_structure(std::string const& filename, BatchEntry const* expected, uint64_t size = 0);
 
 bool group_identity_matches(auto const& header, BatchEntry const& entry,
                             std::vector<uint8_t> const& memo)
@@ -326,40 +330,10 @@ group_grow::farm::inventory_detail::Handle open_plot_destination(
     return target;
 }
 
-bool valid_plot_structure(std::string const& filename, BatchEntry const* expected)
-{
-    return valid_group_structure(filename, expected) || valid_raw_structure(filename, expected);
-}
-
-// Same table as upstream PlotGroupFile::createFSECTable and the existing
-// contrib group assembler. A compression task owns its table and buffers.
-auto group_compression_table()
-{
-    std::array<short, 256> norm{};
-    std::array<double, 178> weights{};
-    double total = 0;
-    for (size_t i = 0; i < weights.size(); ++i) {
-        weights[i] = std::exp(-double(i) / 256.0);
-        total += weights[i];
-    }
-    int assigned = 0;
-    for (size_t i = 0; i < weights.size(); ++i) {
-        norm[i] = std::max(short(1), short(weights[i] / total * 2048 + 0.5));
-        assigned += norm[i];
-    }
-    norm[0] += short(2048 - assigned);
-    std::unique_ptr<FSE_CTable, decltype(&POS2_FSE_freeCTable)> table(
-        POS2_FSE_createCTable(177, 11), POS2_FSE_freeCTable);
-    if (!table || POS2_FSE_isError(POS2_FSE_buildCTable(table.get(), norm.data(), 177, 11)))
-        throw std::runtime_error("cannot build group compression table");
-    return table;
-}
-
-void compress_group_chunk(std::vector<uint8_t>& output, std::span<uint64_t const> fragments,
-    uint64_t start, uint8_t k, FSE_CTable const* table,
+void compress_group_chunk(std::vector<uint8_t>& output, std::span<uint64_t const>& rows,
+    uint64_t start, uint64_t end, uint8_t k, FSE_CTable const* table,
     std::vector<uint8_t>& high, std::vector<uint8_t>& ans, std::vector<uint64_t>& low)
 {
-    if (fragments.empty()) throw std::invalid_argument("group chunk has no proof fragments");
     high.clear();
     low.clear();
     // A delta stays within one chunk, so its upper part fits in a 32-bit word.
@@ -368,16 +342,19 @@ void compress_group_chunk(std::vector<uint8_t>& output, std::span<uint64_t const
     uint64_t const low_mask = (1ull << low_bits) - 1;
     uint64_t previous = start, packed_word = 0;
     uint32_t packed_bits = 0;
-    bool first = true;
-    for (auto fragment : fragments) {
-        if (!first && fragment == previous) continue;
-        first = false;
+    // Check ordering and consume exactly this chunk while packing its deltas.
+    size_t consumed = 0;
+    for (auto fragment : rows) {
+        if (fragment >= end) break;
+        if (fragment < previous) [[unlikely]] throw std::invalid_argument("proof fragments must be sorted");
+        ++consumed;
+        if (fragment == previous && consumed > 1) [[unlikely]] continue;
         auto const delta = fragment - previous;
         previous = fragment;
         auto const upper = uint32_t(delta >> low_bits);
         auto const quotient = upper / 178;
         uint32_t const width = quotient + 1 + low_bits;
-        if (width > 64)
+        if (width > 64) [[unlikely]]
             throw std::invalid_argument("unencodable group fragment delta");
         uint64_t const value = (((1ull << quotient) - 1) << low_bits) | (delta & low_mask);
         packed_word |= value << packed_bits;
@@ -389,9 +366,12 @@ void compress_group_chunk(std::vector<uint8_t>& output, std::span<uint64_t const
         } else packed_bits += width;
         high.push_back(uint8_t(upper % 178));
     }
+    if (!consumed) throw std::invalid_argument("group chunk has no proof fragments");
+    rows = rows.subspan(consumed);
     size_t const low_bytes = low.size() * sizeof(uint64_t) + (packed_bits + 7) / 8;
     if (packed_bits) low.push_back(packed_word);
-    ans.resize(POS2_FSE_compressBound(high.size()));
+    auto const bound = POS2_FSE_compressBound(high.size());
+    if (ans.size() < bound) ans.resize(bound);
     size_t const size = POS2_FSE_compress_usingCTable(
         ans.data(), ans.size(), high.data(), high.size(), table);
     if (size == 0 || POS2_FSE_isError(size))
@@ -422,6 +402,12 @@ std::vector<std::vector<uint8_t>> compress_plot_chunks(
     uint64_t const chunks_per_task = (range_chunks + tasks_n - 1) / tasks_n;
     std::vector<std::vector<uint8_t>> compressed(tasks_n);
     {
+        // FSE only reads the finished table. Scratch stays local to each task.
+        FSE_CTable const* table = nullptr;
+        if (!raw) {
+            static auto const shared = group_tools::compression_table();
+            table = shared.get();
+        }
         auto& pool = WriterThreadPool::instance();
         std::vector<std::future<void>> tasks;
         tasks.reserve(tasks_n);
@@ -442,36 +428,34 @@ std::vector<std::vector<uint8_t>> compress_plot_chunks(
                 auto& output = compressed[task];
                 output.reserve(rows.size() * (k + 2) / 8
                     + (end - begin) * 8);
-                auto table = raw ? decltype(group_compression_table())(
-                    nullptr, POS2_FSE_freeCTable) : group_compression_table();
                 std::vector<uint8_t> high, ans;
                 std::vector<uint64_t> low;
-                size_t cursor = 0;
-                uint64_t previous = (first_chunk + begin) * range_per_chunk;
+                auto remaining = rows;
                 for (uint64_t i = begin; i < end; ++i) {
                     if (check_cancelled && (i - begin) % 256 == 0) check_cancelled();
                     auto const start = (first_chunk + i) * range_per_chunk;
-                    auto const from = cursor;
-                    while (cursor < rows.size() && rows[cursor] < start + range_per_chunk) {
-                        if (rows[cursor] < previous) throw std::invalid_argument("proof fragments must be sorted");
-                        previous = rows[cursor++];
-                    }
-                    auto const fragments = rows.subspan(from, cursor - from);
                     auto const offset = output.size();
                     if (raw) {
+                        size_t count = 0;
+                        auto previous = start;
+                        while (count < remaining.size() && remaining[count] < start + range_per_chunk) {
+                            if (remaining[count] < previous) throw std::invalid_argument("proof fragments must be sorted");
+                            previous = remaining[count++];
+                        }
                         auto const chunk = ChunkCompressor::compressProofFragments(
-                            fragments, start, k - PlotFile::MINUS_STUB_BITS);
+                            remaining.first(count), start, k - PlotFile::MINUS_STUB_BITS);
+                        remaining = remaining.subspan(count);
                         uint64_t const size = chunk.size();
                         auto const* bytes = reinterpret_cast<uint8_t const*>(&size);
                         output.insert(output.end(), bytes, bytes + sizeof(size));
                         output.insert(output.end(), chunk.begin(), chunk.end());
                     } else {
-                        compress_group_chunk(output, fragments, start,
-                            k, table.get(), high, ans, low);
+                        compress_group_chunk(output, remaining, start, start + range_per_chunk,
+                            k, table, high, ans, low);
                     }
                     chunk_sizes[i] = output.size() - offset;
                 }
-                if (cursor != rows.size()) throw std::invalid_argument("proof fragments must be sorted");
+                if (!remaining.empty()) throw std::invalid_argument("proof fragments must be sorted");
             }));
         }
         wait_all_rethrow_first(tasks);
@@ -505,8 +489,20 @@ bool plot_file_matches(std::string const& filename, BatchEntry const& expected, 
     catch (std::invalid_argument const&) { return false; }
     namespace io = group_grow::file_io;
     io::Stat file{};
-    if (io::inspect_link(filename, &file, io::FileUse::ordinary) || !io::is_regular(file.st_mode) ||
-        !valid_plot_structure(filename, &expected)) return false;
+    if (io::inspect_link(filename, &file, io::FileUse::ordinary)) {
+        if (errno == ENOENT) return false;
+        throw std::filesystem::filesystem_error("inspect plot for resume", io::native_path(filename), {errno, std::generic_category()});
+    }
+    if (!io::is_regular(file.st_mode)) return false;
+    try {
+        bool const matches = expected.raw ? valid_raw_structure(plot_storage_path(filename), file.st_size, &expected)
+                                          : valid_group_structure(filename, &expected, file.st_size);
+        if (!matches) return false;
+    } catch (std::bad_alloc const&) {
+        throw std::runtime_error("Not enough RAM to read the plot index. Free memory and retry: " + filename);
+    } catch (std::exception const& error) {
+        throw std::runtime_error("Cannot read plot for resume: " + filename + ": " + error.what());
+    }
     if (observed) *observed = file;
     return true;
 }
@@ -570,7 +566,7 @@ static size_t write_plot_file(
     bool const timing = report || stages;
     auto const now = [timing] { return timing ? Clock::now() : Clock::time_point{}; };
     if (thread_count == 0)
-        thread_count = static_cast<unsigned>(WriterThreadPool::instance().size());
+        thread_count = WriterThreadPool::instance().default_tasks();
     uint64_t const range_per_chunk = 1ull << (k + (entry.raw
         ? PlotFile::CHUNK_SPAN_RANGE_BITS : PlotGroupFile::PROOFS_PER_CHUNK_BITS));
     uint64_t const num_chunks = maximum / range_per_chunk + 1;
@@ -606,10 +602,13 @@ static size_t write_plot_file(
         }
         bytes_written += bytes;
     };
-    auto write_payload = [&](auto const& compressed) {
-        for (auto const& chunk : compressed) {
+    auto write_payload = [&](auto& parts) {
+        for (auto& chunk : parts) {
             if (check_cancelled) check_cancelled();
             write(chunk.data(), chunk.size());
+            // No writer reads this part again. Let the next member use the
+            // memory while slow destinations drain the remaining parts.
+            std::vector<uint8_t>().swap(chunk);
         }
     };
     // Raw v2 stores its offsets before the payload. A group stores its index
@@ -821,7 +820,8 @@ static size_t write_fragment_buckets(std::string const& filename, BatchEntry con
 
 size_t write_cpu_plot_file(
     std::string const& filename, BatchEntry const& entry, unsigned threads, uint64_t ram_bytes,
-    std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages)
+    std::function<void()> const& check, PlotVisibleCallback const& on_visible, PlotStageTimes* stages,
+    CpuLaneCounts* used)
 {
     // A failed GPU setup can retry on this thread. These fragments are
     // generated from scratch, so keep the original queue's errors separate.
@@ -832,7 +832,9 @@ size_t write_cpu_plot_file(
     auto const start = stages ? Clock::now() : Clock::time_point{};
     auto buckets = cpu::generate_streaming(params, threads, ram_bytes, check);
     if (stages) stages->generation = std::chrono::duration<double>(Clock::now() - start).count();
-    return write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
+    auto const bytes = write_fragment_buckets(filename, entry, threads, buckets, check, on_visible, stages);
+    if (used) *used = {buckets.generation_lanes, buckets.sort_lanes};
+    return bytes;
 }
 
 namespace {
@@ -1007,49 +1009,125 @@ size_t write_replayed_plot_file(std::string const& filename, BatchEntry const& e
     return write_plot_file(filename, {}, {visit, maximum, true, &sorting}, entry, threads, check, on_visible, stages);
 }
 
-VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices)
+namespace {
+struct ProofCheck {
+    uint16_t member;
+    std::span<QualityChain const> chains;
+};
+
+void verify_chains(PlotGroupParams const& group, std::array<uint8_t, 32> const& challenge,
+                   ProofCheck check, unsigned lanes, VerifyCandidateSearch& search)
+{
+    auto const params = group.get_plot_params_for_index(check.member);
+    Solver solver(params, lanes);
+    Solver::CandidateFilter const filter = [&](std::span<uint32_t const> mask, unsigned shift,
+        std::vector<uint32_t>& xs, std::vector<uint32_t>& hashes) {
+        return search.filter(params.get_plot_id().span(), params.get_k(), shift, mask, xs, hashes);
+    };
+    ProofFragmentCodec codec(params);
+    ProofValidator validator(group, check.member);
+    for (auto const& chain : check.chains) {
+        check_plot_cancelled();
+        std::array<uint32_t, TOTAL_T1_PAIRS_IN_PROOF> x_bits{};
+        size_t index = 0;
+        for (auto fragment : chain.chain_links)
+            for (auto x : codec.get_x_bits_from_proof_fragment(fragment)) x_bits.at(index++) = x;
+        bool valid = false;
+        for (auto const& proof : solver.solve(x_bits, {}, filter)) {
+            check_plot_cancelled();
+            auto const links = validator.validate_full_proof(proof, challenge);
+            if (links && *links == chain.chain_links) { valid = true; break; }
+        }
+        if (!valid) throw std::runtime_error("Quality chain has no valid full proof");
+    }
+}
+
+} // namespace
+
+VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full, VerifyDevices const& devices,
+                              VerifyProgress const& progress)
+try
 {
     VerifyResult res;
     if (n_trials == 0 || cancel_requested()) return res;
+    namespace io = group_grow::file_io;
     auto const path = plot_storage_path(filename);
-    auto const status = std::filesystem::status(path);
-    if (!std::filesystem::exists(status))
-        throw std::runtime_error("Plot file not found: " + filename);
-    if (!std::filesystem::is_regular_file(status))
+    // A single-file check follows links. Check the target again after the
+    // sample, since the reader can finish on a file that has been replaced.
+    auto inspect = [&](io::Stat& info) {
+#ifdef _WIN32
+        return io::inspect_link(io::resolved_path(path), &info, io::FileUse::ordinary);
+#else
+        return io::inspect_path(path, &info);
+#endif
+    };
+    io::Stat before{};
+    if (inspect(before)) {
+        if (errno == ENOENT || errno == ENOTDIR)
+            throw std::runtime_error("Plot file not found: " + filename);
+        throw std::filesystem::filesystem_error("inspect plot file", path, {errno, std::generic_category()});
+    }
+    if (!io::is_regular(before.st_mode))
         throw std::runtime_error("Expected a regular plot file: " + filename);
     std::unique_ptr<GroupProver> group;
     std::unique_ptr<Prover> raw;
-    auto const storage = group_grow::file_io::path_text(path);
+    auto const storage = io::path_text(path);
     try {
-        group = std::make_unique<GroupProver>(storage);
-        auto& file = group->getPlotGroup();
-        file.setChunkLocator(verification_detail::GroupProofIndex(file, UINT64_MAX, [] {
-            if (cancel_requested()) throw PlotInterrupted();
-        }));
+        if (before.st_size >= io::Offset(sizeof(PlotGroupFile::Header))) {
+            group = std::make_unique<GroupProver>(storage);
+            auto& file = group->getPlotGroup();
+            res.member_count = file.getInfo().group_size;
+            file.setChunkLocator(verification_detail::GroupProofIndex(file, UINT64_MAX, [] {
+                if (cancel_requested()) throw PlotInterrupted();
+            }));
+        }
     } catch (PlotInterrupted const&) {
         return res;
-    } catch (std::exception const&) {
-        group.reset();
+    } catch (std::system_error const&) {
+        throw;
+    } catch (std::bad_alloc const&) {
+        throw VerifyResourcesUnavailable("Not enough RAM to read the plot index. Free memory and retry: " + filename);
+    } catch (std::exception const& error) {
+        if (group) throw std::runtime_error("Cannot check the group index of " + filename + ": " + error.what());
+    }
+    if (!group) {
         // Raw files and ordinary groups have distinct magic bytes. Preserve
         // the raw reader even for files with a nonstandard extension.
-        bool const valid = valid_raw_structure(filename, nullptr, true);
+        bool const valid = valid_raw_structure(path, before.st_size, nullptr, true);
         if (cancel_requested()) return res;
         if (!valid) {
-            if (!std::ifstream(path, std::ios::binary))
+            std::ifstream input(path, std::ios::binary);
+            if (!input)
                 throw std::runtime_error("Cannot open plot for reading: " + filename);
+            input.exceptions(std::ios::badbit);
+            // Consult the prefix only after both supported readers decline
+            // the file. Never apply this version's layout to a different one.
+            char magic[4];
+            uint8_t version;
+            if (input.read(magic, sizeof(magic)) && input.read(reinterpret_cast<char*>(&version), 1)) {
+                bool const grouped = std::string_view(magic, sizeof(magic)) == PlotGroupFile::MAGIC_STR;
+                bool const raw_file = !std::memcmp(magic, PlotFile::MAGIC, sizeof(magic));
+                auto const supported = grouped ? PlotGroupFile::FORMAT_VERSION : PlotFile::FORMAT_VERSION;
+                if ((grouped || raw_file) && version != supported)
+                    throw VerifyUnsupportedFormat("The " + std::string(grouped ? "group" : "raw plot") +
+                        " header reports version " + std::to_string(version) + ". This build reads version " +
+                        std::to_string(supported) + ". Keep the file and check it with a compatible build: " + filename);
+            }
             throw std::runtime_error("Invalid, obsolete, or truncated plot header/chunk layout: " + filename);
         }
         raw = std::make_unique<Prover>(storage);
+        res.member_count = 1;
+        res.first_member = raw->getPlotProofParams().get_plot_index();
     }
     bool const grouped = bool(group);
     auto const group_params = grouped ? group->getPlotGroup().getGroupProofParams() : raw->getGroupParams();
 
     auto const first = group_params.get_plot_params_for_index(0);
     std::copy_n(first.get_plot_id().span().begin(), res.member_zero_id.size(), res.member_zero_id.begin());
-    if (grouped) res.member_count = group->getPlotGroup().getInfo().group_size;
-    else res.first_member = raw->getPlotProofParams().get_plot_index();
 
-    std::vector<size_t> member_proofs(full ? res.member_count : 0);
+    std::vector<size_t> member_proofs(res.member_count);
+    size_t sampled = 0;
+    if (progress) progress(0, 0, res.member_count);
     std::optional<VerifyCandidateSearch> candidate_search;
     if (full) {
         try {
@@ -1061,6 +1139,11 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
     std::random_device rd;
     std::mt19937_64 gen(rd());
     std::uniform_int_distribution<uint64_t> dist;
+    // Resolving the CPU quota can involve reading the entire mount table.
+    // Follow live changes without repeating that walk for every member.
+    unsigned lanes = 0, concurrency = 1;
+    std::vector<ProofCheck> checks;
+    std::chrono::steady_clock::time_point refresh{};
     for (size_t i = 0; i < n_trials; ++i) {
         if (cancel_requested()) return res;
         std::array<uint8_t, 32> challenge{};
@@ -1072,48 +1155,76 @@ VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool
         if (grouped) qualities = group->prove(challenge);
         else qualities.push_back({raw->prove(challenge), raw->getPlotProofParams().get_plot_index()});
         size_t count = 0;
-        for (auto const& member : qualities) {
-            if (cancel_requested()) return res;
-            count += member.quality_chains.size();
-            if (!full || member.quality_chains.empty()) continue;
-            auto const params = group_params.get_plot_params_for_index(member.plot_index);
-            Solver solver(params, std::max(1u, available_cpu_threads()));
-            Solver::CandidateFilter const filter = [&](std::span<uint32_t const> mask, unsigned shift,
-                std::vector<uint32_t>& xs, std::vector<uint32_t>& hashes) {
-                return candidate_search->filter(params.get_plot_id().span(), params.get_k(), shift, mask, xs, hashes);
-            };
-            ProofFragmentCodec codec(params);
-            ProofValidator validator(group_params, member.plot_index);
-            for (auto const& chain : member.quality_chains) {
-                if (cancel_requested()) return res;
-                std::array<uint32_t, TOTAL_T1_PAIRS_IN_PROOF> x_bits{};
-                size_t index = 0;
-                for (auto fragment : chain.chain_links)
-                    for (auto x : codec.get_x_bits_from_proof_fragment(fragment)) x_bits.at(index++) = x;
-                bool valid = false;
-                Solver::SolveResult proofs;
-                try {
-                    proofs = solver.solve(x_bits, {}, filter);
-                } catch (PlotInterrupted const&) {
-                    return res;
+        auto flush = [&] {
+            candidate_search->check(checks.size(), lanes, [&](size_t i, unsigned threads, VerifyCandidateSearch& search) {
+                verify_chains(group_params, challenge, checks[i], threads, search);
+            });
+            if (lanes == 1) concurrency = 1;
+            checks.clear();
+            if (progress && res.member_count > 1) progress(res.trials, sampled, res.member_count);
+        };
+        try {
+            for (auto const& member : qualities) {
+                check_plot_cancelled();
+                if (member.quality_chains.empty()) continue;
+                auto& found = member_proofs.at(size_t(member.plot_index) - res.first_member);
+                count += member.quality_chains.size();
+                if (!found) ++sampled;
+                found += member.quality_chains.size();
+                if (!full) continue;
+                std::span<QualityChain const> chains = member.quality_chains;
+                while (!chains.empty()) {
+                    auto const now = std::chrono::steady_clock::now();
+                    if (checks.empty() && (!lanes || now >= refresh)) {
+                        lanes = std::max(1u, available_cpu_threads());
+                        if (res.member_count > 1 && !candidate_search->uses_gpu())
+                            concurrency = verification_detail::cpu_proof_concurrency(lanes, group_params.get_k(),
+                                group_grow::profile_detail::available_memory());
+                        refresh = now + std::chrono::seconds(1);
+                    }
+                    size_t const take = concurrency == 1 ? chains.size() : 1;
+                    checks.push_back({member.plot_index, chains.first(take)});
+                    chains = chains.subspan(take);
+                    if (checks.size() == concurrency) flush();
                 }
-                for (auto const& proof : proofs) {
-                    if (cancel_requested()) return res;
-                    auto const links = validator.validate_full_proof(proof, challenge);
-                    if (links && *links == chain.chain_links) { valid = true; break; }
-                }
-                if (!valid) throw std::runtime_error("Quality chain has no valid full proof");
             }
-            member_proofs.at(size_t(member.plot_index) - res.first_member) += member.quality_chains.size();
+            if (!checks.empty()) flush();
+        } catch (PlotInterrupted const&) {
+            return res;
         }
         ++res.trials;
-        if (full) res.full_proofs_validated += count;
+        res.members_sampled = sampled;
+        if (full && count) {
+            res.full_proofs_validated += count;
+            // A cancelled trial may already have advanced some member counts.
+            // Commit the minimum with the other completed-trial totals.
+            if (sampled == res.member_count)
+                res.min_full_proofs_per_member = *std::min_element(member_proofs.begin(), member_proofs.end());
+        }
         res.proofs_found += count;
         if (count) ++res.challenges_with_proof;
+        if (progress) progress(res.trials, sampled, res.member_count);
     }
-    if (!member_proofs.empty())
-        res.min_full_proofs_per_member = *std::min_element(member_proofs.begin(), member_proofs.end());
+    io::Stat after{};
+    if (inspect(after) || !io::same_file(before, after) || before.st_size != after.st_size ||
+        !io::same_time(io::modified_time(before), io::modified_time(after)) ||
+        !io::same_time(io::changed_time(before), io::changed_time(after)))
+        throw std::runtime_error("Plot changed while checking it. Retry after publication: " + filename);
     return res;
+}
+catch (std::ios_base::failure const& error)
+{
+    throw std::runtime_error("Cannot read plot " + filename + ": " + error.what());
+}
+catch (std::bad_alloc const&)
+{
+    throw VerifyResourcesUnavailable("Not enough RAM to finish verification. Free memory and retry.");
+}
+catch (std::system_error const& error)
+{
+    if (!verification_detail::resource_shortage(error)) throw;
+    throw VerifyResourcesUnavailable("The system could not provide enough memory or threads to verify the plot. "
+        "Close other tasks or raise the process limit and retry.");
 }
 
 namespace {
@@ -1166,15 +1277,33 @@ PlotGroupFile open_group_file(std::string const& filename)
 {
     return PlotGroupFile::open(group_grow::file_io::path_text(plot_storage_path(filename)));
 }
-bool valid_group_structure(std::string const& filename, BatchEntry const* expected)
+bool valid_group_structure(std::string const& filename, BatchEntry const* expected, uint64_t size)
 {
+    if (expected && size < sizeof(PlotGroupFile::Header) + expected->memo.size()) return false;
+    bool opened = false;
     try {
         auto file = open_group_file(filename);
-        if (expected && !group_identity_matches(file.getInfo(), *expected, file.readMemo())) return false;
+        opened = true;
+        if (expected && (file.getInfo().memo_length != expected->memo.size() ||
+            !group_identity_matches(file.getInfo(), *expected, file.readMemo()))) return false;
         (void)verification_detail::GroupProofIndex(file, UINT64_MAX, {});
         return true;
+    } catch (std::system_error const&) {
+        throw;
+    } catch (std::invalid_argument const&) {
+        return false;
+    } catch (std::runtime_error const&) {
+        if (!expected || opened) return false;
+        // The reference reader reports both open failure and invalid header
+        // as runtime_error. Only a readable, rejected header permits repair.
+        std::ifstream in(plot_storage_path(filename), std::ios::binary);
+        in.exceptions(std::ios::badbit | std::ios::failbit);
+        PlotGroupFile::Header header{};
+        in.read(reinterpret_cast<char*>(&header), sizeof(header));
+        if (header.magic == PlotGroupFile::MAGIC && header.version == PlotGroupFile::FORMAT_VERSION &&
+            header.group_size && header.chunk_index_offset < size) throw;
+        return false;
     }
-    catch (std::exception const&) { return false; }
 }
 uint64_t proof_reader_memory(uint64_t index_memory, uint64_t largest_chunk, uint16_t members)
 {
@@ -1209,7 +1338,7 @@ VerifyResult verify_plot_file_bounded(std::string const& filename, BoundedVerify
     auto const params = file.getGroupProofParams();
     std::random_device entropy;
     std::mt19937_64 random(entropy());
-    return verification_detail::sample(budget, random,
+    auto result = verification_detail::sample(budget, random,
         [&](auto const& challenge) { return group.prove(challenge); },
         [&](auto const& challenge, auto const& member, auto const& chain)
         {
@@ -1230,6 +1359,8 @@ VerifyResult verify_plot_file_bounded(std::string const& filename, BoundedVerify
             }
             throw std::runtime_error("Sampled quality chain has no valid full proof");
         }, check_cancelled);
+    result.member_count = file.getInfo().group_size;
+    return result;
 }
 
 ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint64_t samples,
@@ -1354,7 +1485,8 @@ ReaderCalibrationResult calibrate_plot_reader(std::string const& filename, uint6
 
 std::vector<uint64_t> read_plot_file_fragments(std::string const& filename)
 {
-    auto const storage = group_grow::file_io::path_text(plot_storage_path(filename));
+    auto const path = plot_storage_path(filename);
+    auto const storage = group_grow::file_io::path_text(path);
     if (valid_group_structure(filename, nullptr)) {
         auto group = PlotGroupFile::open(storage);
         if (group.getInfo().group_size != 1)
@@ -1362,7 +1494,7 @@ std::vector<uint64_t> read_plot_file_fragments(std::string const& filename)
         auto data = group.readProofsInRange({0, (1ull << (2 * group.getInfo().k)) - 1});
         return std::move(data.front());
     }
-    if (!valid_raw_structure(filename, nullptr))
+    if (!valid_raw_structure(path, std::filesystem::file_size(path), nullptr))
         throw std::runtime_error("Invalid raw plot layout: " + filename);
     PlotFile::PlotFileContents contents = PlotFile::readAllChunkedData(storage);
     std::vector<uint64_t> flat;

@@ -15,6 +15,7 @@
 #include "gpu/MatchIndex.cuh"
 #include "gpu/FeistelCipherGpu.cuh"
 #include "gpu/T3Kernel.cuh"
+#include "host/PlotParameters.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -23,10 +24,11 @@ namespace pos2gpu {
 
 T3MatchParams make_t3_params(int k, int strength)
 {
+    validate_plot_parameters(k, strength);
     T3MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
-    p.num_section_bits      = (k < 28) ? 2 : (k - 26);
+    p.num_section_bits      = plot_format::section_bits;
     p.num_match_key_bits    = strength;
     p.num_match_target_bits = k - p.num_section_bits - p.num_match_key_bits;
     if (supported_plot_parameters(k, strength))

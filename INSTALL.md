@@ -25,8 +25,9 @@ for macOS 26 or later. It includes CPU plotting.
 - **`-sycl`** supports AMD, Intel and NVIDIA GPUs, including mixed systems.
 - **`-cuda`** uses native CUDA for NVIDIA GPUs and has no AdaptiveCpp dependency.
 
-Both include CPU plotting and the same farm commands. GPU plotting requires
-a compatible driver. Windows support is experimental.
+Both include the same farm commands. For CPU plotting, either archive
+works if your system meets its [requirements](#gpu-drivers-and-platform-details).
+GPU plotting requires a compatible driver. Windows support is experimental.
 
 | System | SYCL file ending | Native CUDA file ending |
 |---|---|---|
@@ -116,10 +117,11 @@ xchplot2 devices -v
 
 ### Check the installation
 
-Check that the version matches the archive. Find the intended GPU by
-model or PCI address in `devices -v`. Use the selector shown there even if
-another program numbers the GPUs differently. For CPU plotting, use
-`--devices cpu`. [Troubleshoot a GPU](guides/troubleshooting.md#troubleshoot-a-gpu)
+Check that the version matches the archive. For CPU plotting, look for
+`Host CPU plotter` in `devices -v` and use `--devices cpu` with `bench` or `plot`.
+For GPU plotting, find the intended GPU by model or PCI address. Use the
+selector shown there even if another program numbers the GPUs differently.
+[Troubleshoot a GPU](guides/troubleshooting.md#troubleshoot-a-gpu)
 
 The search path change lasts until you close the terminal. In another
 session, repeat it from the extracted directory or run the executable by
@@ -141,7 +143,9 @@ leave it stopped. The new plot format warning does not block deletion.
 3. Run `xchplot2 status /mnt/farm/disk1 --inspect` with one of your actual
    destinations. [Resume the saved job](README.md#continue-a-stopped-or-interrupted-fill)
    if compatible. If a checkpoint requires its original build, use the old
-   installation to finish it.
+   installation to finish it. If the plot format differs,
+   [identify the format the job needs](guides/troubleshooting.md#check-this-machine)
+   and use a matching build.
 
 **Coming from 0.15.0?** Check scripts that set `--collection`. Since 0.15.1, for new `plan` and `fill` jobs,
 `--collection 7` starts each drive at `m007`, then advances to `m008` for
@@ -155,8 +159,9 @@ Both builds require AES, SSSE3 and SSE4.1 on x86-64, or ARMv8-A crypto
 extensions on ARM64. Windows x86-64 supports Windows 10 22H2, Windows 11
 and Server 2022/2025. Windows ARM64 requires Windows 11.
 
-**Native CUDA.** The Linux packages need glibc 2.35 or later and
-`GLIBCXX_3.4.30`. ARM64 GPU plotting requires Linux SBSA. For CUDA 12.9.1
+**Native CUDA.** The Linux packages need glibc 2.35 or later,
+`GLIBCXX_3.4.30` and the OpenSSL 3 runtime (`libssl3` on Ubuntu 22.04),
+even for CPU plotting. ARM64 GPU plotting requires Linux SBSA. For CUDA 12.9.1
 we recommend NVIDIA driver 575.57.08 or later on Linux and 576.57 or
 later on Windows x86-64. Windows ARM64 uses CUDA 13.4.2 and requires
 a compatible ARM64 driver and a Turing or newer GPU.
@@ -283,6 +288,11 @@ cd xchplot2
 | [Manual dependencies](#manual-dependencies) | You maintain your own compiler and GPU toolkit. |
 | [Windows](#windows) | You want to build the native Windows CLI or package it. |
 
+The guides use `xchplot2` for SYCL and both release archives. If you
+install native CUDA with Cargo or CMake, use `xchplot2-cuda` in those
+examples. Run the installed command with `--help` to check for
+[`practice`](guides/first-plot.md) and [`phone`](guides/phone.md).
+
 ## Container
 
 These Compose services build from your checkout. For the published binaries,
@@ -307,7 +317,8 @@ Use the [v2 Plot NFT’s pool contract address](guides/plot.md#choose-the-right-
 On a fresh host, `scripts/install-container-deps.sh` installs the engine,
 GPU discovery tools and driver passthrough. `scripts/build-container.sh`
 detects the GPU on the host and passes the target to Compose as build
-arguments. CUDA, ROCm, LLVM and AdaptiveCpp build inside the image.
+arguments. The image contains the tools for that target. CPU and Intel
+builds need no NVIDIA toolkit or CUDA headers.
 
 ```bash
 ./scripts/install-container-deps.sh    # one-time: engine + GPU passthrough
@@ -344,7 +355,7 @@ podman compose build --build-arg CUDA_ARCH=120 cuda
 podman compose build --build-arg ACPP_TARGETS=hip:gfx1031 rocm
 ```
 
-All four images run the normal CLI as their entrypoint. Pass plotting flags
+Each image runs the normal CLI as its entrypoint. Pass plotting flags
 after the service name. The Compose services share volumes for configuration,
 pool memberships and migration recovery state. Each project keeps its own
 volumes across runs. To use a host configuration file, mount it and pass
@@ -353,8 +364,16 @@ can use host networking for LAN discovery and a named volume for enrollment.
 
 ```bash
 podman compose run --rm cpu bench --devices cpu --cpu-workers 1 -k 22 -n 1 --keep -o /out
-podman run --rm --network host --hostname "$(hostname)" -v xchplot2-worker:/root/.config/xchplot2 \
+podman run --rm -it --network host --hostname "$(hostname)" -v xchplot2-worker:/root/.config/xchplot2 \
     xchplot2:cpu compute join --offer-backend cpu --lend-when idle
+```
+
+To [connect a phone](guides/phone.md) on a trusted LAN from a source-built
+Linux image, use the host network for this session. This lets the phone
+reach the computer's LAN address and keeps the approval page on localhost.
+
+```bash
+podman run --rm -it --network host xchplot2:cpu phone
 ```
 
 For farm migrations, Compose uses the host's exported `HOSTNAME` or the
@@ -465,11 +484,14 @@ Installs the toolchain via the system package manager (Arch, Ubuntu /
 Debian, Fedora) plus AdaptiveCpp from source into `/opt/adaptivecpp`.
 GPU vendor is auto-detected: `nvidia-smi` / `rocminfo` first,
 `/sys/class/drm` PCI IDs as fallback (so fresh installs without driver
-tools still work). On a no-GPU host (CI / build box) the script
-errors out — pass `--gpu nvidia`, `--gpu amd`, or `--gpu intel` to select
-the toolchain explicitly. Intel installs Level Zero and its compute
-runtime, then enables AdaptiveCpp's Level Zero backend and SPIR-V
-translator. Debian 13 does not package the Intel compute runtime;
+tools still work). To build for another machine without a local GPU, pass
+`--gpu nvidia`, `--gpu amd`, or `--gpu intel` to select its toolchain.
+For a CPU-only build, skip the installer and use the
+[manual dependencies](#manual-dependencies).
+
+The Intel setup installs Level Zero and the compute runtime, then enables
+AdaptiveCpp's Level Zero backend and SPIR-V translator.
+Debian 13 does not package the Intel compute runtime;
 use the Intel container or a supported native distro instead.
 Pass `--no-acpp` to install only system packages. CMake's FetchContent
 fallback then builds and installs AdaptiveCpp to `~/.local` (or
@@ -492,11 +514,12 @@ accepts `WITH_LEVEL_ZERO_BACKEND=ON` or `OFF`. For CMake use
 `-DWITH_LEVEL_ZERO_BACKEND=ON` or `OFF`.
 
 Before building AdaptiveCpp, Cargo, CMake and the installer check that the
-selected LLVM compiler can compile and link C++20 and OpenMP programs. Missing
-dependencies are reported together with package names and the installer path.
-For generic builds, optional Level Zero support requires usable headers and a
-loader; finding the loader alone does not require installing Intel headers.
-An explicit Intel request, or an Intel-only GPU host, requires that backend.
+selected LLVM compiler can compile and link C++20 and OpenMP programs. The
+error lists missing dependencies with package names and setup instructions.
+Generic builds enable Level Zero when both headers and loader are usable.
+If Intel is the only detected GPU, they require Level Zero unless CUDA is
+enabled with an explicit cross-build target. `WITH_LEVEL_ZERO_BACKEND=ON`
+always requires Level Zero, and `OFF` disables it.
 
 Run `xchplot2 --version` after installation to see the version and source
 revision. A `-dirty` suffix identifies a build with modified tracked source;
@@ -511,6 +534,12 @@ Existing installations without these corrections need
 `./scripts/install-deps.sh --gpu intel --rebuild-acpp` before rebuilding
 xchplot2. Manually managed toolchains need both corrections.
 
+If you have multiple CUDA toolkits, run the `export` commands printed by
+the installer in your build shell. An explicit `CUDACXX` takes priority.
+Set it to the `nvcc` command you want, including any required arguments,
+or run `unset CUDACXX` to use the selected toolkit. Both Cargo packages and
+fresh CMake builds honor that choice.
+
 On rolling distros, CMake probes nvcc and selects an installed compatible
 host compiler if the default is rejected. Explicit `CUDAHOSTCXX`,
 `NVCC_CCBIN`, and `CMAKE_CUDA_HOST_COMPILER` settings take precedence.
@@ -523,7 +552,12 @@ repository. Existing CUDA installations are retained on apt systems.
 
 ## Manual dependencies
 
-If you'd rather install dependencies yourself, the toolchain is:
+For a CPU-only build, skip the GPU-specific rows below. After installing
+the remaining dependencies, run this command from the checkout.
+
+```bash
+ACPP_TARGETS=omp XCHPLOT2_BUILD_CUDA=OFF cargo install --path . --locked
+```
 
 | Dep | Notes |
 |---|---|
@@ -656,17 +690,23 @@ cards below `sm_50`. CUDA 13 and newer also skip pre-Turing cards. On a
 mixed Maxwell, Pascal or Volta and Turing-or-newer host, use CUDA 12.9 to
 include both generations in one build.
 
-If auto-detection fails (no `nvidia-smi` in `PATH`, or
-`nvidia-smi` can't see a GPU — common when building inside a container
-or on a headless build host that lacks the CUDA driver), the build
-falls back to `sm_89`. Hosts with a supported NVIDIA card build the CUDA sources by default.
-AMD and Intel hosts skip them. A headless build uses nvcc availability.
+If `nvidia-smi` cannot report a GPU, the default CUDA target is `sm_89`.
+Native CUDA builds on ARM64 default to `sm_87` instead. This applies to
+Cargo, CMake and `scripts/build-container.sh`. If you're building for a
+different machine, specify its architecture explicitly.
+
+The SYCL build includes the CUDA sources by default on hosts with a
+supported NVIDIA card. AMD and Intel hosts skip them. A headless build
+uses nvcc availability.
 For the SYCL package, override this choice with `XCHPLOT2_BUILD_CUDA=ON` or
 `OFF` for Cargo or `-DXCHPLOT2_BUILD_CUDA=ON` or `OFF` for CMake. Native CUDA
 always builds the CUDA sources.
 
-For a cross-build, set the target list with `CUDA_ARCHITECTURES` for
-Cargo or `-DCMAKE_CUDA_ARCHITECTURES` for CMake.
+To build for another NVIDIA machine, set its target list with
+`CUDA_ARCHITECTURES` for Cargo or `-DCMAKE_CUDA_ARCHITECTURES` for CMake.
+An explicit target list also enables CUDA in the SYCL build on AMD or
+Intel hosts. Remove any `XCHPLOT2_BUILD_CUDA=OFF` or `ACPP_TARGETS`
+override first if you want automatic backend selection.
 
 ```bash
 # Fat build for Ada (4090) and Blackwell (5090):

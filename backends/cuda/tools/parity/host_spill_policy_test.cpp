@@ -106,7 +106,9 @@ int main()
         check(tail.seconds_per_member(1, 0, 2) == 10.5, "a short tail uses the most recent publications after wraparound");
         pos2gpu::GpuDrainTrial trial;
         trial.track(input, p, 1);
-        for (size_t i = 0; i < 8; ++i) trial.observe("drive-a", false, i == 5 ? 8 : 1, i == 3 ? 8 : 1, 0, 0, 0, 1ull << 40);
+        auto& row = trial.begin_work();
+        for (; row < 8; ++row)
+            trial.observe("drive-a", false, row == 5 ? 8 : 1, row == 3 ? 8 : 1, 0, 0, 0, 1ull << 40);
         check(!trial.begin_review("drive-b", false), "a new destination cannot consume the previous sample");
         check(trial.begin_review("drive-a", false), "review after eight comparable publications");
         check(!trial.begin_review("drive-a", false), "unchanged samples cannot trigger another filesystem probe");
@@ -120,6 +122,10 @@ int main()
               !trial.sample_for("drive-b", false, 1) && !trial.sample_for("drive-a", false, 2),
               "only the same destination, encoding and tier inherit the measured layout");
         check(!trial.tracking() && trial.resumed && !trial.work_started, "handoff releases the previous grant and samples");
+        auto& replay_row = trial.begin_work();
+        auto const claimed = replay_row++;
+        check(trial.work_started && claimed == 8 && trial.local_index == replay_row,
+              "synchronous replay takes the next pending row and prevents a setup retry");
         trial.track(input, p, 1);
         check(trial.tracking() && !trial.begin_review("drive-a", false), "a new allocation collects fresh timings");
         for (size_t i = 0; i < 8; ++i)

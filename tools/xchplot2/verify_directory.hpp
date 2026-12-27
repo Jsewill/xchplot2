@@ -1,12 +1,15 @@
 #pragma once
 
 #include "plot_directory.hpp"
+#include "gpu/DeviceIds.hpp"
 #include "host/Json.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/PlotNames.hpp"
 #include "pos2_keygen.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <iomanip>
@@ -17,6 +20,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace pos2gpu::verification {
@@ -33,7 +37,7 @@ inline std::string stamp(io::Stat const& stat, size_t trials, bool full)
 {
     auto const m = io::modified_time(stat), c = io::changed_time(stat);
     std::ostringstream key;
-    key << "v2-" << identity(stat) << std::hex << '-' << stat.st_size << '-' << m.tv_sec << '-' << m.tv_nsec
+    key << "v3-" << identity(stat) << std::hex << '-' << stat.st_size << '-' << m.tv_sec << '-' << m.tv_nsec
         << '-' << c.tv_sec << '-' << c.tv_nsec << '-' << trials << (full ? "-full" : "-sample");
     return key.str();
 }
@@ -55,8 +59,7 @@ inline std::vector<Gap> missing_ranges(Inventory const& seen, std::string const&
     std::vector<Gap> gaps;
     auto const end = unsigned(first) + count;
     unsigned cursor = first;
-    // The prefix may span several duplicate raw members. The immediately
-    // preceding raw member alone cannot tell us how far that prefix goes.
+    // A new prefix can cover individual members in the saved inventory.
     auto const prefix = seen.find({family, 0});
     if (prefix != seen.end()) cursor = std::max(cursor, unsigned(prefix->second.first));
     if (cursor >= end) return gaps;
@@ -93,6 +96,20 @@ struct SavedCheck
     bool read = false;
 };
 
+// A failed hint is a cache miss. A failed history read must preserve the
+// last complete inventory and explain why it couldn't be compared.
+inline int read_record(int fd, void* data, size_t size)
+{
+    size_t offset = 0;
+    while (offset < size) {
+        auto const count = io::read_at(fd, static_cast<char*>(data) + offset, size - offset, offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return count ? errno : EIO;
+        offset += size_t(count);
+    }
+    return 0;
+}
+
 inline bool previous(fs::path const& path, Membership& range, SavedCheck& saved)
 {
     auto& current = saved.file;
@@ -104,7 +121,7 @@ inline bool previous(fs::path const& path, Membership& range, SavedCheck& saved)
     if (fd < 0) return false;
     io::Stat opened{};
     bool const ok = !io::inspect_fd(fd, &opened) && io::same_file(opened, current) &&
-        io::read_at(fd, record.data(), size_t(current.st_size), 0) == io::Count(current.st_size);
+        !read_record(fd, record.data(), size_t(current.st_size));
     saved.read = !io::close_file(fd) && ok;
     if (!saved.read || current.st_size != record.size()) return false;
     auto const digest = checksum(io::path_text(path.filename()), record.data(), 36);
@@ -115,25 +132,48 @@ inline bool previous(fs::path const& path, Membership& range, SavedCheck& saved)
     return range.count && (!range.first || range.count == 1);
 }
 
+// Older grouped checks could succeed with chains from just one member.
+// A legacy single-member result already met the current coverage rule.
+inline bool previous_sample(fs::path const& cache, std::string const& token, Membership& range, SavedCheck& saved)
+{
+    if (previous(cache / token, range, saved)) return true;
+    if (saved.read) return false;
+    SavedCheck legacy;
+    return previous(cache / ("v2-" + token.substr(3)), range, legacy) && range.count == 1;
+}
+
+inline bool same_record(io::Stat const& current, io::Stat const& original)
+{
+    return current.st_nlink == 1 && io::same_file(current, original) && current.st_size == original.st_size &&
+        io::same_time(io::changed_time(current), io::changed_time(original)) &&
+        io::same_time(io::modified_time(current), io::modified_time(original));
+}
+
 // Both kinds of cache file are published whole. Only the farm history
 // needs a durable flush. Losing an individual hint only costs another check.
 template<class Bytes>
 void publish_check(fs::path const& path, Bytes const& bytes, io::Stat const* original, bool history)
 {
     auto temporary = io::path_text(path) + ".partial.XXXXXX";
-    int const fd = io::temp_file(temporary.data());
+    int fd = io::temp_file(temporary.data());
     if (fd < 0) throw fs::filesystem_error("create verification record", path, {errno, std::generic_category()});
     try
     {
-        auto const written = io::write_at(fd, bytes.data(), bytes.size(), 0);
-        if (history) io::sync_and_close(fd, path, "verification history");
-        else if (io::close_file(fd)) throw fs::filesystem_error("close verification record", path, {errno, std::generic_category()});
+        size_t offset = 0;
+        while (offset < bytes.size()) {
+            auto const count = io::write_at(fd, bytes.data() + offset, bytes.size() - offset, offset);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) throw fs::filesystem_error("write verification record", path,
+                {count ? errno : EIO, std::generic_category()});
+            offset += size_t(count);
+        }
+        if (history) io::sync_and_close(std::exchange(fd, -1), path, "verification history");
+        else if (io::close_file(std::exchange(fd, -1)))
+            throw fs::filesystem_error("close verification record", path, {errno, std::generic_category()});
         io::Stat current{};
-        if (written != io::Count(bytes.size()) || (original && (io::inspect_link(path, &current) ||
-            current.st_nlink != 1 || !io::same_file(current, *original) || current.st_size != original->st_size ||
-            !io::same_time(io::changed_time(current), io::changed_time(*original)) ||
-            !io::same_time(io::modified_time(current), io::modified_time(*original)))))
-            throw std::runtime_error("could not safely update verification record");
+        if (original && (io::inspect_link(path, &current) || !same_record(current, *original)))
+            throw std::runtime_error("The verification record changed during the scan. Repeat with one verifier");
+        if (history) check_plot_cancelled();
         if (io::publish_temporary_file(io::native_path(temporary), path, original != nullptr))
         {
             if (history || original || errno != EEXIST)
@@ -141,7 +181,13 @@ void publish_check(fs::path const& path, Bytes const& bytes, io::Stat const* ori
             (void)io::unlink_file(temporary);
         }
     }
-    catch (...) { (void)io::unlink_file(temporary); throw; }
+    catch (...) {
+        if (fd >= 0) io::close_file(fd);
+        (void)io::unlink_file(temporary);
+        throw;
+    }
+    if (history)
+        io::sync_directory(path.parent_path(), "verification history directory", io::no_follow, nullptr, io::FileUse::ordinary);
 }
 
 inline void remember(fs::path const& path, Membership const& range, SavedCheck const& saved)
@@ -167,86 +213,198 @@ inline std::string fingerprint(std::string_view scope, std::string_view text)
     return plot_id_hex(checksum(scope, reinterpret_cast<uint8_t const*>(text.data()), text.size()));
 }
 
-template<class Missing>
-std::string_view compare_inventory(fs::path const& root, fs::path const& cache, Inventory seen, bool update, Missing missing)
+inline constexpr size_t max_history_bytes = 256 * 1024 * 1024;
+
+// A directory can be visible but not searchable. Check the actual history
+// entry before starting any work. Read its contents only after the scan.
+inline std::optional<io::Stat> read_history(fs::path const& path, std::string* text = nullptr)
 {
-    auto const name = "members-v1-" + fingerprint("root", io::path_text(fs::canonical(root)));
-    auto const path = cache / name;
-    constexpr size_t max_bytes = 256 * 1024 * 1024;
-    std::string previous_digest;
     io::Stat original{};
-    bool const exists = !io::inspect_link(path, &original);
-    if (!exists && errno != ENOENT)
+    if (io::inspect_link(path, &original)) {
+        if (errno == ENOENT) return {};
         throw fs::filesystem_error("inspect verification history", path, {errno, std::generic_category()});
-    if (exists)
+    }
+    // A private cache is still untrusted. Bound the input before allocating.
+    if (!io::is_regular(original.st_mode) || original.st_nlink != 1 ||
+        original.st_size <= 65 || original.st_size > max_history_bytes)
+        throw std::runtime_error("invalid verification history file");
+    if (text) text->resize(size_t(original.st_size));
+    int flags = io::read_only | io::no_follow | io::close_on_exec;
+#ifndef _WIN32
+    flags |= O_NONBLOCK;
+#endif
+    int const fd = io::open_file(path, flags);
+    if (fd < 0) throw fs::filesystem_error("read verification history", path, {errno, std::generic_category()});
+    io::Stat opened{};
+    bool const same = !io::inspect_fd(fd, &opened) && same_record(opened, original);
+    int const error = same && text ? read_record(fd, text->data(), text->size()) : 0;
+    bool const changed = !same || (text && (io::inspect_fd(fd, &opened) || !same_record(opened, original)));
+    int const close_error = io::close_file(fd) ? errno : 0;
+    if (error || close_error) throw fs::filesystem_error("read verification history", path,
+        {error ? error : close_error, std::generic_category()});
+    if (changed) throw std::runtime_error("verification history is incomplete or changed");
+    return original;
+}
+
+template<class Missing>
+std::string_view compare_inventory(fs::path const& path, std::optional<io::Stat> const& before,
+                                   Inventory const& seen, bool update, Missing missing)
+{
+    auto const name = io::path_text(path.filename());
+    std::string previous_digest, text;
+    auto const original = read_history(path, &text);
+    if (before.has_value() != original.has_value() || (before && !same_record(*original, *before)))
+        throw std::runtime_error("The saved inventory changed during verification. Repeat the scan with one verifier");
+    // Merge retained gaps into the sorted scan as we write. A missing group
+    // can have thousands of gaps, all referring to the same previous path.
+    std::ostringstream records;
+    records.imbue(std::locale::classic());
+    records << std::string(64, ' ') << '\n';
+    auto append = [&](std::string const& family, unsigned first, unsigned count, std::string const& location) {
+        // The v1 format stores a prefix or one individual member per line.
+        unsigned const step = first ? 1 : count;
+        for (unsigned offset = 0; offset < count && !cancel_requested(); offset += step) {
+            records << family << ' ' << first + offset << ' ' << step << ' ' << std::quoted(location) << '\n';
+            if (!records || records.tellp() > std::streamoff(max_history_bytes))
+                throw std::runtime_error("verification history is too large");
+        }
+    };
+    auto next = seen.begin();
+    auto append_until = [&](Inventory::const_iterator end) {
+        while (next != end && !cancel_requested()) {
+            auto const& [key, value] = *next++;
+            append(key.first, key.second, value.first, io::path_text(value.second));
+        }
+    };
+    if (original)
     {
-        // A private cache is still untrusted. Bound the input before allocating.
-        if (!io::is_regular(original.st_mode) || original.st_nlink != 1 ||
-            original.st_size <= 65 || original.st_size > max_bytes)
-            throw std::runtime_error("invalid verification history file");
-        std::string text(size_t(original.st_size), '\0');
-        int const fd = io::open_file(path, io::read_only | io::no_follow | io::close_on_exec);
-        if (fd < 0) throw fs::filesystem_error("read verification history", path, {errno, std::generic_category()});
-        io::Stat opened{};
-        bool const read = !io::inspect_fd(fd, &opened) && io::same_file(opened, original) &&
-            io::read_at(fd, text.data(), text.size(), 0) == io::Count(text.size());
         previous_digest = text.substr(0, 64);
-        if (io::close_file(fd) || !read || text[64] != '\n' ||
-            fingerprint(name, std::string_view(text).substr(65)) != previous_digest)
+        if (text[64] != '\n' || fingerprint(name, std::string_view(text).substr(65)) != previous_digest)
             throw std::runtime_error("verification history is incomplete or changed");
         std::istringstream input(std::move(text));
         input.imbue(std::locale::classic());
         input.seekg(65);
         std::string last_family;
         unsigned last_end = 0;
+        auto match = seen.begin();
+        bool unchanged = true;
         while (!cancel_requested() && input.peek() != std::char_traits<char>::eof())
         {
             std::string family, previous_path;
             uint16_t first = 0, count = 0;
             if (!(input >> family >> first >> count >> std::quoted(previous_path)) || input.get() != '\n' ||
                 family.size() != 64 || !count || (first && count != 1) || previous_path.empty() ||
+                previous_path.find('\0') != std::string::npos ||
                 family < last_family || (family == last_family && first < last_end))
                 throw std::runtime_error("invalid member range in verification history");
             last_family = family;
             last_end = unsigned(first) + count;
+            // The usual case is an unchanged farm. Compare the two sorted
+            // inventories in order without rebuilding the entire record.
+            if (unchanged && match != seen.end() && match->first.first == family && match->first.second == first &&
+                match->second.first == count && io::path_text(match->second.second) == previous_path) {
+                ++match;
+                continue;
+            }
+            unchanged = false;
             auto const gaps = missing_ranges(seen, family, first, count);
             if (!gaps.empty())
             {
                 auto prior = io::native_path(previous_path);
                 missing(prior, family, gaps);
                 if (!update) continue;
-                // Preserve the whole unresolved range and its last known
-                // path. A smaller prefix or individual raw members must
-                // not erase that loss. Other drives can still add members.
-                // Saved ranges are sorted and disjoint, so this range
-                // cannot supply coverage for a later row.
+                // Keep the old path only for missing members. A replacement
+                // prefix or raw member may now live on a different drive.
                 auto it = seen.lower_bound({family, first});
-                while (it != seen.end() && it->first.first == family && it->first.second < last_end)
-                    it = seen.erase(it);
-                seen.emplace_hint(it, std::pair{family, first}, Location{count, std::move(prior)});
+                auto end = it;
+                while (end != seen.end() && end->first.first == family && end->first.second < last_end &&
+                       end->second.second == prior) ++end;
+                if (end == seen.end() || end->first.first != family || end->first.second >= last_end) {
+                    // The current observations and unresolved members still
+                    // name a single location. Preserve its compact record.
+                    append_until(it);
+                    append(family, first, count, previous_path);
+                    next = end;
+                } else {
+                    for (auto const& gap : gaps) {
+                        append_until(seen.lower_bound({family, uint16_t(gap.first)}));
+                        append(family, gap.first, gap.count, previous_path);
+                    }
+                }
             }
         }
+        if (unchanged && match == seen.end() && !cancel_requested()) return "compared";
     }
     if (cancel_requested()) return "skipped";
-    if (!update) return exists ? "compared" : "skipped";
-    if (seen.empty()) return "empty";
-    std::ostringstream records;
-    records.imbue(std::locale::classic());
-    for (auto const& [key, value] : seen)
-    {
-        if (cancel_requested()) return "skipped";
-        records << key.first << ' ' << key.second << ' ' << value.first << ' ' << std::quoted(io::path_text(value.second)) << '\n';
-        if (!records || records.tellp() > std::streamoff(max_bytes - 65)) throw std::runtime_error("verification history is too large");
-    }
-    auto const body = std::move(records).str();
-    auto const digest = fingerprint(name, body);
+    if (!update) return original ? "compared" : "skipped";
+    if (!original && seen.empty()) return "empty";
+    append_until(seen.end());
+    if (cancel_requested()) return "skipped";
+    auto body = std::move(records).str();
+    auto const digest = fingerprint(name, std::string_view(body).substr(65));
+    if (cancel_requested()) return "skipped";
     if (previous_digest == digest) return "compared";
-    auto const text = digest + '\n' + body;
-    publish_check(path, text, exists ? &original : nullptr, true);
-    return exists ? "compared" : "recorded";
+    std::copy(digest.begin(), digest.end(), body.begin());
+    publish_check(path, body, original ? &*original : nullptr, true);
+    return original ? "compared" : "recorded";
 }
 
 using IdleProbe = std::function<std::optional<bool>()>;
+
+inline std::string incomplete_sample(VerifyResult const& result)
+{
+    if (!result.proofs_found)
+        return "INCONCLUSIVE (no quality chains in this sample). Increase --trials and retry.";
+    return "INCONCLUSIVE (sample covered " + std::to_string(result.members_sampled) + " of " +
+        std::to_string(result.member_count) + " members). Increase --trials and retry.";
+}
+
+// Use the same live feedback and device diagnostics for a file and a farm.
+// Keep short interactive checks silent and redirected logs infrequent.
+struct SampleOutput
+{
+    bool verbose, progress, terminal;
+
+    VerifyResult check(std::string const& path, size_t trials, bool full, VerifyDevices const& devices) const
+    {
+        using Clock = std::chrono::steady_clock;
+        auto const start = Clock::now();
+        auto next = terminal ? start + std::chrono::seconds(1) : start;
+        bool shown = false;
+        auto announce = [&] {
+            std::cerr << "[verify] "; write_json_text(std::cerr, path);
+            std::cerr << ": running " << trials << (trials == 1 ? " random challenge\n" : " random challenges\n");
+        };
+        if (verbose) announce();
+        VerifyProgress update;
+        if (progress) update = [&](size_t completed, size_t sampled, size_t members) {
+            auto const now = Clock::now();
+            if (now < next && !(shown && completed == trials)) return;
+            if (!verbose && !shown) announce();
+            if (terminal && shown) std::cerr << '\r';
+            shown = true;
+            auto const elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - start).count();
+            std::cerr << "[verify] " << completed << '/' << trials << (trials == 1 ? " trial   " : " trials   ")
+                      << sampled << '/' << members << (members == 1 ? " member sampled   " : " members sampled   ")
+                      << elapsed << " s";
+            if (!terminal) std::cerr << '\n';
+            next = now + std::chrono::seconds(terminal ? 1 : 15);
+        };
+        VerifyResult result;
+        try { result = verify_plot_file(path, trials, full, devices, update); }
+        catch (...) { if (shown && terminal) std::cerr << '\n'; throw; }
+        if (shown && terminal) std::cerr << '\n';
+        for (auto const& warning : result.device_warnings) std::cerr << "[verify] WARNING: " << warning << '\n';
+        if (verbose && (!result.proof_gpu_devices.empty() || result.cpu_candidate_searches)) {
+            std::cerr << "[verify] full proof candidate search:";
+            for (size_t i = 0; i < result.proof_gpu_devices.size(); ++i)
+                std::cerr << (i ? ", " : " ") << device_label(result.proof_gpu_devices[i]);
+            if (result.cpu_candidate_searches) std::cerr << (result.proof_gpu_devices.empty() ? " " : ", ") << "cpu";
+            std::cerr << '\n';
+        }
+        return result;
+    }
+};
 
 inline bool await_idle(IdleProbe const& probe, bool quiet)
 {
@@ -269,24 +427,45 @@ inline bool await_idle(IdleProbe const& probe, bool quiet)
     return false;
 }
 
-inline int directory(fs::path const& root, fs::path const& cache, size_t trials, bool full,
-                     VerifyDevices const& devices, bool quiet, bool verbose, bool json, IdleProbe const& idle = {})
+// A trailing separator or "/." makes a native no-follow lookup dereference
+// the last link. Leave ".." and the volume root to the filesystem.
+inline fs::path directory_argument(fs::path path)
 {
-    auto const initial_root = inspect(root);
-    if (!io::is_directory(initial_root.st_mode))
-        throw std::invalid_argument("verify --recursive needs a directory, not a file or link");
-    if (!cache.empty() && !io::is_directory(inspect(cache).st_mode))
-        throw std::invalid_argument("--incremental needs an existing private directory");
+    while (path.has_relative_path() && (path.filename().empty() || path.filename() == ".")) {
+        auto parent = storage_parent_path(path);
+        if (parent.empty() || parent == path) break;
+        path = std::move(parent);
+    }
+    return path;
+}
+
+template<class Prepare>
+int directory(fs::path const& requested_root, fs::path const& requested_cache, size_t trials, bool full,
+              bool quiet, SampleOutput output, bool json, Prepare prepare)
+{
+    auto const root = directory_argument(requested_root);
+    auto const cache = directory_argument(requested_cache);
+    fs::path canonical_root, history;
+    io::Stat initial_root{}, initial_cache{};
+    std::optional<io::Stat> initial_history;
+    VerifyDevices devices;
+    IdleProbe idle;
     size_t verified = 0, cached = 0, failed = 0, duplicates = 0, inconclusive = 0, rows = 0;
     Inventory seen;
-    bool cache_writable = true, stopped_early = false;
+    std::string_view inventory = cache.empty() ? "disabled" : "skipped";
+    bool cache_writable = true, stopped_early = false, device_error = false;
+    struct Coverage { size_t sampled, members; std::optional<size_t> completed = {}; };
     auto report = [&](fs::path const& path, char const* status, std::string const& detail = {},
-                      std::string const& family = {}, std::vector<Gap> const& gaps = {}) {
+                      Coverage coverage = {}, std::string const& family = {}, std::vector<Gap> const& gaps = {}) {
         if (json) {
             if (rows++) std::cout << ',';
             std::cout << "{\"path\":"; write_json_text(std::cout, io::path_text(path));
             std::cout << ",\"status\":\"" << status << "\",\"detail\":";
             write_json_text(std::cout, detail);
+            if (coverage.members)
+                std::cout << ",\"members_sampled\":" << coverage.sampled << ",\"member_count\":" << coverage.members;
+            if (coverage.completed)
+                std::cout << ",\"trials\":" << *coverage.completed << ",\"requested_trials\":" << trials;
             if (!gaps.empty()) {
                 std::cout << ",\"member_zero_id\":"; write_json_text(std::cout, family);
                 std::cout << (std::string_view(status) == "unconfirmed" ? ",\"unconfirmed_ranges\":[" : ",\"missing_ranges\":[");
@@ -300,33 +479,123 @@ inline int directory(fs::path const& root, fs::path const& cache, size_t trials,
         } else if (!quiet || !detail.empty()) {
             std::cerr << "[verify] " << status << " "; write_json_text(std::cerr, io::path_text(path));
             if (!detail.empty()) { std::cerr << " "; write_json_text(std::cerr, detail); }
+            else if (coverage.members > 1) std::cerr << " (" << coverage.members << " members)";
             std::cerr << '\n';
         }
+    };
+    auto device_unavailable = [&](fs::path const& path, VerifyDeviceError const& error) {
+        stopped_early = device_error = true;
+        report(path, "device-unavailable", std::string("Scan stopped. ") + error.what());
+    };
+    auto cache_unavailable = [&](std::string const& reason) {
+        inventory = "unavailable";
+        stopped_early = true;
+        report(cache, "history-unavailable", reason +
+            ". Check the --incremental directory or use --no-incremental for a fresh scan.");
+    };
+    // Report startup errors in the same scan as failures during the walk.
+    // A missing cache at startup must not silently start a fresh farm scan.
+    if (json) std::cout << "{\"results\":[";
+    try {
+        initial_root = inspect(root);
+        if (!io::is_directory(initial_root.st_mode))
+            throw std::invalid_argument("verify --recursive needs a directory. Use the actual plot directory instead of a file or link.");
+        auto const resolved = io::resolved_path(root);
+        if (group_grow::farm_metadata_detail::private_work_namespace(resolved))
+            throw std::invalid_argument("This is a private xchplot2 workspace. Run verify --recursive on the public plot directory.");
+        if (!cache.empty() && io::inspect_link(cache, &initial_cache, io::FileUse::ordinary)) {
+            cache_unavailable("Cannot access the verification cache. " + std::generic_category().message(errno));
+        } else if (!cache.empty() && !io::is_directory(initial_cache.st_mode)) {
+            ++failed;
+            stopped_early = true;
+            report(cache, "failed", "--incremental needs an existing private directory. Give its actual path instead of a link.");
+        }
+        if (!stopped_early && !prepare(devices, idle)) {
+            ++inconclusive;
+            stopped_early = true;
+            report(root, "idle-unavailable", "Activity measurements are unavailable in this build. Run --no-idle-only when the machine is free.");
+        }
+        if (!stopped_early && !cache.empty()) {
+            // Keep the inventory key for existing roots. MinGW's canonical
+            // cannot look up long paths that require a verbatim prefix.
+#ifdef _WIN32
+            if (windows_namespace_path(private_storage_path(root))) canonical_root = resolved;
+            else
+#endif
+                canonical_root = fs::canonical(root);
+            try {
+                history = cache / ("members-v1-" + fingerprint("root", io::path_text(canonical_root)));
+                initial_history = read_history(history);
+            } catch (std::exception const& error) { cache_unavailable(error.what()); }
+        }
+    } catch (VerifyDeviceError const& error) {
+        device_unavailable(root, error);
+    } catch (std::exception const& error) {
+        ++failed;
+        stopped_early = true;
+        report(root, "failed", error.what());
+    }
+    // A cache can disappear while a long scan is reading a drive. Finish
+    // checking files, but never combine records from two inventories.
+    auto cache_present = [&](io::Stat* observed = nullptr) {
+        if (cache.empty() || inventory == "unavailable") return false;
+        io::Stat current{};
+        if (!io::inspect_link(cache, &current, io::FileUse::ordinary) && io::is_directory(current.st_mode) &&
+            io::same_file(initial_cache, current)) {
+            if (observed) *observed = current;
+            return true;
+        }
+        inventory = "unavailable";
+        report(cache, "history-unavailable", "The verification cache moved or is unavailable. "
+            "Continuing without it. Reconnect the original directory and repeat the scan.");
+        return false;
     };
     auto check = [&](fs::path const& path, io::Stat const& before) {
         auto const token = stamp(before, trials, full);
         bool const reusable = !cache.empty() && before.st_ino && io::changed_time(before).tv_sec;
         Membership range;
         SavedCheck saved;
-        bool const hit = reusable && previous(cache / token, range, saved);
+        bool const hit = reusable && cache_present() && previous_sample(cache, token, range, saved);
         if (!hit) {
             if (idle && !await_idle(idle, quiet)) {
                 stopped_early = true;
-                if (!cancel_requested()) {
+                if (cancel_requested()) report(path, "interrupted", "Stopped while waiting for idle hardware.", {0, 0, 0});
+                else {
                     ++inconclusive;
-                    report(path, "idle-unavailable", "Cannot measure activity. Scan stopped before this file. "
-                        "Retry with --devices cpu or run --no-idle-only when the machine is free.");
+                    report(path, "idle-unavailable", devices.gpu_ids.empty()
+                        ? "Cannot measure CPU activity. Scan stopped before this file. Run --no-idle-only when the machine is free."
+                        : "Cannot measure activity. Scan stopped before this file. Retry with --devices cpu or run --no-idle-only when the machine is free.");
                 }
                 return false;
             }
             if (idle && stamp(inspect(path), trials, full) != token)
                 throw std::runtime_error("Plot changed while waiting for idle hardware. Retry after publication.");
-            if (verbose) std::cerr << "[verify] checking " << path << '\n';
-            auto const result = verify_plot_file(io::path_text(path), trials, full, devices);
-            for (auto const& warning : result.device_warnings) std::cerr << "[verify] WARNING: " << warning << '\n';
-            if (cancel_requested()) return false;
-            if (result.trials != trials || !result.proofs_found || (full && !result.full_proofs_validated)) {
-                ++inconclusive; report(path, "inconclusive", "Retry with more trials.");
+            VerifyResult result;
+            try { result = output.check(io::path_text(path), trials, full, devices); }
+            catch (VerifyUnsupportedFormat const& error) {
+                ++inconclusive;
+                report(path, "unsupported-format", error.what());
+                return true;
+            }
+            catch (VerifyResourcesUnavailable const& error) {
+                ++inconclusive;
+                stopped_early = true;
+                report(path, "resource-unavailable", std::string("Scan stopped. ") + error.what());
+                return false;
+            }
+            catch (VerifyDeviceError const& error) {
+                device_unavailable(path, error);
+                return false;
+            }
+            if (cancel_requested()) {
+                report(path, "interrupted", "Stopped after " + std::to_string(result.trials) + " of " +
+                    std::to_string(trials) + " trials. Repeat the scan to finish checking this file.",
+                    {result.members_sampled, result.member_count, result.trials});
+                return false;
+            }
+            if (result.trials != trials || !result.covers_group(full)) {
+                ++inconclusive;
+                report(path, "inconclusive", incomplete_sample(result), {result.members_sampled, result.member_count});
                 return true;
             }
             range = {result.member_zero_id, result.first_member, result.member_count};
@@ -336,47 +605,79 @@ inline int directory(fs::path const& root, fs::path const& cache, size_t trials,
         if (hit) ++cached;
         else {
             ++verified;
-            if (reusable && cache_writable) {
+            io::Stat before_write{};
+            if (reusable && cache_writable && cache_present(&before_write)) {
                 try { remember(cache / token, range, saved); }
                 catch (std::exception const& error) {
-                    std::cerr << "[verify] " << error.what() << ". Continuing without saving results.\n";
+                    report(cache, "cache-write-failed", std::string(error.what()) +
+                        ". Continuing without saving new checks. Check permissions and free space before the next scan.");
                     cache_writable = false;
                 }
+                // The cache may itself be in the tree. Account for our own
+                // writes only while its entries were unchanged beforehand.
+                if (io::same_time(io::modified_time(initial_cache), io::modified_time(before_write)))
+                    cache_present(&initial_cache);
             }
         }
-        // A family has at most one prefix plus isolated raw members.
-        // Check both ways, independent of discovery order and basenames.
+        // Keep disjoint ranges. A newly found group can cover several
+        // separate raw files. Report each path before merging the ranges.
         auto const key = std::pair{plot_id_hex(range.family), range.first};
         auto overlap = seen.lower_bound(key);
-        if (overlap == seen.end() || overlap->first.first != key.first ||
-            overlap->first.second >= unsigned(range.first) + range.count) {
-            overlap = seen.find({key.first, 0});
-            if (overlap != seen.end() && overlap->second.first <= range.first) overlap = seen.end();
+        if (range.first && (overlap == seen.end() || overlap->first != key)) {
+            auto const prefix = seen.find({key.first, 0});
+            if (prefix != seen.end() && prefix->second.first > range.first) overlap = prefix;
         }
-        if (overlap != seen.end()) {
-            ++duplicates; report(path, "duplicate", io::path_text(overlap->second.second));
-        } else report(path, hit ? "cached" : "verified");
-        auto [it, added] = seen.try_emplace(key, range.count, path);
-        if (!added && it->second.first < range.count) it->second = {range.count, path};
+        bool duplicate = false;
+        while (overlap != seen.end() && overlap->first.first == key.first &&
+               overlap->first.second < unsigned(range.first) + range.count) {
+            ++duplicates; report(path, "duplicate", io::path_text(overlap->second.second), {range.count, range.count});
+            if (overlap->second.first >= range.count) return true;
+            duplicate = true;
+            overlap = seen.erase(overlap);
+        }
+        if (!duplicate) report(path, hit ? "cached" : "verified", {}, {range.count, range.count});
+        seen.emplace_hint(overlap, key, Location{range.count, path});
         return true;
     };
 
-    if (json) std::cout << "{\"results\":[";
-    plot_directory::walk({root}, false, check, [&](fs::path const& path, char const* reason) {
-        ++failed; report(path, "failed", reason);
-    });
+    if (!stopped_early) {
+        auto const changed = plot_directory::walk({root}, false, check, [&](fs::path const& path, char const* reason) {
+            if (path == root) stopped_early = true;
+            ++failed; report(path, "failed", reason);
+        }, cache.empty() ? nullptr : &initial_cache);
+        if (!changed.empty() && !failed && !stopped_early) {
+            ++inconclusive;
+            report(changed, "inconclusive", "Directory contents changed during verification. "
+                "Repeat the scan after files finish moving or publishing.");
+        }
+    }
     size_t missing = 0;
     uint64_t missing_members = 0, unconfirmed_members = 0;
-    std::string_view inventory = cache.empty() ? "disabled" : "skipped";
-    if (!cache.empty() && !stopped_early && !cancel_requested())
+    if (!stopped_early && !cancel_requested()) {
+        io::Stat current{};
+        if (io::inspect_link(root, &current, io::FileUse::ordinary) || !io::is_directory(current.st_mode) ||
+            !io::same_file(initial_root, current)) {
+            ++failed;
+            stopped_early = true;
+            report(root, "failed", "The plot directory changed during verification. Check the mount and repeat the scan.");
+        }
+    }
+    if (!stopped_early && !cancel_requested() && cache_present())
     {
         try
         {
-            if (!io::same_file(initial_root, inspect(root)))
-                throw std::runtime_error("scan root changed during verification");
             // Duplicates still identify the members present. A failed or
             // inconclusive check might hide any member, even after a rename.
             bool const partial = failed || inconclusive;
+            bool const update = !partial && !duplicates;
+            // The next scan may run from another working directory. Rebase
+            // only fresh observations, before merging unresolved older rows.
+            if (update && root != canonical_root) {
+                for (auto& [key, location] : seen) {
+                    if (cancel_requested()) break;
+                    location.second = canonical_root / location.second.lexically_relative(root);
+                }
+            }
             auto difference = [&](auto const& path, auto const& family, std::vector<Gap> const& gaps) {
                 auto& total = partial ? unconfirmed_members : missing_members;
                 std::string indices;
@@ -390,17 +691,18 @@ inline int directory(fs::path const& root, fs::path const& cache, size_t trials,
                 if (partial) {
                     auto const label = single ? "Unconfirmed member " : "Unconfirmed members ";
                     report(path, "unconfirmed", label + indices + " of " + family +
-                        ". Check the reported files and rescan before rebuilding.", family, gaps);
+                        ". Check the reported files and rescan before rebuilding.", {}, family, gaps);
                 } else {
                     ++missing;
                     auto const label = single ? "Missing member " : "Missing members ";
                     report(path, "missing", label + indices + " of " + family +
-                        ". Check the mount and run status --inspect on the saved job before rebuilding.", family, gaps);
+                        ". Check the mount and run status --inspect on the saved job before rebuilding.", {}, family, gaps);
                 }
             };
-            inventory = compare_inventory(root, cache, std::move(seen), !partial && !duplicates, difference);
+            inventory = compare_inventory(history, initial_history, seen, update, difference);
             if (partial && inventory == "compared") inventory = "partial";
         }
+        catch (PlotInterrupted const&) { inventory = "skipped"; }
         catch (std::exception const& error)
         {
             inventory = "unavailable";
@@ -417,6 +719,7 @@ inline int directory(fs::path const& root, fs::path const& cache, size_t trials,
                   << ",\"missing\":" << missing << ",\"missing_members\":" << missing_members
                   << ",\"unconfirmed_members\":" << unconfirmed_members
                   << ",\"history_error\":" << (history_error ? "true" : "false")
+                  << ",\"device_error\":" << (device_error ? "true" : "false")
                   << ",\"interrupted\":" << (stopped ? "true" : "false") << "}\n";
     else {
         std::cerr << "[verify] " << verified << " verified, " << cached << " cached, " << failed << " failed, "
@@ -433,10 +736,10 @@ inline int directory(fs::path const& root, fs::path const& cache, size_t trials,
         else if (inventory == "skipped" && !stopped)
             std::cerr << "[verify] Inventory comparison skipped. Resolve the reported issues and rerun to check for missing members.\n";
     }
-    if (!verified && !cached && !failed && !inconclusive && !stopped)
+    if (!verified && !cached && !failed && !inconclusive && !stopped && !stopped_early)
         std::cerr << "[verify] No .gplot files found. Check the directory and mounted drives.\n";
     if (stopped) return 4;
-    if (failed || duplicates || missing) return 2;
+    if (failed || duplicates || missing || device_error) return 2;
     return inconclusive || history_error || !(verified || cached) ? 4 : 0;
 }
 }

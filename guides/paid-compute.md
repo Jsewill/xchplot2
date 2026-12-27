@@ -107,13 +107,20 @@ You can [set a limit and review the fee](../REFERENCE.md#network-fees).
 
 ## Hire a worker for a running fill
 
-Leave your [ordinary fill](fill.md) running with compute enabled. You can
-keep your own workers connected. Use a v2 Plot NFT for the farm. The
-provider needs no farm keys.
+The buyer needs **Linux or Windows** for this option. Leave your
+[ordinary fill](fill.md) running with compute enabled. You can keep your
+own workers connected. Use a v2 Plot NFT for the farm. The provider needs
+no farm keys.
 
-1. **Provider** — Run `xchplot2 market`, choose **Offer this computer**
-   and enter `public` or use a [private room](#share-a-pool). Offer the farm's strength.
-   A single member per delivery is enough, even for large groups.
+The buyer lists providers that support the same plot format. A paid
+member can join the running job only if its identity, strength and
+member index match the work the farm still needs.
+
+1. **Provider** — For strength 2, run `xchplot2 market`, choose **Offer this computer**
+   and enter `public` or use a [private room](#share-a-pool). For another
+   strength, add `--strength N` to the [earn command](#keep-offering-this-computer)
+   using the farm's strength for `N`. A single member per delivery is
+   enough, even for large groups.
 2. **Buyer** — In a second terminal on the plotting machine, under the
    same account, run `xchplot2 market` and choose **Help a running fill**.
    Enter an active destination, choose `public` or paste the link, and set a member limit.
@@ -146,6 +153,15 @@ Local and volunteer work costs nothing.
 Open **Workers** in the fill dashboard to match deliveries to the order
 ID. When your order runs out, the farm can keep using local and volunteer
 workers. Buying more always requires a new deposit.
+
+If the running job needs RAM or temporary space, the funded order can
+wait for it to accept work again. Leave both terminals open. The delivery
+deadline still applies. You don't need to start another order.
+
+If the buyer loses access to the drive, the order pauses. Reconnect the
+original drive and check `xchplot2 status DIR`. Once the same fill is
+running, continue with `xchplot2 market resume ID`. If you're done
+plotting, use `xchplot2 market cancel ID` to close the unused part.
 
 If the farm finishes before you use the whole order, the buyer asks
 the provider to close it. Settlement pays for accepted members and
@@ -188,7 +204,7 @@ request payouts too, add `--auto-settle`.
 | When | What to do |
 |---|---|
 | You just paid | While **Type undo** is visible, check the fee, type `undo` and press Enter. Wait for your node to confirm the return. |
-| Work has started | In **Review local orders**, choose **Stop this order**. The provider can settle work you already accepted and return the rest. |
+| Work has started | Press **Ctrl+C** in the buyer terminal first. Leave the provider running. In **Review local orders**, choose **Stop this order**. The provider may automatically settle work you accepted and return the rest. |
 | The provider disappeared | Choose **Review refund**. You can recover an unspent deposit six hours after the delivery deadline, by the blockchain's clock. |
 
 Undo is brief. The provider checks that it has closed before plotting.
@@ -213,7 +229,8 @@ The creator can now use `orchard`. The other person can run
 `hire orchard` when buying. Each person can choose their own local name.
 
 Use **Find paid compute** to choose among saved, nearby and community
-pools. To run your own relay or advertise one on your LAN,
+pools. To list all saved names offline, run `xchplot2 market find --saved-only`.
+To run your own relay or advertise one on your LAN,
 [host a pool](market-pool.md). Only the host needs an inbound port.
 
 Buyers can paste several links separated by spaces. For the same asset
@@ -230,7 +247,9 @@ xchplot2 market hire - - --groups 2 --budget 0.02 --preview
 
 Each selected provider gets a separate order and deposit. Keep track of
 the order ID beside each payment instruction. For a trusted buyer,
-a private provider can allow payment after delivery instead. See
+a private provider can allow payment after delivery instead. With
+`--payment wallet`, the preview shows the total for the order. Pay for
+each file separately after verification, using its own instructions. See
 [rates, limits and payment modes](../REFERENCE.md#paid-compute).
 
 ## If an order stops
@@ -241,18 +260,23 @@ For command-line recovery, find the order ID with `xchplot2 market status`.
 
 | What happened | What to do |
 |---|---|
+| The order uses another plot format | Use a build that supports the order's format to continue. For a funded order, check its status and [recovery options](#changed-your-mind) before placing another order. |
 | A connection dropped | Leave the buyer open. It retries from the last byte received. If either program exits, restart the provider and run `xchplot2 market resume ID` on the buyer. Only the unfinished file needs to transfer again. |
-| The farm paused | Resume the same `fill`, then run `xchplot2 market resume ID`. A pending delivery can only serve its original group and member. |
-| The farm finished or reassigned the member | Check `xchplot2 market status ID --chain`. If the order is still open, use `xchplot2 market cancel ID`. The provider can settle accepted work and return the balance. If unreachable, check the refund time. |
+| The buyer can't confirm a saved reservation | Wait for the original provider to reconnect, then resume. The buyer rechecks the reservation before repeating payment instructions or showing a CAT address after the TXCH allowance. If you already sent funds, check `xchplot2 market status ID --chain` first. |
+| The provider settled while you were offline | Run `xchplot2 market resume ID`. If the confirmed payout matches the accepted work, the buyer can recover a missing acknowledgment even after a partial prepaid order closes. The original temporary drive isn't needed for this check. |
+| You paid while the buyer was paused and want to stop | Run `xchplot2 market cancel ID`. A provider using automatic settlement may wait for its node to confirm the deposit before stopping. Check the return with `xchplot2 market status ID --chain`. |
+| The farm paused | Check `xchplot2 market status ID --chain`. If the order is still open, resume the same `fill`, then run `xchplot2 market resume ID`. A pending delivery can only serve its original group and member. |
+| The farm finished or reassigned the member | Check `xchplot2 market status ID --chain`. If the order is still open, pause any active buyer and run `xchplot2 market cancel ID`. If the provider moved, add `--link -` and paste the new link. If unreachable, check the refund time. |
 | The provider moved | Choose **Continue with a new link** or use `resume ID --link -`. The original provider identity must match. |
 | The destination is missing | Reconnect the original drive at the same location, then resume. The buyer can recognize a renamed file in the original folder. |
 | One node is behind | Let it catch up. If the order pauses, check both nodes and resume. |
 | You see **Submitted** | Check `xchplot2 market status ID --chain` for **Settled**. Acceptance by one node doesn't guarantee confirmation. |
 | A payment stays **Pending** | Open the same payout, undo or refund to review a higher fee. You can decline and keep waiting. [Command-line options](../REFERENCE.md#network-fees) |
-| You sent only the allowance for a CAT | Resume the order for the separate CAT address. To stop, review **Undo** during confirmation or **Refund** after the deadline. |
+| You sent only the allowance for a CAT | Check that the same job is accepting work and its temporary folder is available. Resume the order for the separate CAT address. If the farm finished, check the order and review **Undo** during confirmation or **Refund** after the deadline. |
 | Fees rose above the allowance | Review the current quote and deadline. If time permits, try `--fee economy` or wait for fees to fall. Don't top up a funded address. |
 | You want to stop or get a refund | See [which action to choose](#changed-your-mind) or the [command reference](../REFERENCE.md#paid-compute). |
-| You sent an incorrect amount | Check `refund ID` for the matching deposit. A wrong amount of the agreed asset can be returned early. A wrong address or asset may be unrecoverable. |
+| You sent a prepaid deposit twice | Check both coins with `xchplot2 market status ID --chain`. To review a fresh duplicate, use `xchplot2 market undo ID --coin COIN_ID`. If you returned the original, check the second payment before retrying cancellation. After the undo window, review `refund ID` for the deadline. |
+| You sent an incorrect amount | Check `refund ID` for the matching deposit. A wrong amount of the agreed asset can be returned early. Once the return is confirmed, use `cancel ID` to release the reservation. A wrong address or asset may be unrecoverable. |
 
 Keep the same account and profile. Back up the private `xchplot2/market`
 folder under `$XDG_STATE_HOME` (default `~/.local/state`) or

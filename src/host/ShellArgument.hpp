@@ -74,7 +74,8 @@ inline std::string shell_path(std::filesystem::path const& path)
 
 inline std::string shell_program(std::string_view program = plot_runtime_options().program)
 {
-    if (program == "xchplot2" || program == "xchplot2.exe") return std::string(program);
+    if (program == "xchplot2" || program == "xchplot2.exe" ||
+        program == "xchplot2-cuda" || program == "xchplot2-cuda.exe") return std::string(program);
     namespace io = group_grow::file_io;
     try
     {

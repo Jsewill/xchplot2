@@ -42,10 +42,15 @@ fn asset_value(text: &str) -> Result<u64> {
     positive(text, 12)
 }
 
+pub(super) fn after_help(program: &str) -> String {
+    format!(
+        "Example: {program} market estimate --seconds-per-member 4 --watts 250 --kwh-price 0.15 --upload-mbps 100 --margin 20\n\
+         Use one currency for all costs and --asset-value. Test coins have no assumed price.\n\
+         A sample is optional and uses the same local plotting path as a paid order."
+    )
+}
+
 #[derive(Args, PartialEq)]
-#[command(
-    after_help = "Example: xchplot2 market estimate --seconds-per-member 4 --watts 250 --kwh-price 0.15 --upload-mbps 100 --margin 20\nUse one currency for all costs and --asset-value. Test coins have no assumed price.\nA sample is optional and uses the same local plotting path as a paid order."
-)]
 pub struct Estimate {
     /// Seconds to prepare one member, including assembly. No plotting.
     #[arg(long, value_parser=speed_or_time, value_name="SECONDS", conflicts_with="sample")]

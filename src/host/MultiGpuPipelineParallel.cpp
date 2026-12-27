@@ -7,6 +7,7 @@
 #include "gpu/SyclBackend.hpp"
 #include "gpu/SyclAllocation.hpp"
 #include "host/GpuBufferPool.hpp"   // host_pinned_reserve_check
+#include "host/GpuCleanup.hpp"
 #include "host/HostPinnedPool.hpp"
 #include "host/Cancel.hpp"
 #include "host/VramBudget.hpp"
@@ -152,12 +153,14 @@ namespace {
 // a host-staging copy at the boundary. Neither is needed if the
 // upstream allocator already passes the portable flag.
 struct BoundaryBuffers {
-    std::uint64_t* pinned_dst        = nullptr;
+    // T3 reads the separate T2 columns. Its final sort reuses T1
+    // metadata, and the slot stays live until the result is copied out.
     std::uint64_t* h_meta            = nullptr;
     std::uint64_t* h_t2_meta         = nullptr;
     std::uint32_t* h_t2_xbits        = nullptr;
     std::uint32_t* h_keys_merged     = nullptr;
     sycl::queue*   alloc_queue       = nullptr;
+    std::size_t    capacity          = 0;
     // When true, T2 metadata and xbits were allocated as device memory on the
     // *consumer* (stage 2) GPU via sycl::malloc_device, not as host
     // pinned. Stage 1's gather q.memcpy to these pointers becomes a
@@ -166,21 +169,24 @@ struct BoundaryBuffers {
     // handoff. Keys stay host-pinned for Tiny's CPU scan. The same sycl::free
     // path works for both allocation kinds.
     bool peer_copy_active = false;
-};
 
-void free_boundary(BoundaryBuffers& b)
-{
-    if (!b.alloc_queue) return;
-    if (b.pinned_dst)    sycl::free(b.pinned_dst,    *b.alloc_queue);
-    if (b.h_meta)        sycl::free(b.h_meta,        *b.alloc_queue);
-    if (b.h_t2_meta)     sycl::free(b.h_t2_meta,     *b.alloc_queue);
-    if (b.h_t2_xbits)    sycl::free(b.h_t2_xbits,    *b.alloc_queue);
-    if (b.h_keys_merged) sycl::free(b.h_keys_merged, *b.alloc_queue);
-    b.pinned_dst = nullptr;
-    b.h_meta = b.h_t2_meta = nullptr;
-    b.h_t2_xbits = nullptr;
-    b.h_keys_merged = nullptr;
-}
+    BoundaryBuffers() = default;
+    BoundaryBuffers(BoundaryBuffers const&) = delete;
+    BoundaryBuffers& operator=(BoundaryBuffers const&) = delete;
+
+    ~BoundaryBuffers()
+    {
+        auto release = [&](auto* ptr, bool on_device = false) {
+            if (ptr) release_gpu_memory("pipeline boundary", capacity * sizeof(*ptr),
+                on_device ? &GpuCleanupCharges::device : &GpuCleanupCharges::host,
+                [&] { sycl::free(ptr, *alloc_queue); });
+        };
+        release(h_meta);
+        release(h_t2_meta, peer_copy_active);
+        release(h_t2_xbits, peer_copy_active);
+        release(h_keys_merged);
+    }
+};
 
 // Live free memory already reflects resident peer buffers. An explicit cap
 // bounds the whole worker and must account for those buffers independently.
@@ -232,7 +238,7 @@ PipelineDeviceAssignment select_pipeline_devices(
         [&](auto tier) { return tier == tiers.front(); })))
         return select_pipeline_devices(device_ids); // all stages have the same admission requirements
 
-    int const section_bits = k < 28 ? 2 : k - 26;
+    constexpr int section_bits = plot_format::section_bits;
     auto const peer = peer_copy ? peer_boundary_bytes(match_phase_capacity(k, section_bits), depth) : 0;
     struct Budget { uint64_t free, tiny, minimal; };
     std::map<int, Budget> budgets;
@@ -282,7 +288,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
             "run_pipeline_parallel_split: device ids must be non-negative");
     }
 
-    int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     auto const cap = match_phase_capacity(cfg.k, num_section_bits);
 
     // Allocate the boundary buffers.
@@ -301,11 +307,11 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
     // that bloats stage 1's wall in pipelined batch.
     bool const peer_copy = pos2gpu::plot_runtime_options().pipeline_peer_copy;
     BoundaryBuffers buf;
+    buf.capacity = cap;
     buf.peer_copy_active = peer_copy;
     {
         // When peer-copy is on, allocate everything via stage 2's queue
-        // — host-pinned is portable across devices, so pinned_dst,
-        // h_meta and h_keys_merged still work for host-side use. T2 metadata
+        // — h_meta and h_keys_merged stay host-pinned. T2 metadata
         // and xbits become device memory on stage 2 (cross-device D2D
         // via AdaptiveCpp's peer-copy routing).
         int const alloc_dev = peer_copy ? device_second : device_first;
@@ -320,20 +326,11 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
             check_peer_buffer_budget(peer_boundary_bytes(cap, 1), required);
         }
 
-        // pinned_dst, h_meta and h_keys_merged stay host-pinned regardless:
-        // the host consumes the fragments, T1 merge and Tiny T3 key scan.
-        // Charge the whole boundary set at once. Checking each allocation in
-        // turn would let the first four land and fail only on the fifth, with
-        // ~8 GiB at k=28 already committed and nothing to do but unwind.
+        // Reserve the full host portion before pinning any of the columns.
         host_pinned_reserve_check(
-            cap * (2 * sizeof(std::uint64_t) + sizeof(std::uint32_t)
-                   + (peer_copy ? 0
-                                : sizeof(std::uint64_t)
-                                      + sizeof(std::uint32_t))),
+            cap * (sizeof(std::uint64_t) + sizeof(std::uint32_t)) * (peer_copy ? 1 : 2),
             "pipeline-parallel stage boundary");
 
-        buf.pinned_dst = static_cast<std::uint64_t*>(
-            sycl_backend::malloc_host(cap * sizeof(std::uint64_t), q));
         buf.h_meta     = static_cast<std::uint64_t*>(
             sycl_backend::malloc_host(cap * sizeof(std::uint64_t), q));
         buf.h_keys_merged = static_cast<std::uint32_t*>(
@@ -350,10 +347,8 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
             buf.h_t2_xbits    = static_cast<std::uint32_t*>(
                 sycl_backend::malloc_host(cap * sizeof(std::uint32_t), q));
         }
-        if (!buf.pinned_dst || !buf.h_meta || !buf.h_t2_meta ||
-            !buf.h_t2_xbits || !buf.h_keys_merged)
+        if (!buf.h_meta || !buf.h_t2_meta || !buf.h_t2_xbits || !buf.h_keys_merged)
         {
-            free_boundary(buf);
             throw std::runtime_error(
                 peer_copy
                 ? "run_pipeline_parallel_split: boundary device alloc failed"
@@ -382,7 +377,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
                 scratch.h_keys_merged      = buf.h_keys_merged;
                 scratch.stop_after_t2_sort = true;
                 auto r = run_gpu_pipeline_streaming(
-                    cfg, buf.pinned_dst, cap, scratch);
+                    cfg, scratch.shared_output(), cap, scratch);
                 t1_count_out = r.t1_count;
                 t2_count_out = r.t2_count;
             } catch (...) {
@@ -391,10 +386,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
         });
         t.join();
     }
-    if (first_exc) {
-        free_boundary(buf);
-        std::rethrow_exception(first_exc);
-    }
+    if (first_exc) std::rethrow_exception(first_exc);
 
     // Second half on device_second. The host-pinned boundary buffers
     // are accessible from any CUDA context in the process, so the
@@ -415,7 +407,7 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
                 scratch.t1_count_in       = t1_count_out;
                 scratch.t2_count_in       = t2_count_out;
                 auto r = run_gpu_pipeline_streaming(
-                    cfg, buf.pinned_dst, cap, scratch);
+                    cfg, scratch.shared_output(), cap, scratch);
                 auto frags = r.fragments();
                 result.fragments_storage.assign(frags.begin(), frags.end());
                 result.t1_count = r.t1_count;
@@ -427,12 +419,8 @@ PipelineParallelSplitResult run_pipeline_parallel_split(
         });
         t.join();
     }
-    if (second_exc) {
-        free_boundary(buf);
-        std::rethrow_exception(second_exc);
-    }
+    if (second_exc) std::rethrow_exception(second_exc);
 
-    free_boundary(buf);
     return result;
 }
 
@@ -456,7 +444,7 @@ public:
     {
         std::lock_guard<std::mutex> lk(m_);
         closed_ = true;
-        if (discard) q_ = {};
+        if (discard) while (!q_.empty()) q_.pop();
         cv_.notify_all();
     }
     // Returns -1 when channel is closed and empty.
@@ -489,9 +477,11 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     PipelineReadyCallback                 on_ready,
     std::vector<PipelineStageStats>*      stage_stats,
     std::function<void(int, std::exception const&)> on_plot_error,
-    std::function<bool()>                 stop_claiming)
+    std::function<bool()>                 stop_claiming,
+    std::function<void()>                 on_plot_start)
 try
 {
+    if (stage_stats) stage_stats->clear();
     if (cfgs.empty()) return {};
     if (depth < 1) depth = 1;
     if (depth > static_cast<int>(cfgs.size())) {
@@ -528,7 +518,7 @@ try
         max_strength = std::max(max_strength, c.strength);
     }
 
-    int const num_section_bits = (k0 < 28) ? 2 : (k0 - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     auto const cap = match_phase_capacity(k0, num_section_bits);
 
     // Per-stage role (which streaming-pipeline phase boundary to use).
@@ -581,10 +571,6 @@ try
     bind_current_device(roles[alloc_stage].device_id);
     sycl::queue& alloc_q = sycl_backend::queue();
     std::vector<BoundaryBuffers> bufs(depth);
-    struct BoundaryGuard {
-        std::vector<BoundaryBuffers>& buffers;
-        ~BoundaryGuard() { for (auto& b : buffers) free_boundary(b); }
-    } boundary_guard{bufs};
     uint64_t const peer_bytes = peer_copy ? peer_boundary_bytes(cap, depth) : 0;
     if (peer_copy) {
         auto const tiny = streaming_tiny_peak_bytes(k0, max_strength), minimal = streaming_minimal_peak_bytes(k0, max_strength);
@@ -592,7 +578,7 @@ try
             tiers.back() == PipelineStageTier::Tiny ? tiny : minimal;
         check_peer_buffer_budget(peer_bytes, peak);
     }
-    // pinned_dst, h_meta and h_keys_merged are always host-pinned: Tiny
+    // h_meta and h_keys_merged are always host-pinned: Tiny
     // scans the sorted T2 keys on the CPU. With peer_copy, T2 metadata and
     // xbits use consumer-device memory and cross-device D2D copies.
     // Charge each allocation to host RAM or VRAM according to its location.
@@ -619,8 +605,8 @@ try
     };
     for (auto& buf : bufs) {
         buf.alloc_queue = &alloc_q;
+        buf.capacity = cap;
         buf.peer_copy_active = peer_copy;
-        buf.pinned_dst = static_cast<uint64_t*>(allocate(cap * sizeof(uint64_t), false, "stage pinned output"));
         buf.h_meta = static_cast<uint64_t*>(allocate(cap * sizeof(uint64_t), false, "stage pinned metadata"));
         buf.h_t2_meta = static_cast<uint64_t*>(allocate(cap * sizeof(uint64_t), peer_copy, "stage boundary metadata"));
         buf.h_t2_xbits = static_cast<uint32_t*>(allocate(cap * sizeof(uint32_t), peer_copy, "stage boundary xbits"));
@@ -659,6 +645,9 @@ try
     std::atomic<int> ready_count{0};
 
     using clock = std::chrono::steady_clock;
+    // Every successful receive follows the initial slot sends, which
+    // publish this timestamp to the other stage threads.
+    clock::time_point ready_at;
     auto since = [](clock::time_point t0) {
         return std::chrono::duration<double>(clock::now() - t0).count();
     };
@@ -694,8 +683,10 @@ try
                 // Device + pool are up on THIS stage. When the last stage gets
                 // here the rig is warm; tell the caller so it can stamp its
                 // measurement epoch after setup rather than before it.
+                st.tier = roles[s].tier;
                 if (ready_count.fetch_add(1, std::memory_order_acq_rel) == N - 1) {
                     if (on_ready) on_ready();
+                    ready_at = clock::now();
                     // No row may start until every stage admits the shape.
                     for (int i = 0; i < depth; ++i) channels[0]->send(i);
                 }
@@ -705,23 +696,21 @@ try
                 std::size_t plot_idx = 0;
 
                 for (;;) {
-                    // Starved: nothing upstream has handed us. On the first
-                    // stage this is the free-slot channel, so it means the
-                    // pipeline is full — which is backpressure, not starvation.
-                    // Reported as starved either way; the first stage's number
-                    // is read as "how long I waited for a slot to free up".
                     auto const t_recv = clock::now();
                     int const slot = channels[s]->recv();
-                    st.starved_seconds += since(t_recv);
                     if (slot < 0) break;
 
                     int cfg_idx;
                     if (is_first) {
                         if (plot_idx >= cfgs.size() || (stop_claiming && stop_claiming())) break;
                         cfg_idx = static_cast<int>(plot_idx++);
+                        if (on_plot_start) on_plot_start();
                     } else {
                         cfg_idx = slot_state[slot].cfg_idx;
                     }
+                    // Ignore setup and the final receive that only observes
+                    // shutdown. A successful slot always has a ready time.
+                    st.wait_seconds += since(std::max(ready_at, t_recv));
 
                     StreamingPinnedScratch sc{};
                     sc.tiny_mode          = (roles[s].tier == PipelineStageTier::Tiny);
@@ -740,14 +729,17 @@ try
                     sc.t2_count_in        = slot_state[slot].t2_count;
                     sc.pool               = &stage_pool;
 
-                    // Busy: this stage's own GPU work. The bottleneck stage is
-                    // the one whose busy time approaches the whole run's wall.
                     auto const t_busy = clock::now();
                     GpuPipelineResult r;
                     try {
-                        r = run_gpu_pipeline_streaming(cfgs[cfg_idx], bufs[slot].pinned_dst, cap, sc);
+                        r = run_gpu_pipeline_streaming(cfgs[cfg_idx], sc.shared_output(), cap, sc);
                     } catch (std::exception const& e) {
                         if (!on_plot_error || async_error_count() || is_gpu_device_loss(e.what())) throw;
+                        // A later transfer can throw while an earlier one
+                        // still owns this slot. Drain before returning it.
+                        sycl_backend::finish_queue(sycl_backend::queue());
+                        check_gpu_output("failed pipeline stage");
+                        st.busy_seconds += since(t_busy);
                         on_plot_error(cfg_idx, e);
                         channels[0]->send(slot);
                         continue;
@@ -764,32 +756,19 @@ try
                         // (start_at_*) and writes new counts otherwise.
                         slot_state[slot].t1_count = r.t1_count;
                         slot_state[slot].t2_count = r.t2_count;
-                        // Blocked: downstream has no free slot, so it is slower
-                        // than we are and we are waiting on it. A large number
-                        // here means the bottleneck is BELOW this stage.
-                        auto const t_send = clock::now();
                         channels[s + 1]->send(slot);
-                        st.blocked_seconds += since(t_send);
                     } else {
                         // Final stage: capture fragments + recycle slot.
+                        auto const t_handoff = clock::now();
                         auto frags = r.fragments();
                         results[cfg_idx].fragments_storage.assign(
                             frags.begin(), frags.end());
                         results[cfg_idx].t1_count = r.t1_count;
                         results[cfg_idx].t2_count = r.t2_count;
                         results[cfg_idx].t3_count = r.t3_count;
-                        // Phase 2.1f: signal completion so the caller's
-                        // writer thread (if any) can overlap FSE+disk
-                        // with subsequent plots' GPU work. Move the
-                        // result into the callback to avoid a ~240 MB
-                        // fragments copy at k=28 — the orchestrator's
-                        // returned results[cfg_idx] is left hollow,
-                        // which is documented contract for callers
-                        // that wire a callback.
-                        if (on_plot_complete) {
-                            on_plot_complete(cfg_idx,
-                                             std::move(results[cfg_idx]));
-                        }
+                        if (on_plot_complete)
+                            on_plot_complete(cfg_idx, std::move(results[cfg_idx]));
+                        st.handoff_seconds += since(t_handoff);
                         channels[0]->send(slot);
                     }
                 }

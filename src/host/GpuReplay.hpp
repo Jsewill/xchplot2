@@ -50,6 +50,9 @@ struct Plan {
     Packing packing = Packing::whole;
     unsigned width = bands; // Contiguous output bands retained at a time.
     unsigned cached = 1;
+    // Permanent T2 bins that can complete another source when combined
+    // with the space still free in unfinished output bands.
+    unsigned extra_bins = 0;
     WindowInputs inputs = WindowInputs::device;
     bool wide_probes = false; // Join adjacent right inputs for T2 and T3 in a sliced layout.
     unsigned device_bins = 0; // Complete bins of T2 right sources held on the device.
@@ -106,6 +109,7 @@ struct Plan {
         // memory. Distinguish the resulting work and transfer counts.
         if (windowed())
             return "tiny-replay-window-" + std::to_string(width) + "x" + std::to_string(cached) +
+                   (extra_bins ? "-extra" + std::to_string(extra_bins) : "") +
                    (host_planes() ? "-staged" : host_left() ? "-host-left" : device_right_band() ? "-gpu-t1" : "") +
                    (prefix_only ? "-prefix" : "") +
                    (device_bins ? "-gpu-bins" + std::to_string(device_bins) : "");

@@ -40,6 +40,9 @@
 
 namespace pos2gpu {
 
+static_assert(plot_format::current == plot_format::pos2_1_0,
+    "Assign distinct manifest format names before writing a new plot layout");
+
 void validate_batch_output_name(std::string const& name)
 {
     if (name.empty() || name == "." || name == ".." ||
@@ -939,6 +942,7 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
     std::string line;
     std::optional<std::string> owner, collection_rows;
     size_t line_no = 0;
+    auto location = [&] { return path + ": manifest line " + std::to_string(line_no) + ": "; };
     while (std::getline(in, line)) {
         check_plot_cancelled();
         ++line_no;
@@ -971,33 +975,32 @@ static std::vector<BatchEntry> read_manifest(std::istream& in, std::string const
         if (!(is >> e.k >> e.strength >> e.plot_index >> e.collection
                  >> format_s >> group_id_s >> std::quoted(memo_s)
                  >> std::quoted(e.out_dir) >> std::quoted(e.out_name))) {
-            throw std::runtime_error("manifest line " + std::to_string(line_no) +
-                                     ": expected 9 whitespace-separated fields "
+            throw std::runtime_error(location() + "expected 9 whitespace-separated fields "
                                      "(k strength plot_index collection format "
                                      "group_id_hex memo_hex out_dir out_name)");
         }
-        if (format_s != "gplot-v2" && format_s != "raw-v2" && format_s != "gplot-v2-grouped")
-            throw std::invalid_argument("manifest line " + std::to_string(line_no) +
-                ": expected gplot-v2, raw-v2 or gplot-v2-grouped; legacy PoS2 manifests cannot be resumed");
-        e.raw = format_s == "raw-v2";
-        e.grouped = format_s == "gplot-v2-grouped";
+        if (format_s != plot_format::single_member && format_s != plot_format::raw_member && format_s != plot_format::grouped)
+            throw std::invalid_argument(location() + "expected " + std::string(plot_format::single_member) +
+                ", " + std::string(plot_format::raw_member) +
+                " or " + std::string(plot_format::grouped) + " for " + std::string(plot_format::current) +
+                ". Use a plotter supporting the original manifest format to resume.");
+        e.raw = format_s == plot_format::raw_member;
+        e.grouped = format_s == plot_format::grouped;
         if (e.grouped && !(is >> e.group_members))
-            throw std::invalid_argument("manifest line " + std::to_string(line_no) + ": grouped output requires a member count");
+            throw std::invalid_argument(location() + "grouped output requires a member count");
         is >> std::ws;
         if (is.peek() != std::char_traits<char>::eof() && is.peek() != '#')
-            throw std::invalid_argument("manifest line " + std::to_string(line_no) + ": trailing fields");
+            throw std::invalid_argument(location() + "trailing fields");
         if (!parse_hex_array32(group_id_s, e.group_id)) {
-            throw std::runtime_error("manifest line " + std::to_string(line_no) +
-                                     ": group_id must be 64 hex chars");
+            throw std::runtime_error(location() + "group_id must be 64 hex chars");
         }
         if (!parse_hex(memo_s, e.memo) || e.memo.size() > 255) {
-            throw std::runtime_error("manifest line " + std::to_string(line_no) +
-                                     ": memo invalid hex or > 255 bytes");
+            throw std::runtime_error(location() + "memo invalid hex or > 255 bytes");
         }
         e.plot_id = plot_id_for_group(e.group_id, uint16_t(e.plot_index), uint8_t(e.collection));
         try { validate_batch_entry(e); }
         catch (std::exception const& ex) {
-            throw std::invalid_argument("manifest line " + std::to_string(line_no) + ": " + ex.what());
+            throw std::invalid_argument(location() + ex.what());
         }
         out.push_back(std::move(e));
     }
@@ -1166,7 +1169,8 @@ void write_manifest(std::string const& path, std::vector<BatchEntry> const& entr
             e.out_name.find_first_of("\r\n") != std::string::npos)
             throw std::invalid_argument("manifest paths cannot contain line breaks");
         data << e.k << ' ' << e.strength << ' ' << e.plot_index << ' ' << e.collection
-             << ' ' << (e.raw ? "raw-v2" : e.grouped ? "gplot-v2-grouped" : "gplot-v2") << ' ' << hex(e.group_id)
+             << ' ' << (e.raw ? plot_format::raw_member : e.grouped ? plot_format::grouped : plot_format::single_member)
+             << ' ' << hex(e.group_id)
              << ' ' << std::quoted(hex(e.memo))
              << ' ' << std::quoted(e.out_dir) << ' ' << std::quoted(e.out_name);
         if (e.grouped) data << ' ' << e.group_members;

@@ -183,10 +183,17 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
             ". Card likely too small for this k via the streaming "
             "pipeline; try a smaller k or a card with more VRAM.");
     }
+    try { s.sizes.emplace(p, bytes); }
+    catch (...) {
+        // A workspace slice is still owned by the enclosing allocation.
+        if (!s.workspace)
+            release_gpu_memory("streaming device allocation", bytes, &GpuCleanupCharges::device,
+                [&] { sycl::free(p, sycl_backend::queue()); }, true);
+        throw;
+    }
     out = static_cast<T*>(p);
     s.live += bytes;
     if (s.live > s.peak) s.peak = s.live;
-    s.sizes[p] = bytes;
     if (s.verbose) {
         std::fprintf(stderr,
             "[stream %-8s] +%7.2f MB  %-20s  live=%8.2f  peak=%8.2f\n",
@@ -195,26 +202,36 @@ inline void s_malloc(StreamingStats& s, T*& out, size_t bytes, char const* reaso
     }
 }
 
-// Pinned-host allocation with leak tracking (see StreamingStats::
-// host_ptrs). Throws on allocation failure. Only OWNED per-plot buffers
-// go through this — caller-provided scratch and HostPinnedPool slots
-// are managed by their owners.
+// Only per-plot allocations belong to StreamingStats. Caller-owned scratch
+// uses the same guard but is released by its caller after a successful return.
+void* allocate_streaming_host(size_t bytes, char const* what, sycl::queue& q, StreamingStats* owner = nullptr)
+{
+    host_pinned_reserve_check(bytes, what);
+    size_t const padded = bytes + 2 * host_guard_pad();
+    void* base = sycl_backend::malloc_host(padded, q);
+    if (!base) return nullptr;
+    void* user = nullptr;
+    try {
+        user = host_guard_arm(base, bytes, what);
+        if (owner) owner->host_ptrs.emplace(user, padded);
+    } catch (...) {
+        release_gpu_memory("streaming pinned allocation", padded, &GpuCleanupCharges::host, [&] {
+            if (user) host_guard_disarm(user, what);
+            sycl::free(base, q);
+        }, true);
+        throw;
+    }
+    return user;
+}
+
 inline void* s_malloc_host_raw(StreamingStats& s, size_t bytes,
                                char const* what, sycl::queue& q)
 {
-    host_pinned_reserve_check(bytes, what);
-    // --host-guard: over-allocate and paint redzones either side, so
-    // a kernel writing past this buffer is caught here instead of silently
-    // damaging whichever allocation follows it. Off by default and then
-    // pad is 0, i.e. byte-for-byte the original request. See HostGuard.hpp.
-    size_t const pad = pos2gpu::host_guard_pad();
-    void* p = sycl_backend::malloc_host(bytes + 2 * pad, q);
+    void* p = allocate_streaming_host(bytes, what, q, &s);
     if (!p) {
         throw std::runtime_error(
             std::string("sycl::malloc_host(") + what + ") failed");
     }
-    p = pos2gpu::host_guard_arm(p, bytes, what);
-    s.host_ptrs.emplace(p, bytes + 2 * pad);
     return p;
 }
 
@@ -381,7 +398,7 @@ GpuMatchPlan gpu_match_plan(int k, int strength, uint64_t capacity, std::string_
 {
     auto& q = sycl_backend::queue();
     auto const device = q.get_device();
-    auto const buckets = uint64_t{1} << ((k < 28 ? 2 : k - 26) + strength);
+    auto const buckets = uint64_t{1} << (plot_format::section_bits + strength);
     GpuMatchPlan plan;
     bool const full_columns = k == 28 && (tier == "pool" || tier == "plain" || tier == "compact");
     plan.direct_sort = full_columns && supports_direct_match_sort(device);
@@ -524,21 +541,22 @@ void drain_fragment_sink(sycl::queue& q, uint64_t const* source, uint64_t count,
     }, [&] { sycl_backend::finish_queue(q); });
 }
 
-// The next tile uploads to disjoint buffers while the last download
-// drains. Join both before reusing an output, including on a failed
-// submission. Spill windows and backends with their own copy policy
-// retain the individual event waits.
-struct TileTransfers {
+// A later submission can fail while earlier copies still own a buffer.
+// Drain before freeing or recycling it on unwind. Only overlapping tile
+// transfers need the explicit join on the successful path.
+struct PendingTransfers {
     sycl::queue& q;
-    bool overlap;
+    bool overlap = false;
     int exceptions = std::uncaught_exceptions();
 
     void finish() const {
         if (overlap) sycl_backend::finish_queue(q);
     }
-    ~TileTransfers() {
+    ~PendingTransfers() {
         if (std::uncaught_exceptions() > exceptions) {
-            try { q.wait(); } catch (...) {}
+            try { sycl_backend::finish_queue(q); }
+            catch (std::exception const& e) { record_async_error(e.what()); }
+            catch (...) { record_async_error("GPU queue failed while draining pending transfers"); }
         }
     }
 };
@@ -965,6 +983,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     sycl::queue& q = sycl_backend::queue();
     // Bound optional match scratch separately from the pool allocation.
     ActiveGpuOutput active(sycl_backend::backend_name(q.get_device().get_backend()));
+    PendingTransfers const pending{q};
     sycl_backend::set_twophase_budget(q, cfg.twophase_budget_bytes);
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     validate_plot_parameters(cfg.k, cfg.strength);
@@ -1323,7 +1342,7 @@ size_t standalone_writer_window(int k, StreamingTier tier)
     // A one-shot result must outlive the sort buffers. Append each shared
     // tile directly to its final vector instead of staging a full pinned
     // copy too. Keep a bounded transfer window for unmapped allocations.
-    auto const cap = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    auto const cap = match_phase_capacity(k);
     return std::min<size_t>(GpuFragmentSink::window_bytes, cap * sizeof(uint64_t));
 }
 
@@ -1467,7 +1486,7 @@ static std::vector<uint64_t> prepare_host_match_offsets(uint32_t const* keys, ui
     std::vector<uint64_t> coarse(buckets + 1);
     for (uint32_t bucket = 0; bucket <= buckets; ++bucket) coarse[bucket] = fine[uint64_t(bucket) << fine_bits];
     auto* device = static_cast<uint64_t*>(device_storage);
-    TileTransfers transfers{q, true};
+    PendingTransfers transfers{q, true};
     q.memcpy(device, coarse.data(), coarse.size() * sizeof(uint64_t));
     q.memcpy(device + coarse.size(), fine.data(), fine.size() * sizeof(uint64_t));
     q.memset(counter, 0, sizeof(uint64_t));
@@ -1585,7 +1604,7 @@ GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg,
 
 void GpuWriterWindow::reserve_slot(std::vector<uint64_t>& slot, int k)
 {
-    size_t const capacity = match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    size_t const capacity = match_phase_capacity(k);
     if (slot.capacity() < capacity) {
         host_allocation_reserve_check(capacity * sizeof(uint64_t), "GPU writer slot", "pageable");
         slot.reserve(capacity);
@@ -1613,15 +1632,18 @@ GpuPipelineResult GpuWriterWindow::generate_pooled(GpuPipelineConfig const& cfg,
                   &q, scope = capture_async_errors()](sycl_backend::QueuePtr copy) -> std::span<uint64_t const> {
         ScopedAsyncErrors bind(scope);
         auto& queue = copy ? *copy : q;
-        if (slot) {
-            GpuFragmentSink sink{window, slot, [](void* context, std::span<uint64_t const> tile, uint64_t) {
-                append_writer_tile(*static_cast<std::vector<uint64_t>*>(context), tile);
-            }};
-            drain_fragment_sink(queue, source, count, false, sink);
-        } else if (count) {
-            queue.memcpy(destination, source, count * sizeof(uint64_t));
+        {
+            PendingTransfers const pending{queue};
+            if (slot) {
+                GpuFragmentSink sink{window, slot, [](void* context, std::span<uint64_t const> tile, uint64_t) {
+                    append_writer_tile(*static_cast<std::vector<uint64_t>*>(context), tile);
+                }};
+                drain_fragment_sink(queue, source, count, false, sink);
+            } else if (count) {
+                queue.memcpy(destination, source, count * sizeof(uint64_t));
+            }
+            sycl_backend::finish_queue(queue);
         }
-        sycl_backend::finish_queue(queue);
         // A transient queue can also report an error on destruction.
         copy.reset();
         check_gpu_output("final fragment transfer to the writer");
@@ -1691,11 +1713,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     if (cfg.testnet) throw std::invalid_argument("PoS2 1.0 removes testnet-specific plots");
     validate_plot_parameters(cfg.k, cfg.strength);
 
-    int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     uint64_t const total_xs = 1ULL << cfg.k;
-    uint64_t const cap =
-        max_pairs_per_section(cfg.k, num_section_bits) *
-        (1ULL << num_section_bits);
+    uint64_t const cap = match_phase_capacity(cfg.k, num_section_bits);
 
     constexpr int kThreads = 256;
     auto blocks = [&](uint64_t n) {
@@ -1703,6 +1723,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     };
 
     StreamingStats stats;
+    PendingTransfers const pending{q};
     stats.cap = pos2gpu::plot_runtime_options().max_vram;
     stats.verbose = pos2gpu::plot_runtime_options().gpu_trace;
 
@@ -1788,7 +1809,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
         // A failed stage must still join the previous page's transfer
         // before the scratch or host tables can be released.
-        TileTransfers transfers{q, scratch.tiny_mode || buffers.writer.acquire};
+        PendingTransfers transfers{q, scratch.tiny_mode || buffers.writer.acquire};
         auto const rows = buffers.run(gpu, tier, cfg.strength, scratch.h_meta, keys, x);
         validate_t1_count(rows.first, cfg.k, q);
         sycl_backend::finish_queue(q);
@@ -2990,7 +3011,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                      bucket_sort_bytes, "d_t1_bucket_sort_scratch");
         }
 
-        TileTransfers const transfers{q, overlap_tiles && !t1_meta_spill};
+        PendingTransfers const transfers{q, overlap_tiles && !t1_meta_spill};
         for (size_t b = 0; b < num_buckets; ++b) {
             uint32_t const bstart = h_bucket_starts[b];
             uint32_t const bsz    = h_bucket_starts[b + 1] - bstart;
@@ -3179,15 +3200,13 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         gather_to_host(h_t1_meta, d_t1_meta, d_t1_merged_vals, t1_count, t1_gather_N);
         s_free(stats, d_t1_meta);
         if (d_t1_merged_vals) s_free(stats, d_t1_merged_vals);
-        s_malloc(stats, d_t1_meta_sorted, cap * sizeof(uint64_t), "d_t1_meta_sorted");
-        copy_table(d_t1_meta_sorted, h_t1_meta, t1_count).wait();
+        // A split hands the sorted host buffer to the next device. Only
+        // re-upload it here when this device will also match T2.
+        if (!scratch.stop_after_t1_sort) {
+            s_malloc(stats, d_t1_meta_sorted, cap * sizeof(uint64_t), "d_t1_meta_sorted");
+            copy_table(d_t1_meta_sorted, h_t1_meta, t1_count).wait();
+        }
         phases.end(p_t1_sort);
-        // stop_after_t1_sort (Phase 2.2): keep h_t1_meta alive so the
-        // caller can read sorted T1 metadata. h_meta_owned is already
-        // false for the stop_after_t1_sort path (caller provides the
-        // buffer), so the free below is a no-op — but the unconditional
-        // h_t1_meta = nullptr would still disconnect it from the
-        // caller's pointer, hence the explicit guard.
         if (!scratch.stop_after_t1_sort) {
             if (h_meta_owned) s_free_host(stats, h_t1_meta, q);
             h_t1_meta = nullptr;
@@ -3222,11 +3241,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
     }
     }  // end of Xs+T1 if-skip (when start_at_t2_match is set, skip to here)
 
-    // Phase 2.2 split first-half cut: when stop_after_t1_sort is set,
-    // return immediately. Sorted T1 metadata + match_info are in the
-    // caller-provided h_meta and h_keys_merged on host pinned;
-    // result.t1_count is set. Only tiny tier is supported by this
-    // initial cut.
+    // The next stage consumes the caller's sorted h_meta and h_keys_merged.
     if (scratch.stop_after_t1_sort) {
         if (scratch.gather_tile_count <= 1) {
             throw std::runtime_error(
@@ -3246,6 +3261,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
         }
         sycl_backend::finish_queue(q);
         check_gpu_output(stats.phase);
+        phases.report();
         GpuPipelineResult result;
         result.t1_count = t1_count;
         result.t2_count = 0;
@@ -3807,7 +3823,7 @@ GpuPipelineResult run_gpu_pipeline_streaming_impl(
                      bucket_sort_bytes, "d_t2_bucket_sort_scratch");
         }
 
-        TileTransfers const transfers{q, overlap_tiles && !t2_meta_spill && !t2_xbits_spill};
+        PendingTransfers const transfers{q, overlap_tiles && !t2_meta_spill && !t2_xbits_spill};
         for (size_t b = 0; b < t2p_num_buckets; ++b) {
             uint32_t const bstart = h_bucket_starts[b];
             uint32_t const bsz    = h_bucket_starts[b + 1] - bstart;
@@ -4779,7 +4795,7 @@ t3_match_entry:
             h_frags = owned_frags;
         }
 
-        TileTransfers const transfers{q, overlap_tiles && !t3_spill && !merged_in_pageable_output && !frags_spill_file};
+        PendingTransfers const transfers{q, overlap_tiles && !t3_spill && !merged_in_pageable_output && !frags_spill_file};
         bool const direct_tiles = !transfers.overlap && !merged_in_pageable_output && !frags_spill_file &&
                                   unified_writer(q) && host_accessible(q, h_frags);
         int p_t3_sort = phases.begin("T3 sort");
@@ -4921,7 +4937,8 @@ t3_match_entry:
 void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& receive,
                       std::function<void()> const& check)
 {
-    if (cfg.k != 28 || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
+    if (!plot_format::k28_layout(cfg.k) || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
+    validate_plot_parameters(cfg.k, cfg.strength);
     auto& worker = sycl_backend::queue();
     auto const device = worker.get_device();
     ActiveGpuOutput active(sycl_backend::backend_name(device.get_backend()));
@@ -4954,9 +4971,12 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
         gpu.transfer = {window, &stats.sizes, nullptr};
     }
     auto const validate = [&](uint64_t n) { validate_t1_count(n, cfg.k, q); };
-    if (plan.windowed()) resident::replay::window::generate(gpu, buffers, receive, check, validate);
-    else resident::replay::generate(gpu, buffers, receive, check, validate);
-    sycl_backend::finish_queue(q);
+    {
+        PendingTransfers const pending{q};
+        if (plan.windowed()) resident::replay::window::generate(gpu, buffers, receive, check, validate);
+        else resident::replay::generate(gpu, buffers, receive, check, validate);
+        sycl_backend::finish_queue(q);
+    }
     ordered.reset(); // Queue destruction can deliver asynchronous errors.
     check_gpu_output("k28 replay");
     phases.report();
@@ -4964,32 +4984,16 @@ void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& re
 
 uint64_t* streaming_alloc_pinned_uint64(size_t count)
 {
-    // Throws rather than returning null: the callers treat null as "allocation
-    // failed, fall back", but a host that is out of RAM has nothing to fall
-    // back TO — every lower tier wants more host memory, not less. Failing
-    // here with the reason beats failing later without one.
-    size_t const bytes = count * sizeof(uint64_t);
-    host_pinned_reserve_check(bytes, "streaming pinned u64");
-    // See s_malloc_host_raw for the redzone rationale. These are the D2H
-    // drain slots and the caller-provided scratch tables — the buffers
-    // device kernels write into through a cursor, so the ones most worth
-    // guarding.
-    void* p = sycl_backend::malloc_host(bytes + 2 * pos2gpu::host_guard_pad(),
-                                        sycl_backend::queue());
-    if (!p) return nullptr;
+    // The host RAM reserve check throws. A driver refusal can still
+    // return null for callers that support a fallback.
     return static_cast<uint64_t*>(
-        pos2gpu::host_guard_arm(p, bytes, "streaming pinned u64"));
+        allocate_streaming_host(count * sizeof(uint64_t), "streaming pinned u64", sycl_backend::queue()));
 }
 
 uint32_t* streaming_alloc_pinned_uint32(size_t count)
 {
-    size_t const bytes = count * sizeof(uint32_t);
-    host_pinned_reserve_check(bytes, "streaming pinned u32");
-    void* p = sycl_backend::malloc_host(bytes + 2 * pos2gpu::host_guard_pad(),
-                                        sycl_backend::queue());
-    if (!p) return nullptr;  // nullptr on failure
     return static_cast<uint32_t*>(
-        pos2gpu::host_guard_arm(p, bytes, "streaming pinned u32"));
+        allocate_streaming_host(count * sizeof(uint32_t), "streaming pinned u32", sycl_backend::queue()));
 }
 
 uint64_t twophase_bytes_held()

@@ -5,7 +5,7 @@
 use super::{
     plot::Published,
     store::{self, Store},
-    terms::{now, Member, Order},
+    terms::{now, original_format, Member, Order, PLOT_FORMAT},
     ContextHost,
 };
 use anyhow::{ensure, Context, Result};
@@ -19,11 +19,36 @@ use tempfile::{Builder, TempDir};
 #[derive(Serialize, Deserialize)]
 struct Offer {
     order: Bytes32,
+    #[serde(default = "original_format")]
+    plot_format: String,
     k: u8,
     strength: u8,
     expires: u64,
     pending: Option<Member>,
     accepted: Vec<Member>,
+}
+
+impl Offer {
+    fn can_supply(&self, k: u8, strength: u8, first: Member, count: u16) -> bool {
+        if self.plot_format != PLOT_FORMAT
+            || self.k != k
+            || self.strength != strength
+            || self.expires <= now()
+        {
+            return false;
+        }
+        let includes = |m: &Member| {
+            m.group == first.group
+                && m.collection == first.collection
+                && m.index >= first.index
+                && m.index - first.index < count
+        };
+        if let Some(assigned) = &self.pending {
+            return includes(assigned) && !self.accepted.contains(assigned);
+        }
+        // Each receipt in an order covers one distinct member.
+        self.accepted.iter().filter(|m| includes(m)).count() < usize::from(count)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,16 +159,22 @@ pub(super) struct Slot {
     dir: TempDir,
 }
 
-// A live farm owner may be another build or running with compute off. Confirm
-// the actual receiver before displaying a deposit address or posting work.
-pub(super) fn active(ctx: &ContextHost, job: Bytes32, pid: u64) -> Result<PathBuf> {
+pub(super) fn receiver_active(root: &Path) -> Result<bool> {
+    match held(&root.join("active")) {
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        other => other,
+    }
+}
+
+pub(super) fn receiver(ctx: &ContextHost, job: Bytes32, pid: u64) -> Result<Option<PathBuf>> {
     let name = CString::new(format!("fill-{}-{pid}", hex::encode(job)))?;
     let root = Store::directory(ctx.host.host_path, &name, false)?;
-    ensure!(
-        root.is_absolute() && held(&root.join("active")).unwrap_or(false),
-        "This fill is not accepting hired workers. Use the same account and version on the fill machine, enable compute and wait for generation to start."
-    );
-    Ok(root)
+    Ok((root.is_absolute() && receiver_active(&root)?).then_some(root))
 }
 
 impl Slot {
@@ -152,11 +183,13 @@ impl Slot {
         order: &Order,
         pending: Option<Member>,
         accepted: Vec<Member>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        order.offer().check_format()?;
         Self::post(
             root,
             Offer {
                 order: order.id()?,
+                plot_format: order.offer().plot_format.clone(),
                 k: order.offer().network.k(),
                 strength: order.offer().strength,
                 expires: order.deliver_by,
@@ -166,16 +199,22 @@ impl Slot {
         )
     }
 
-    fn post(root: &Path, offer: Offer) -> Result<Self> {
-        let dir = Builder::new().prefix("slot-").tempdir_in(root)?;
+    fn post(root: &Path, offer: Offer) -> Result<Option<Self>> {
+        // The fill may have released the receiver since we checked its lock.
+        // Return to owner discovery without recreating the controller's root.
+        let dir = match Builder::new().prefix("slot-").tempdir_in(root) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let worker = File::create_new(dir.path().join("worker"))?;
         worker.try_lock()?;
         File::create_new(dir.path().join("controller"))?;
         store::save(&dir.path().join("offer"), &offer, false)?;
-        Ok(Self {
+        Ok(Some(Self {
             _worker: worker,
             dir,
-        })
+        }))
     }
 
     fn connected(&self) -> Result<()> {
@@ -192,23 +231,6 @@ impl Slot {
             self.connected()?;
         }
         Ok(member)
-    }
-
-    pub fn farm_active(&self) -> Result<bool> {
-        let root = self
-            .dir
-            .path()
-            .parent()
-            .context("Missing fill worker directory")?;
-        match held(&root.join("active")) {
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                Ok(false)
-            }
-            other => other,
-        }
     }
 
     pub fn pending(&self, pid: u64, verified: Published) -> Result<Pending> {
@@ -293,14 +315,7 @@ impl Claim {
             "Slot closed"
         );
         let offer = store::read::<Offer>(&dir.join("offer"))?.context("No available worker")?;
-        ensure!(
-            offer.k == k
-                && offer.strength == strength
-                && offer.expires > now()
-                && offer.pending.is_none_or(|p| p == member)
-                && !offer.accepted.contains(&member),
-            "No matching work"
-        );
+        ensure!(offer.can_supply(k, strength, member, 1), "No matching work");
         store::save(&dir.join("request"), &member, false)?;
         Ok(Self {
             _controller: controller,
@@ -375,6 +390,23 @@ impl Controller {
             _active: active,
         })
     }
+
+    // A stale or incompatible slot must not interrupt ordinary generation.
+    // Claim::acquire checks again under the per-slot lock before requesting.
+    fn waiting(&self, k: u8, strength: u8, first: Member, count: u16) -> bool {
+        fs::read_dir(&self.root).is_ok_and(|mut entries| {
+            entries.any(|e| {
+                e.is_ok_and(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("slot-")
+                        && entry.file_type().is_ok_and(|t| t.is_dir())
+                        && !entry.path().join("request").exists()
+                        && held(&entry.path().join("worker")).unwrap_or(false)
+                        && matches!(store::read::<Offer>(&entry.path().join("offer")),
+                            Ok(Some(offer)) if offer.can_supply(k, strength, first, count))
+                })
+            })
+        })
+    }
 }
 
 // ABI used only by GroupMarket.hpp. One immutable controller per farm.
@@ -403,20 +435,23 @@ unsafe extern "C" fn xchplot2_market_close(ptr: *mut Controller) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn xchplot2_market_waiting(ptr: *const Controller) -> bool {
+unsafe extern "C" fn xchplot2_market_waiting(
+    ptr: *const Controller,
+    group: *const [u8; 32],
+    k: u8,
+    strength: u8,
+    collection: u8,
+    index: u16,
+    count: u16,
+) -> bool {
     std::panic::catch_unwind(|| {
-        // SAFETY: the controller outlives all calls from its generation tasks.
-        let root = &unsafe { &*ptr }.root;
-        fs::read_dir(root).is_ok_and(|mut entries| {
-            entries.any(|e| {
-                e.is_ok_and(|entry| {
-                    entry.file_name().to_string_lossy().starts_with("slot-")
-                        && entry.file_type().is_ok_and(|t| t.is_dir())
-                        && !entry.path().join("request").exists()
-                        && held(&entry.path().join("worker")).unwrap_or(false)
-                })
-            })
-        })
+        // SAFETY: the caller lends its controller and 32 group bytes.
+        let first = Member {
+            group: unsafe { *group }.into(),
+            collection,
+            index,
+        };
+        unsafe { &*ptr }.waiting(k, strength, first, count)
     })
     .unwrap_or(false)
 }
@@ -503,6 +538,7 @@ mod tests {
     fn offer() -> Offer {
         Offer {
             order: [0x57; 32].into(),
+            plot_format: PLOT_FORMAT.into(),
             k: 28,
             strength: 2,
             expires: now() + 60,
@@ -512,15 +548,57 @@ mod tests {
     }
 
     #[test]
+    fn receiver_can_close_between_discovery_and_posting() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("farm");
+        fs::create_dir(&root)?;
+        let controller = Controller::open(root.clone())?;
+        assert!(receiver_active(&root)?);
+        drop(controller);
+        fs::remove_file(root.join("active"))?;
+        fs::remove_dir(&root)?;
+        assert!(Slot::post(&root, offer())?.is_none());
+        assert!(!root.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn a_worker_can_only_take_one_compatible_unpaid_member() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
+        let controller = Controller::open(root.to_owned())?;
         let mut terms = offer();
-        let slot = Slot::post(root, offer())?;
+        let mut other = offer();
+        other.plot_format = "example-9".into();
+        let wrong = Slot::post(root, other)?.unwrap();
+        assert!(!controller.waiting(28, 2, member(6), 1));
+        assert!(Claim::find(root, 28, 2, member(6)).is_none());
+        assert_eq!(wrong.request()?, None);
+        let _expired = Slot::post(
+            root,
+            Offer {
+                expires: now(),
+                ..offer()
+            },
+        )?;
+        let _different = Slot::post(
+            root,
+            Offer {
+                strength: 4,
+                ..offer()
+            },
+        )?;
+        assert!(!controller.waiting(28, 2, member(6), 1));
+        assert!(controller.waiting(28, 4, member(6), 1));
+        let slot = Slot::post(root, offer())?.unwrap();
+        assert!(controller.waiting(28, 2, member(6), 1));
+        assert!(!controller.waiting(28, 2, member(5), 1));
+        assert!(controller.waiting(28, 2, member(5), 2));
         assert!(Claim::find(root, 28, 2, member(5)).is_none());
         assert!(Claim::find(root, 18, 2, member(6)).is_none());
         assert!(Claim::find(root, 28, 3, member(6)).is_none());
         let claim = Claim::find(root, 28, 2, member(6)).unwrap();
+        assert!(!controller.waiting(28, 2, member(6), 1));
         assert!(Claim::find(root, 28, 2, member(7)).is_none());
         assert!(claim.accept().is_err());
         assert_eq!(slot.request()?, Some(member(6)));
@@ -529,6 +607,27 @@ mod tests {
         drop(slot);
         terms.pending = Some(member(6));
         let _slot = Slot::post(root, terms)?;
+        assert!(!controller.waiting(28, 2, member(7), 10));
+        assert!(!controller.waiting(28, 2, member(0), 6));
+        assert!(controller.waiting(28, 2, member(0), 7));
+        assert!(!controller.waiting(
+            28,
+            2,
+            Member {
+                collection: 8,
+                ..member(6)
+            },
+            1
+        ));
+        assert!(!controller.waiting(
+            28,
+            2,
+            Member {
+                group: [0; 32].into(),
+                ..member(6)
+            },
+            1
+        ));
         assert!(Claim::find(root, 28, 2, member(7)).is_none());
         assert!(Claim::find(root, 28, 2, member(6)).is_some());
         Ok(())
@@ -540,7 +639,8 @@ mod tests {
         let root = parent.path().join("farm");
         fs::create_dir(&root)?;
         let controller = Controller::open(root.clone())?;
-        let mut slot = Slot::post(&root, offer())?;
+        assert!(receiver_active(&root)?);
+        let mut slot = Slot::post(&root, offer())?.unwrap();
         let task = member(8);
         let mut claim = Claim::find(&root, 28, 2, task).unwrap();
         let digest = [0x42; 32].into();
@@ -549,7 +649,9 @@ mod tests {
         claim.accept()?;
         drop(claim);
         drop(controller);
+        assert!(!receiver_active(&root)?);
         fs::remove_file(root.join("active"))?;
+        assert!(!receiver_active(&root)?);
         assert!(slot.accepted(task, digest)?);
         slot.complete();
         assert!(!root.exists());
@@ -562,7 +664,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let root = dir.path();
             let task = member(11);
-            let mut slot = Slot::post(root, offer())?;
+            let mut slot = Slot::post(root, offer())?.unwrap();
             let mut claim = Claim::find(root, 28, 2, task).unwrap();
             let digest = [0x42; 32].into();
             let mut pending = slot.pending(77, Published { digest, proofs: 42 })?;

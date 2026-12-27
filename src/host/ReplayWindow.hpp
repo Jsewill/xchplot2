@@ -170,11 +170,9 @@ class Matcher {
     Word* right_bin(unsigned source, unsigned index, unsigned part)
     {
         auto const bin = source * right_bins + index * 4 + part;
-        if (source >= buf.plan.cached) {
-            auto const extra = bin - buf.plan.cached * right_bins;
-            auto& run = accumulated[extra % window_width];
-            auto const words = (extra / window_width + 1) * right_bin_bytes / sizeof(uint32_t);
-            return reinterpret_cast<Word*>(run.borrow_tail(words, saved_capacity));
+        if (bin >= retained_bins(buf.plan)) {
+            BandSpace const space{buf.plan.width, window_width, saved_capacity};
+            return reinterpret_cast<Word*>(space.borrow(accumulated, bin - retained_bins(buf.plan)));
         }
         if (bin < buf.plan.device_bins)
             return buf.rows + (buf.plan.host_left() ? 0 : first_slots * first_words) + bin * right_words;
@@ -489,7 +487,7 @@ public:
         : gpu(device), buf(buffers), check(poll), host(Slots::allocate(table_bytes(buf.plan), buf.plan.stage_host)),
           first_right(reinterpret_cast<Word*>(host.get())), second_right(first_right + host_runs(buf.plan) * first_words),
           first_left(buf.plan.host_left() ?
-              second_right + (buf.plan.cached * right_bins - buf.plan.device_bins) * right_words : buf.rows),
+              second_right + (retained_bins(buf.plan) - buf.plan.device_bins) * right_words : buf.rows),
           saved_planes(buf.plan.host_planes() ? reinterpret_cast<uint32_t*>(first_left + first_slots * first_words) : nullptr),
           output(reinterpret_cast<uint64_t*>(buf.rows + (buf.plan.host_left() ? 0 : first_slots * first_words) +
                                               buf.plan.device_bins * right_words)),
@@ -521,8 +519,8 @@ public:
         window_width = pos2gpu::replay::range_width(start, buf.plan.width);
         uint64_t total = 0;
         for (unsigned edge = 0; edge < 4; ++edge) {
-            auto const cached = cache_for(buf.plan.cached, window_width, edge);
             saved_capacity = saved_limit(edge);
+            auto const cached = BandSpace{buf.plan.width, window_width, saved_capacity}.sources(retained_bins(buf.plan));
             for (unsigned source = 0; source < 4; source += cached) {
                 gpu.begin("replay right section");
                 for (unsigned i = 0; i < cached; ++i) {

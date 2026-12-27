@@ -4,6 +4,9 @@
 #pragma once
 #include "host/GroupExternal.hpp"
 #include <functional>
+#include <map>
+#include <set>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -220,6 +223,39 @@ public:
             filesystem.scratch = grow_add(filesystem.scratch, quota);
         }
     }
+    // Only execution registers current holdings. Projections and stopped-job
+    // inspections use restore() without changing the invocation's peak.
+    void restore_writer(uint64_t owner, ExternalEngine::Inspection& saved,
+                        std::shared_ptr<ScratchWriteBudget> const& budget)
+    {
+        if (budget)
+        {
+            uint64_t bytes = 0;
+            for (auto value : saved.reserved_bytes) bytes = grow_add(bytes, value);
+            saved.external.retained_space = std::make_shared<ScratchWriteBudget::RetainedSpace>(budget, bytes);
+            if (budget->limit != UINT64_MAX && !saved.finishing)
+                saved.external.write_forecast = std::make_shared<ScratchWriteBudget::Forecast>(0);
+        }
+        restore(owner, saved.external, saved.allocated_bytes);
+    }
+    // Once the RAM grant determines the actual batch, check its merge
+    // traffic against the other writers. Parked checkpoints hold space
+    // but have no active traffic until the writer starts.
+    bool admit_writes(uint64_t owner, uint64_t expected, bool automatic)
+    {
+        std::lock_guard lock(mutex_);
+        auto const* entry = find(owner);
+        require(entry && entry->external.retained_space && entry->external.write_forecast,
+            "scratch traffic requires a writer reservation");
+        auto& traffic = *entry->external.write_forecast;
+        auto const pending = pending_writes(entry);
+        auto const left = entry->external.retained_space->budget->remaining();
+        // A sole writer may still finish below its estimate. The real limit
+        // applies independently to every write.
+        if ((automatic || pending) && (pending > left || expected > left - pending)) return false;
+        traffic.revise(expected);
+        return true;
+    }
     void seal_recovery()
     {
         std::lock_guard lock(mutex_);
@@ -227,10 +263,38 @@ public:
         for (auto const& entry : owners_) require(entry.external.scratch.empty() || entry.output.has_value(),
             "saved scratch requires a destination peak reservation");
         for (auto const& filesystem : filesystems_)
-            require(filesystem.reserved <= filesystem.budget && backing_room(filesystem) >= filesystem.reserved &&
-                (!filesystem.scratch || filesystem.headroom_available) &&
-                (!capacity_ || filesystem.scratch <= capacity_),
-                "saved scratch and destination reservations exceed available space or --temp-capacity-bytes");
+        {
+            auto const available = backing_room(filesystem);
+            bool const over_limit = capacity_ && filesystem.scratch > capacity_;
+            if (!over_limit && filesystem.reserved <= available &&
+                (!filesystem.scratch || filesystem.headroom_available)) continue;
+            auto const first = std::find_if(roots_.begin(), roots_.end(), [&](auto const& r) {
+                return r.value.device.filesystem == filesystem.name;
+            });
+            if (over_limit)
+            {
+                // Several scratch paths can share a cap. Name an actual saved
+                // grant when the first configured directory has no work yet.
+                auto const& directory = [&]() -> std::string const& {
+                    for (auto const& owner : owners_) for (auto root : owner.roots)
+                        if (&fs_for(root) == &filesystem) return roots_[root].value.directory;
+                    for (auto const& root : roots_)
+                        if (root.preserved && root.value.device.filesystem == filesystem.name) return root.value.directory;
+                    return first->value.directory;
+                }();
+                throw std::runtime_error("Saved scratch on the filesystem containing " + directory + " needs " +
+                    std::to_string(filesystem.scratch) + " bytes. The current --temp-capacity-bytes limit is " +
+                    std::to_string(capacity_) + ". Restore the original limit and resume. Keep the checkpoint files in place.");
+            }
+            auto const& directory = first->value.directory;
+            if (!filesystem.headroom_available)
+                throw std::runtime_error("The filesystem containing " + directory + " is below --leave-free " +
+                    std::to_string(headroom_) + ". Free space and resume without removing the checkpoint files.");
+            throw std::runtime_error("Not enough space on the filesystem containing " + directory +
+                " to restore the saved scratch and outputs. They need " + std::to_string(filesystem.reserved) +
+                " more bytes with " + std::to_string(headroom_) + " bytes kept free. " + std::to_string(available) +
+                " bytes are available after that reserve. Free space and resume without removing the checkpoint files.");
+        }
         for (auto const& root : roots_) root.value.check();
         sealed_ = true;
     }
@@ -253,6 +317,7 @@ public:
         std::lock_guard lock(mutex_);
         require(!sealed_, "inspect retired scratch before sealing resource admission");
         directory.check(); size_t const root = add_root(std::move(directory), false);
+        if (occupied) roots_[root].preserved = true;
         fs_for(root).scratch = grow_add(fs_for(root).scratch, occupied);
     }
     // Retain a farming journal's admitted replacement allowance without
@@ -269,12 +334,18 @@ public:
     void reserve_metadata(std::filesystem::path const& directory, uint64_t peak, uint64_t allocated)
     { reserve_metadata(ScratchRoot::inspect(file_io::native_path(directory)), peak, allocated); }
 
+    struct TrafficCheck
+    {
+        std::shared_ptr<ScratchWriteBudget> budget;
+        std::function<bool(ExternalConfig&, uint64_t)> fits;
+    };
     std::optional<ExternalConfig> grant(uint64_t owner, uint64_t desired, uint64_t minimum,
                                         uint64_t segment_bytes, unsigned fan_in, bool automatic = false,
                                         unsigned packing_inputs = 0, uint64_t read_buffer_bytes = 0,
                                         size_t parallel_roots = 1, size_t open_slots = SIZE_MAX,
                                         std::function<uint64_t(ExternalConfig&)> const& configure_stripes = {},
-                                        bool preview = false, size_t probe_slots = 0, long double successor_rate = 0)
+                                        bool preview = false, size_t probe_slots = 0, long double successor_rate = 0,
+                                        TrafficCheck const& check_traffic = {})
     {
         std::lock_guard lock(mutex_);
         require(sealed_ && minimum && desired >= minimum && segment_bytes > 64 &&
@@ -425,10 +496,10 @@ public:
             if (automatic && destination.nonrotating && !root.value.device.drives.empty() &&
                 !root.value.device.nonrotating && (!write_cost[i] || write_cost[i] >= destination_cost)) continue;
             if (shared_rotating(i, owner) != sharing) continue;
-            root.value.check();
             if (segment_bytes > root.value.file_limit) continue;
             uint64_t const quota = std::min(remaining, grant_room(i, reserved)) / root.value.alignment * root.value.alignment;
             if (!quota) continue;
+            root.value.check();
             reserved[root.filesystem] += quota;
             selected.push_back(i); external.scratch.push_back({root.value.directory, quota}); remaining -= quota;
         }
@@ -447,7 +518,16 @@ public:
         uint64_t const readers = nonrotating ? packing_inputs : known ?
             std::min<uint64_t>(packing_inputs, read_buffer_bytes / (16ull * 1024 * 1024)) : 0;
         external.packing_inputs = unsigned(std::max<uint64_t>(fan_in, readers));
+        if (check_traffic.fits)
+        {
+            // Size the selected merge before changing any disk reservation.
+            // Progress is sampled before the remaining allowance so an I/O
+            // racing this admission can only make the check conservative.
+            if (!check_traffic.fits(external, pending_writes())) return {};
+        }
         if (preview) return external;
+        if (check_traffic.budget)
+            external.retained_space = std::make_shared<ScratchWriteBudget::RetainedSpace>(check_traffic.budget, 0);
         for (size_t i = 0; i < selected.size(); ++i)
         {
             auto& filesystem = fs_for(selected[i]); uint64_t const quota = external.scratch[i].capacity_bytes;
@@ -571,6 +651,7 @@ public:
             filesystems_.capacity() * sizeof(Filesystem) + owners_.capacity() * sizeof(Owner));
         if (io_governor_) bytes = grow_add(bytes, io_governor_->memory_bytes());
         if (bandwidth_ && bandwidth_ != io_governor_) bytes = grow_add(bytes, bandwidth_->memory_bytes());
+        size_t rotating = 0, leaves = 0;
         for (auto const& root : roots_)
         {
             bytes = grow_add(bytes, root.value.directory.capacity() + 1 + group_grow::storage_snapshot_bytes(root.value.device) - sizeof(StorageDevice));
@@ -578,7 +659,16 @@ public:
             // candidate/result grant arrays before their storage is moved.
             bytes = grow_add(bytes, 7 * sizeof(size_t) + 3 * sizeof(long double) + sizeof(WriteQueue) +
                 2 * sizeof(ScratchGrant) + 2 * (root.value.directory.capacity() + 1));
+            auto const& device = root.value.device;
+            if (root.grantable && device.rotating && !device.drives.empty())
+            { ++rotating; leaves += device.drives.size() + device.aliases.size(); }
         }
+        // Only one rotating grant can index the pool's leaves at a time.
+        if (rotating > linear_rotating_roots)
+            bytes = grow_add(bytes, filesystems_.size() + leaves * (sizeof(std::string_view) + 4 * sizeof(void*)));
+        for (auto const& entry : backing_members_)
+            bytes = grow_add(bytes, sizeof(entry) + 4 * sizeof(void*) + entry.first.capacity() + 1 +
+                entry.second.capacity() * sizeof(BackingIndex));
         for (auto const& filesystem : filesystems_)
         {
             bytes = grow_add(bytes, sizeof(uint64_t) + filesystem.name.capacity() + 1 + filesystem.backing.capacity() * sizeof(BackingCapacity));
@@ -592,14 +682,17 @@ public:
         {
             bytes = grow_add(bytes, entry.external.scratch.capacity() * sizeof(ScratchGrant) +
                 entry.roots.capacity() * sizeof(size_t) + entry.allocated.capacity() * sizeof(uint64_t));
+            if (entry.external.write_forecast) bytes = grow_add(bytes, sizeof(ScratchWriteBudget::Forecast) + 2 * sizeof(void*));
+            if (entry.external.retained_space) bytes = grow_add(bytes, sizeof(ScratchWriteBudget::RetainedSpace) + 2 * sizeof(void*));
             for (auto const& grant : entry.external.scratch) bytes = grow_add(bytes, grant.directory.capacity() + 1);
         }
         return bytes;
     }
 
 private:
+    static constexpr size_t linear_rotating_roots = 32;
     using WriteQueue = std::tuple<bool, long double, size_t, bool, bool>;
-    struct Root { ScratchRoot value; size_t filesystem; bool supplied, grantable; };
+    struct Root { ScratchRoot value; size_t filesystem; bool supplied, grantable, preserved = false; };
     struct Filesystem
     {
         std::string name;
@@ -621,6 +714,11 @@ private:
     bool sealed_ = false;
     std::vector<Root> roots_;
     std::vector<Filesystem> filesystems_;
+    // A filesystem may have several independent quotas or share a physical
+    // pool with other filesystems. Index by pool, retaining discovery order.
+    // Destination admission can grow filesystems_ after scratch discovery.
+    struct BackingIndex { size_t filesystem, limit; };
+    std::map<std::string, std::vector<BackingIndex>> backing_members_;
     std::vector<Owner> owners_;
     std::shared_ptr<DiskIoGovernor> io_governor_;
     std::shared_ptr<DiskIoGovernor> bandwidth_;
@@ -642,20 +740,21 @@ private:
             uint64_t used = 0, visible = 0;
             uint64_t committed = backing.committed;
             std::vector<capacity_detail::BackingMember> reserved;
-            for (auto const& other : filesystems_)
-                for (auto const& share : other.backing) if (share.pool == backing.pool)
+            for (auto const& member : backing_members_.at(backing.pool))
+            {
+                auto const& other = filesystems_[member.filesystem];
+                auto const& share = other.backing[member.limit];
+                if (share.available) reported = std::min(reported.value_or(UINT64_MAX), *share.available);
+                visible = std::max(visible, share.physical(share.unreserved(other.budget)));
+                auto const bytes = reserved_bytes(other, reservations);
+                if (!share.reservations.empty())
+                    reserved.push_back({&share, &other == &filesystem ? other.budget : bytes});
+                else if (&other != &filesystem)
                 {
-                    if (share.available) reported = std::min(reported.value_or(UINT64_MAX), *share.available);
-                    visible = std::max(visible, share.physical(share.unreserved(other.budget)));
-                    auto const bytes = reserved_bytes(other, reservations);
-                    if (!share.reservations.empty())
-                        reserved.push_back({&share, &other == &filesystem ? other.budget : bytes});
-                    else if (&other != &filesystem)
-                    {
-                        auto const allocated = share.physical(bytes - std::min(bytes, share.committed));
-                        used += std::min(allocated, UINT64_MAX - used);
-                    }
+                    auto const allocated = share.physical(bytes - std::min(bytes, share.committed));
+                    used += std::min(allocated, UINT64_MAX - used);
                 }
+            }
             if (!reserved.empty()) capacity_detail::divide_reservations(reserved, &backing);
             for (auto const& member : reserved)
             {
@@ -674,6 +773,13 @@ private:
         return filesystem.headroom_available ? room - std::min(room, reserved_bytes(filesystem, reserved)) : 0;
     }
     Filesystem& fs_for(size_t root) { return filesystems_[roots_[root].filesystem]; }
+    uint64_t pending_writes(Owner const* except = nullptr) const
+    {
+        uint64_t pending = 0;
+        for (auto const& owner : owners_) if (&owner != except) if (auto const& traffic = owner.external.write_forecast)
+            pending += std::min(UINT64_MAX - pending, traffic->remaining());
+        return pending;
+    }
     Owner* find(uint64_t id)
     { for (auto& owner : owners_) if (owner.id == id) return &owner; return nullptr; }
     Owner const* find(uint64_t id) const
@@ -731,8 +837,14 @@ private:
         size_t filesystem = 0;
         while (filesystem < filesystems_.size() && filesystems_[filesystem].name != root.device.filesystem) ++filesystem;
         uint64_t const budget = root.available_bytes > headroom_ ? root.available_bytes - headroom_ : 0;
-        if (filesystem == filesystems_.size()) filesystems_.push_back({root.device.filesystem, budget, 0, 0,
-            root.available_bytes >= headroom_, std::move(root.backing)});
+        if (filesystem == filesystems_.size())
+        {
+            filesystems_.push_back({root.device.filesystem, budget, 0, 0,
+                root.available_bytes >= headroom_, std::move(root.backing)});
+            auto const& limits = filesystems_.back().backing;
+            for (size_t i = 0; i < limits.size(); ++i)
+                backing_members_[limits[i].pool].push_back({filesystem, i});
+        }
         else if (!sealed_)
         {
             filesystems_[filesystem].budget = std::min(filesystems_[filesystem].budget, budget);
@@ -744,9 +856,15 @@ private:
     }
     size_t supplied_root(std::string const& directory) const
     {
-        auto const supplied = ScratchRoot::inspect(file_io::native_path(directory));
+        // Resolve aliases by live directory identity. Capacity and topology
+        // already belong to the supplied root's discovery snapshot.
+        auto const path = file_io::resolved_path(file_io::native_path(directory));
+        file_io::Stat supplied{};
+        if (file_io::inspect_path(path.c_str(), &supplied) || !file_io::is_directory(supplied.st_mode))
+            throw std::runtime_error("cannot inspect scratch/destination directory: " + file_io::path_text(path) +
+                ". Check that the original drive is mounted and accessible");
         for (size_t i = 0; i < roots_.size(); ++i) if (roots_[i].supplied &&
-            roots_[i].value.directory_device == supplied.directory_device && roots_[i].value.directory_inode == supplied.directory_inode)
+            roots_[i].value.directory_device == uint64_t(supplied.st_dev) && roots_[i].value.directory_inode == uint64_t(supplied.st_ino))
         { roots_[i].value.check(); return i; }
         throw std::runtime_error("saved scratch directory was not supplied: " + directory +
             ". Reconnect the original drive and resume with its recorded --temp-dir");
@@ -787,11 +905,28 @@ private:
                 [&](size_t output) { return overlap(roots_[output].value.device, target); })) continue;
             outputs.push_back(other.output->root); ++waiting;
         }
+        // For known rotating leaves, storage_may_overlap compares filesystems,
+        // drives and aliases separately. Index only accepted candidates so a
+        // rejected multi-drive volume cannot exclude an independent spindle.
+        struct Used
+        {
+            std::vector<uint8_t> filesystems;
+            std::set<std::string_view> drives, aliases;
+            void add(Root const& root)
+            {
+                filesystems[root.filesystem] = 1;
+                auto const& device = root.value.device;
+                drives.insert(device.drives.begin(), device.drives.end());
+                aliases.insert(device.aliases.begin(), device.aliases.end());
+            }
+        };
+        std::optional<Used> used;
         for (size_t i : order)
         {
             auto const& root = roots_[i];
+            if (!root.grantable || segment_bytes > root.value.file_limit) continue;
             auto const room = grant_room(i);
-            if (!root.grantable || segment_bytes > root.value.file_limit || !room) continue;
+            if (!room) continue;
             if (!root.value.device.rotating || root.value.device.drives.empty())
             {
                 if (root.value.device.nonrotating && (disks.empty() || automatic)) return {};
@@ -799,9 +934,26 @@ private:
             }
             if ((automatic && destination.nonrotating) || shared_rotating(i, owner) ||
                 std::any_of(outputs.begin(), outputs.end(), [&](size_t output)
-                { return overlap(root.value.device, roots_[output].value.device); }) ||
-                std::any_of(disks.begin(), disks.end(), [&](Candidate const& other)
-                { return roots_[other.root].filesystem == root.filesystem || overlap(roots_[other.root].value.device, root.value.device); })) continue;
+                { return overlap(root.value.device, roots_[output].value.device); })) continue;
+            if (disks.size() < linear_rotating_roots)
+            {
+                if (std::any_of(disks.begin(), disks.end(), [&](Candidate const& other)
+                    { return roots_[other.root].filesystem == root.filesystem || overlap(roots_[other.root].value.device, root.value.device); })) continue;
+            }
+            else
+            {
+                if (!used)
+                {
+                    used.emplace();
+                    used->filesystems.resize(filesystems_.size());
+                    for (auto const& disk : disks) used->add(roots_[disk.root]);
+                }
+                auto const& device = root.value.device;
+                if (used->filesystems[root.filesystem] ||
+                    std::any_of(device.drives.begin(), device.drives.end(), [&](auto const& drive) { return used->drives.contains(drive); }) ||
+                    std::any_of(device.aliases.begin(), device.aliases.end(), [&](auto const& alias) { return used->aliases.contains(alias); })) continue;
+                used->add(root);
+            }
             bool const spare = room >= desired && std::none_of(owners_.begin(), owners_.end(), [&](Owner const& other)
             { return other.output && overlap(root.value.device, roots_[other.output->root].value.device); });
             disks.push_back({i, room, bandwidth_ ? bandwidth_->write_bandwidth(root.value.device) : 0,
@@ -1047,6 +1199,8 @@ private:
             filesystem.reserved -= quota - entry.allocated[i]; filesystem.scratch -= quota;
             filesystem.budget = grow_add(filesystem.budget, entry.allocated[i]);
         }
+        entry.external.write_forecast.reset();
+        entry.external.retained_space.reset();
         entry.external.scratch.clear(); entry.roots.clear(); entry.allocated.clear(); entry.restored = false;
     }
 };

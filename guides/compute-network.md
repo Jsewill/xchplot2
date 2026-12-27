@@ -9,10 +9,15 @@ pools and saved memberships before enrolling. It shows each advertised
 machine name, pool ID and address. Use `--interface NAME` to select a network, `-v` for full pool IDs or
 `--json` for scripts. Seeing an announcement does not enroll the machine.
 
+You can run this scan even with automatic discovery off. For a new pool,
+the suggested commands then include `--broker` to save the address without
+turning discovery on. For an invitation-only pool, replace `FILE` with the
+invitation from the pool operator.
+
 LAN discovery uses mDNS/DNS-SD on active multicast interfaces. It excludes
 loopback and point-to-point VPNs unless selected explicitly. Sharing listeners
 accept the selected networks plus loopback. Interface changes are refreshed
-automatically. IPv4 and IPv6 are supported; write IPv6 endpoints as
+automatically. IPv4 and IPv6 are supported. Write IPv6 endpoints as
 `[address]:port`, with a scope on link-local addresses such as
 `[fe80::1234%enp3s0]:18444`. On Windows, select an adapter by its name or
 interface index. `lo` selects loopback on either platform.
@@ -22,10 +27,22 @@ interface index. `lo` selects loopback on either platform.
 | Select two interfaces, using their names on this machine | `xchplot2 compute configure --interface enp3s0 --interface wg0` |
 | Restore automatic selection | `xchplot2 compute configure --interface auto` |
 
-Discovery stays on the local link. If a worker cannot see the pool, use
-`xchplot2 compute join --broker HOST:PORT`. For a pool started by `fill`,
-select the pool in **Workers** and press Enter to see its current broker port.
-Use the plotting machine’s LAN address. On a point-to-point VPN or an interface
+On busy networks, `compute discover` and `compute status` tell you when a
+list is incomplete. Narrow the search with `compute discover --interface NAME`
+or connect directly with `compute join --broker HOST:PORT`. With a partial
+list, you choose a pool even if only one match is visible. For a script,
+pass the full ID from `compute discover --verbose` to `--pool`. In JSON,
+`broker_routes_partial` marks an incomplete list of broker addresses.
+
+Discovery stays on the local link. If a worker cannot find a running
+`fill`, select the pool in **Workers** on the plotting machine and press
+**a**. Run the command with `--broker` on the worker. Replace `HOST` with
+the plotting machine's LAN address. Press **Enter** on the pool to check
+its port, which can change between jobs.
+
+For a dedicated broker, use `xchplot2 compute join --broker HOST:PORT`. When broker
+pairing is off, include a [private invitation](compute.md#set-enrollment-policy)
+on the first join. On a point-to-point VPN or an interface
 without multicast support, also select the worker interface so it can receive
 plotting requests, for example `xchplot2 compute join --broker HOST:PORT --interface wg0`.
 
@@ -80,7 +97,7 @@ On the plotting host, start the broker.
 xchplot2 compute broker --listen 10.10.10.2:18444 --discovery off
 ```
 
-On the GPU worker, connect to that broker and advertise the return address.
+On an enrolled GPU worker, connect to that broker and advertise the return address.
 
 ```bash
 xchplot2 compute join --broker 10.10.10.2:18444 --listen 10.10.10.1:18445 \

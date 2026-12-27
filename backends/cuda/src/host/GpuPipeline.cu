@@ -1319,7 +1319,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
 void replay::generate(GpuPipelineConfig const& cfg, Plan plan, Receive const& receive,
                       std::function<void()> const& check)
 {
-    if (cfg.k != 28 || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
+    if (!plot_format::k28_layout(cfg.k) || cfg.testnet) throw std::invalid_argument("GPU replay requires k28");
+    validate_plot_parameters(cfg.k, cfg.strength);
     StreamingStats stats;
     stats.cap = plot_runtime_options().max_vram;
     stats.verbose = plot_runtime_options().gpu_trace;
@@ -1507,11 +1508,9 @@ GpuPipelineResult run_gpu_pipeline_streaming_pass(
     // At k28, sixteen partitions amortize transfer and launch overhead.
     // Even the larger T2 sort fits below Tiny's final tile peak.
     int const partition_bits = cfg.k == 28 ? 4 : std::clamp(cfg.k - 22, 4, 6);
-    int const num_section_bits = (cfg.k < 28) ? 2 : (cfg.k - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     uint64_t const total_xs = 1ULL << cfg.k;
-    uint64_t const cap =
-        max_pairs_per_section(cfg.k, num_section_bits) *
-        (1ULL << num_section_bits);
+    uint64_t const cap = match_phase_capacity(cfg.k, num_section_bits);
 
     constexpr int kThreads = 256;
     auto blocks = [&](uint64_t n) {

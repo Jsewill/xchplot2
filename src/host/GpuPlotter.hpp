@@ -1,6 +1,7 @@
 // Produce a diagnostic plot with the reference CPU or the full GPU pipeline.
 
 #pragma once
+#include "host/PlotParameters.hpp"
 
 #include <array>
 #include <cstdint>
@@ -10,7 +11,7 @@
 namespace pos2gpu {
 
 struct GpuPlotOptions {
-    int k = 28;
+    int k = plot_format::farming_k;
     int strength = 2;
     int plot_index = 0;
     int collection = 0;

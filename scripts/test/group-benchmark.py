@@ -122,7 +122,7 @@ def main():
     parser.add_argument("--tier", default="auto")
     parser.add_argument("--member-storage", choices=("compact", "raw"), default="compact")
     parser.add_argument("--generation-overlap", choices=("on", "off"), default="on")
-    parser.add_argument("--max-host-ram", type=int, default=512 * 1024 * 1024)
+    parser.add_argument("--max-host-ram", dest="max_ram", type=int, default=512 * 1024 * 1024)
     parser.add_argument("--window-bytes", type=int, default=1024 * 1024)
     parser.add_argument("--checkpoint-bytes", type=int, default=16 * 1024 * 1024)
     parser.add_argument("--workers", type=int, default=4)

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import queue
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -19,6 +20,9 @@ import sys
 import tempfile
 import threading
 import time
+
+fixtures = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))
+inspection_path = fixtures["inspection_path"]
 
 
 def output_entries(directory):
@@ -42,9 +46,9 @@ def check_public_plot_names(binary, root, farmer):
     config = ["--config", os.devnull]
     cpu = ["--devices", "cpu", "--compute", "off", "--quiet", *config]
 
-    def run(*args, code=0, error=None):
+    def run(*args, code=0, error=None, cwd=None):
         result = subprocess.run([str(binary), *map(str, args)], capture_output=True, text=True,
-                                encoding="utf-8", timeout=90)
+                                encoding="utf-8", timeout=90, cwd=cwd)
         assert result.returncode == code, (args, result)
         if error is not None:
             assert error in result.stderr, result
@@ -63,6 +67,26 @@ def check_public_plot_names(binary, root, farmer):
     group_file = Path(plot(7, "--group-members", 2, "--workers", 1, "-M", "512M"))
     assert re.fullmatch(f"gplot-{group}-s02-m007-x00002-" + r"\d{4}(?:-\d{2}){4}\.gplot", group_file.name)
     assert int.from_bytes(group_file.read_bytes()[39:41], "little") == 2
+    sample = json.loads(run("verify", group_file, "--devices", "cpu", "--full", "--json", *config))
+    assert sample["status"] == "verified" and sample["trials"] == 100
+    assert sample["members_sampled"] == sample["member_count"] == 2
+    assert sample["quality_chains"] == sample["full_proofs_validated"] >= 2 * sample["min_full_proofs_per_member"] > 0
+
+    # The directory itself can exceed MAX_PATH, independently of the name
+    # of the plot inside it. Check the scan and its next incremental lookup.
+    deep = root / ("d" * 130) / ("e" * 130)
+    inspection_path(deep).mkdir(parents=True)
+    shutil.copyfile(group_file, inspection_path(deep / "two.gplot"))
+    checks = json.loads(run("doctor", deep, "--no-live", "--json", *config))["checks"]
+    storage, = (item for item in checks if item["name"] == "Storage")
+    assert storage["status"] != "error" and deep.name in storage["detail"], storage
+    history = root / "deep cache"
+    history.mkdir()
+    scan = ["verify", deep, "--recursive", "--incremental", history, "--json", "--devices", "cpu", *config]
+    first = json.loads(run(*scan))
+    repeat = json.loads(run(*scan))
+    assert first["verified"] == 1 and first["inventory_status"] == "recorded", first
+    assert repeat["cached"] == 1 and repeat["inventory_status"] == "compared", repeat
 
     # Repeat the seeded job using an earlier recorded publication minute.
     other_job, = (p for p in directory.glob("xchplot2-job-*.tsv") if other.name in p.read_text(encoding="utf-8"))
@@ -105,17 +129,76 @@ def check_public_plot_names(binary, root, farmer):
     shutil.copyfile(renamed, first)
     shutil.copyfile(other, second)
     (scan / "ignored.gplot.partial").write_bytes(b"PoS2")
+    hidden = scan / ".xchplot2" / "work"
+    hidden.mkdir(parents=True)
+    (hidden / "unpublished.gplot").write_bytes(b"PoS2")
+    for root in (hidden.parent, hidden):
+        run("verify", root, "--recursive", *config, code=2, error="private xchplot2 workspace")
     if os.name != "nt":
-        (scan / "disk" / "loop").symlink_to(scan, target_is_directory=True)
+        loop = scan / "disk" / "loop"
+        loop.symlink_to(scan, target_is_directory=True)
+        linked_cache = parent / "linked cache"
+        linked_cache.symlink_to(cache, target_is_directory=True)
+        for suffix in ("", "/", "/."):
+            run("verify", str(loop) + suffix, "--recursive", *config, code=2, error="verify --recursive needs a directory")
+            run("verify", scan, "--recursive", "--incremental", str(linked_cache) + suffix,
+                *config, code=2, error="--incremental needs an existing private directory")
 
-    def check_scan(*args, code=0):
-        return json.loads(run("verify", scan, "--recursive", "--json", "--devices", "cpu",
-                              "--incremental", cache, *args, *config, code=code))
+    def check_scan(*args, code=0, cwd=None):
+        target = scan if cwd is None else scan.relative_to(cwd)
+        return json.loads(run("verify", target, "--recursive", "--json", "--devices", "cpu",
+                              "--incremental", cache, *args, *config, code=code, cwd=cwd))
+
+    def check_unavailable_cache():
+        unavailable = check_scan(code=4)
+        assert unavailable["history_error"] and unavailable["inventory_status"] == "unavailable", unavailable
+        assert not unavailable["verified"] and not unavailable["cached"] and not unavailable["failed"], unavailable
+        problem, = unavailable["results"]
+        assert problem["status"] == "history-unavailable" and Path(problem["path"]) == cache
 
     initial = check_scan()
     assert initial["verified"] == 2 and initial["inventory_status"] == "recorded"
+    assert all(r["members_sampled"] == r["member_count"] == 1 for r in initial["results"])
     repeat = check_scan()
     assert repeat["cached"] == 2 and repeat["inventory_status"] == "compared"
+    offline_cache = cache.rename(parent / "offline cache")
+    check_unavailable_cache()
+    assert not cache.exists()
+    offline_cache.rename(cache)
+    inventory, = cache.glob("members-v1-*")
+    # A private cache can be inside the tree. Its own new records must
+    # not be mistaken for plots arriving during verification.
+    nested = scan / "cache"
+    nested.mkdir()
+    for trials in (120, 121):
+        fresh = json.loads(run("verify", scan, "--recursive", "--incremental", nested,
+                               "--json", "--devices", "cpu", "--trials", trials, *config))
+        assert fresh["verified"] == 2 and not fresh["inconclusive"], fresh
+    if os.name != "nt":
+        mode = stat.S_IMODE(cache.stat().st_mode)
+        try:
+            cache.chmod(0o500)
+            if not os.access(cache, os.W_OK):
+                readonly = check_scan("--trials", 132)
+                assert readonly["verified"] == 2 and readonly["inventory_status"] == "compared"
+                warning, = [row for row in readonly["results"] if row["status"] == "cache-write-failed"]
+                assert Path(warning["path"]) == cache and "free space" in warning["detail"], warning
+        finally:
+            cache.chmod(mode)
+    if os.name != "nt":
+        # Being able to stat the directory does not imply that the history
+        # can be looked up or opened. Neither failure should start a scan.
+        for blocked, access in ((cache, os.X_OK), (inventory, os.R_OK)):
+            mode = stat.S_IMODE(blocked.stat().st_mode)
+            try:
+                blocked.chmod(0)
+                if not os.access(blocked, access):
+                    check_unavailable_cache()
+            finally:
+                blocked.chmod(mode)
+    dotted = json.loads(run("verify", str(scan) + "/.", "--recursive", "--json",
+                            "--incremental", str(cache) + "/", *config))
+    assert dotted["cached"] == 2 and dotted["inventory_status"] == "compared", dotted
     run("verify", scan, "--recursive", "--incremental", cache, *config, error="0 missing members")
     assert check_scan("--idle-only")["cached"] == 2
     run("verify", first, "--idle-only", *config, code=1, error="requires --recursive")
@@ -126,9 +209,21 @@ def check_public_plot_names(binary, root, farmer):
     assert fresh["verified"] == 2 and not fresh["cached"] and fresh["inventory_status"] == "disabled", fresh
     single = json.loads(run("verify", first, "--config", checks, "--json", "--no-recursive"))
     assert single["status"] == "verified" and "results" not in single
-    inventory, = cache.glob("members-v1-*")
     inventory_bytes = inventory.read_bytes()
-    saved_check = next(cache.glob("v2-*"))
+    def replace_with_legacy_hint(path):
+        data = path.read_bytes()[:36]
+        old = path.with_name("v2-" + path.name[3:])
+        old.write_bytes(data + hashlib.sha256(old.name.encode() + data).digest())
+        path.unlink()
+        return old
+
+    # A legacy sample from a single file covered its one member.
+    before_upgrade = next(cache.glob("v3-*"))
+    legacy = replace_with_legacy_hint(before_upgrade)
+    assert check_scan()["cached"] == 2 and not before_upgrade.exists()
+    legacy.unlink()
+    assert check_scan()["verified"] == 1
+    saved_check = next(cache.glob("v3-*"))
     record = saved_check.read_bytes()
     saved_check.write_bytes(bytes([record[0] ^ 1]) + record[1:])
     repeated = check_scan()
@@ -165,7 +260,10 @@ def check_public_plot_names(binary, root, farmer):
     assert not relocated["missing_members"] and relocated["cached"] + relocated["verified"] == 2
     moved.rename(first)
     check_scan()
-    assert check_scan()["cached"] == 2
+    # A scheduled scan can use another working directory. The same root
+    # still has the same inventory and absolute last known locations.
+    assert check_scan(cwd=parent)["cached"] == 2
+    assert inventory.read_bytes() == inventory_bytes
     missing_disk = parent / "offline"
     first.parent.rename(missing_disk)
     for _ in range(2):
@@ -184,6 +282,13 @@ def check_public_plot_names(binary, root, farmer):
     # Growing a group adds members even though its basename has not changed.
     shutil.copyfile(group_file, second)
     assert check_scan(code=2)["missing"] == 1
+    # Older results for a group gave no assurance that every member was sampled.
+    group_hint, = (p for p in cache.glob("v3-*") if p.read_bytes()[34:36] == b"\x02\x00")
+    old_group = replace_with_legacy_hint(group_hint)
+    upgraded = check_scan(code=2)
+    checked, = (r for r in upgraded["results"] if r["status"] == "verified")
+    assert checked["members_sampled"] == checked["member_count"] == 2
+    assert old_group.is_file() and group_hint.is_file() and check_scan(code=2)["cached"] == 1
     expanded = inventory.read_bytes()
     assert expanded != inventory_bytes
     shutil.copyfile(other, second)
@@ -208,13 +313,40 @@ def check_public_plot_names(binary, root, farmer):
     shutil.copyfile(group_file, second)
     recovered = check_scan()
     assert recovered["missing"] == recovered["missing_members"] == 0, recovered
+    # A recovered prefix can move to another drive before the remaining
+    # member has returned. Remember both locations if it goes missing again.
+    second.unlink()
+    recovered_part = first.parent / "recovered.gplot"
+    shutil.copyfile(other, recovered_part)
+    assert check_scan(code=2)["missing_members"] == 1
+    recovered_part.unlink()
+    gone = check_scan(code=2)
+    missing_paths = {Path(r["path"]): r["missing_ranges"] for r in gone["results"] if r["status"] == "missing"}
+    assert missing_paths == {recovered_part: [{"first": 0, "count": 1}], second: [{"first": 1, "count": 1}]}, gone
+    shutil.copyfile(group_file, second)
+    assert check_scan()["missing_members"] == 0
     restored = inventory.read_bytes()
     assert restored != inventory_bytes
+    inventory.write_bytes(restored[:64])
+    check_unavailable_cache()
+    assert inventory.read_bytes() == restored[:64]
     inventory.write_bytes(restored[:-1])
     damaged_inventory = check_scan(code=4)
     assert damaged_inventory["inventory_status"] == "unavailable"
     assert damaged_inventory["history_error"] and not damaged_inventory["missing"] and inventory.read_bytes() == restored[:-1]
     inventory.write_bytes(restored)
+    # The reader cannot decide whether a different header version is
+    # damaged. Continue the scan, keeping the last complete inventory.
+    for magic in (b"PoS2", b"pos2"):
+        foreign = magic + b"\xff" + renamed.read_bytes()[5:]
+        first.write_bytes(foreign)
+        result = json.loads(run("verify", first, "--json", *config, code=4, error="Keep the file"))
+        assert result["status"] == "unsupported-format" and "version 255" in result["detail"]
+        mixed = check_scan(code=4)
+        assert mixed["inventory_status"] == "partial" and mixed["unconfirmed_members"] == 1
+        assert mixed["inconclusive"] == mixed["cached"] == 1 and not mixed["failed"]
+        assert any(row["status"] == "unsupported-format" and Path(row["path"]) == first for row in mixed["results"])
+        assert inventory.read_bytes() == restored and first.read_bytes() == foreign
     shutil.copyfile(other, scan / "overlap.gplot")
     shutil.copyfile(damaged, first)
     batch = check_scan(code=2)
@@ -287,14 +419,56 @@ def check_public_plot_names(binary, root, farmer):
 
     # Raw members carry their member index on disk, including nonzero
     # indices. Two names and the explicit caller override can coexist.
+    members = []
     for index in (0, 1):
         raw = Path(run("test", 18, group, 2, index, 7, "--raw", "--no-gpu-all", "-o", directory, *config).removeprefix("Wrote: "))
         assert raw.name == f"plot-{group}-s02-m007-i{index:05d}.plot2"
         assert int.from_bytes(raw.read_bytes()[39:41], "little") == index
+        members.append(raw)
+    # Files in the parent are always checked before those in its subdirectory.
+    for group_first in (False, True):
+        overlap = parent / ("group first" if group_first else "members first")
+        later = overlap / "later"
+        later.mkdir(parents=True)
+        combined = (overlap if group_first else later) / "group.gplot"
+        shutil.copyfile(group_file, combined)
+        expected = set()
+        for member in members:
+            copy = (later if group_first else overlap) / member.with_suffix(".gplot").name
+            shutil.copyfile(member, copy)
+            expected.add((copy, combined) if group_first else (combined, copy))
+        report = json.loads(run("verify", overlap, "--recursive", "--json", *config, code=2))
+        pairs = {(Path(r["path"]), Path(r["detail"])) for r in report["results"] if r["status"] == "duplicate"}
+        assert pairs == expected and report["duplicates"] == len(expected) and not report["failed"], report
     custom = Path(run("test", 18, group, 2, 1, 7, "--raw", "--no-gpu-all", "-o", directory,
                       "--out-name", "caller chosen output", *config).removeprefix("Wrote: "))
     assert custom.name == "caller chosen output" and custom.read_bytes() == raw.read_bytes()
+    # An empty memo and a nonzero raw member index can also look like a
+    # damaged group header. Locate the actual group regardless of suffix.
+    single = parent / "single.tsv"
+    target = directory / "single.gplot"
+    single.write_text(f'18 2 0 7 gplot-v2 {group} "" {json.dumps(str(directory), ensure_ascii=False)} {target.name}\n',
+                      encoding="utf-8")
+    run("batch", single, "--resume", *cpu)
+    moved = target.rename(directory / "single.plot2")
+    complete = moved.read_bytes()
+    run("batch", single, "--resume", *cpu)
+    if os.name == "nt":
+        # A writable raw member still has a recognizable raw index.
+        with raw.open("r+b"):
+            run("batch", single, "--resume", *cpu)
+    assert not target.exists() and moved.read_bytes() == complete and custom.read_bytes() == raw.read_bytes()
+    # A changed group signature alone must not make its identity disappear.
+    damaged = b"pos2" + complete[4:]
+    moved.write_bytes(damaged)
+    if os.name == "nt":
+        with moved.open("r+b"):
+            run("batch", single, "--resume", *cpu, code=2, error=str(moved))
+            assert not target.exists() and moved.read_bytes() == damaged
+    run("batch", single, "--resume", *cpu, code=2, error="unrecognized header")
+    assert not target.exists() and moved.read_bytes() == damaged
     print("PASS official plot names, independent collections, saved and renamed outputs, misleading names and raw member indices")
+    return group_file
 
 
 def windows_filesystem(file):
@@ -319,20 +493,20 @@ def windows_legacy_file_id(file):
     return True
 
 
-def check_verify_interruption(binary, plot, log, cancel_signal):
-    for sample in ([], ["--full"]):
-        verifier = subprocess.Popen([binary, "verify", plot, *sample, "--trials", "1000000", "--verbose",
-            "--config", os.devnull], stderr=subprocess.PIPE, stdout=log, text=True, encoding="utf-8",
+def check_verify_interruption(binary, plot, cancel_signal):
+    def interrupt_sample(target):
+        verifier = subprocess.Popen([binary, "verify", *target, "--trials", "1000000", "--progress",
+            "--json", "--config", os.devnull], stderr=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
         started = queue.Queue()
         messages = []
 
         def read_verifier():
-            # Device discovery can emit diagnostics before verification starts.
+            # Wait for the open file's member count, not the earlier announcement.
             with verifier.stderr as stream:
                 for line in stream:
                     messages.append(line)
-                    if line.startswith("[verify] ") and line.rstrip().endswith(" random challenges"):
+                    if line.startswith("[verify] 0/1000000 trials "):
                         started.put(True)
             started.put(False)
 
@@ -349,7 +523,29 @@ def check_verify_interruption(binary, plot, log, cancel_signal):
                 verifier.wait()
             reader.join()
         detail = "".join(messages)
-        assert verifier.returncode == 4 and "[verify] interrupted" in detail and "[verify] OK" not in detail, detail
+        assert verifier.returncode == 4 and "[verify] OK" not in detail, detail
+        with verifier.stdout as stream:
+            report = json.load(stream)
+        if "--recursive" in target:
+            assert report["interrupted"] and not report["failed"] and not report["verified"], report
+            report, = report["results"]
+            assert report["trials"] < report["requested_trials"] == 1000000, report
+        else:
+            assert "[verify] interrupted" in detail, detail
+            assert report["min_full_proofs_per_member"] == report["full_proofs_validated"], report
+        assert report["status"] == "interrupted" and report["member_count"] == 1, report
+        return report
+
+    with tempfile.TemporaryDirectory() as folder:
+        directory = Path(folder)
+        cache = directory / "cache"
+        cache.mkdir()
+        member = directory / "one.gplot"
+        shutil.copyfile(plot, member)
+        for sample in ([], ["--full"]):
+            interrupt_sample([plot, *sample])
+            row = interrupt_sample([directory, "--recursive", "--incremental", cache, *sample])
+            assert Path(row["path"]) == member and not list(cache.iterdir()), row
 
 
 def check_test_interruption(binary, out, cancel_signal):
@@ -383,6 +579,7 @@ def publication_sync_environment(out):
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -451,24 +648,50 @@ int unlinkat(int dir, const char *name, int flags)
     return result;
 }
 
-static int nfs_plot(int fd)
+static int named_plot(int fd, const char *path)
 {
-    const char *path = getenv("NFS_REPAIR_PLOT");
     struct stat held, named;
     return path && !fstat(fd, &held) && !stat(path, &named) &&
         held.st_dev == named.st_dev && held.st_ino == named.st_ino;
 }
 
+ssize_t read(int fd, void *data, size_t count)
+{
+    if (named_plot(fd, getenv("VERIFY_INTERRUPT_INDEX")) && lseek(fd, 0, SEEK_CUR) > 4096) {
+        unsetenv("VERIFY_INTERRUPT_INDEX");
+        raise(SIGINT);
+    }
+    // Replace the name after the reader opens the original group.
+    const char *plot = getenv("VERIFY_REPLACE");
+    if (named_plot(fd, plot) && !lseek(fd, 0, SEEK_CUR)) {
+        const char *directory = getenv("VERIFY_DIRECTORY");
+        const char *history = getenv("VERIFY_HISTORY");
+        if (history) {
+            if (rename(history, getenv("VERIFY_ARRIVAL"))) _exit(90);
+            unsetenv("VERIFY_REPLACE");
+        } else if (directory) {
+            if (rename(directory, getenv("VERIFY_ARRIVAL")) || mkdir(directory, 0700)) _exit(90);
+            unsetenv("VERIFY_REPLACE");
+        } else if (rename(getenv("VERIFY_ARRIVAL"), plot)) _exit(90);
+    }
+    // Keep the identity readable. Fail a group index or raw chunk length.
+    if (named_plot(fd, getenv("RESUME_READ_FAULT")) && lseek(fd, 0, SEEK_CUR) > 4096) {
+        errno = EIO;
+        return -1;
+    }
+    return syscall(SYS_read, fd, data, count);
+}
+
 int fstatfs(int fd, struct statfs *info)
 {
     int result = syscall(SYS_fstatfs, fd, info);
-    if (!result && nfs_plot(fd)) info->f_type = NFS_SUPER_MAGIC;
+    if (!result && named_plot(fd, getenv("NFS_REPAIR_PLOT"))) info->f_type = NFS_SUPER_MAGIC;
     return result;
 }
 
 int flock(int fd, int operation)
 {
-    if ((operation & LOCK_EX) && nfs_plot(fd)) {
+    if ((operation & LOCK_EX) && named_plot(fd, getenv("NFS_REPAIR_PLOT"))) {
         if ((fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR) { errno = EBADF; return -1; }
         fprintf(stderr, "observed writable NFS plot lock\n");
         if (getenv("NFS_LOCK_FAIL")) { errno = ENOLCK; return -1; }
@@ -495,7 +718,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(vo
     const char *fail = getenv("BATCH_THREAD_REFUSAL");
     if (fail && syscall(SYS_gettid) == getpid()) {
         fprintf(stderr, "batch thread attempt %u\n", ++attempt);
-        if (attempt == strtoul(fail, NULL, 10)) return EAGAIN;
+        const unsigned long first = strtoul(fail, NULL, 10);
+        if (attempt == first || (first && attempt > first && getenv("BATCH_THREAD_PERSISTENT")))
+            return getenv("BATCH_THREAD_DENIED") ? EPERM : EAGAIN;
     }
     int (*original)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *) = dlsym(RTLD_NEXT, "pthread_create");
     return original(thread, attr, fn, arg);
@@ -504,6 +729,12 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*fn)(vo
 int fsync(int fd)
 {
     struct stat directory, held, plot;
+    if (getenv("VERIFY_INTERRUPT_HISTORY") && !fstat(fd, &held) && S_ISREG(held.st_mode)) {
+        int result = syscall(SYS_fsync, fd);
+        unsetenv("VERIFY_INTERRUPT_HISTORY");
+        raise(SIGINT);
+        return result;
+    }
     const char *parent = getenv("SYNC_DIRECTORY"), *path = getenv("SYNC_PLOT");
     if (!parent || !path || fstat(fd, &held) || !S_ISDIR(held.st_mode) ||
         stat(parent, &directory) || directory.st_dev != held.st_dev || directory.st_ino != held.st_ino)
@@ -578,18 +809,217 @@ int remove(const char *path)
                 (os.pathsep + os.environ["LD_LIBRARY_PATH"] if os.environ.get("LD_LIBRARY_PATH") else ""))
 
 
+def check_verify_move(binary, out, source, other, probe):
+    # The outer directory has already been enumerated when the reader
+    # opens the anchor. Move a plot from the unvisited child into it.
+    root = out / "moving plots"
+    middle = root / "first"
+    last = middle / "last"
+    last.mkdir(parents=True)
+    anchor = middle / "anchor.gplot"
+    before, after = last / "moving.gplot", root / "arrived.gplot"
+    shutil.copyfile(source, anchor)
+    shutil.copyfile(other, before)
+    cache = out / "moving cache"
+    cache.mkdir()
+    scan = [binary, "verify", root, "--recursive", "--incremental", cache, "--devices", "cpu",
+            "--config", os.devnull, "--json"]
+    subprocess.run(scan, check=True, capture_output=True, timeout=90)
+    history, = cache.glob("members-v1-*")
+    saved = history.read_bytes()
+    # Also exercise filesystems with coarse directory timestamps.
+    for directory in (root, last):
+        os.utime(directory, (1_500_000_000, 1_500_000_000))
+    result = subprocess.run([*scan, "--trials", "121"], capture_output=True, timeout=90,
+                            env=dict(probe, VERIFY_REPLACE=str(anchor), VERIFY_HISTORY=str(before),
+                                     VERIFY_ARRIVAL=str(after)))
+    report = json.loads(result.stdout)
+    assert result.returncode == 4 and report["inventory_status"] == "partial", report
+    assert report["unconfirmed_members"] == 1 and not report["missing_members"] and not report["failed"], report
+    assert history.read_bytes() == saved and after.is_file() and not before.exists()
+    report = json.loads(subprocess.run(scan, check=True, capture_output=True, timeout=90).stdout)
+    assert report["verified"] + report["cached"] == 2 and not report["missing_members"], report
+
+
+def check_verify_index_interruption(binary, out, grouped, probe):
+    directory = out / "interrupted group"
+    directory.mkdir()
+    plot = directory / "two.gplot"
+    shutil.copyfile(grouped, plot)
+    for target in ([plot], [directory, "--recursive"]):
+        result = subprocess.run([binary, "verify", *target, "--devices", "cpu", "--config", os.devnull, "--json"],
+                                env=dict(probe, VERIFY_INTERRUPT_INDEX=str(plot)), timeout=90,
+                                capture_output=True, text=True, encoding="utf-8")
+        assert result.returncode == 4, result
+        report = json.loads(result.stdout)
+        if "--recursive" in target:
+            assert report["interrupted"] and not report["failed"], report
+            report, = report["results"]
+        assert report["status"] == "interrupted" and not report["trials"] and report["member_count"] == 2, report
+
+
+def check_verify_replacement(binary, out, source, probe):
+    directory = out / "verification replacement"
+    directory.mkdir()
+    cache = out / "verification cache"
+    cache.mkdir()
+    plot = directory / "sample.gplot"
+    # Keep the competing file out of the live directory enumeration. Its
+    # removal would make the report depend on readdir order.
+    arrival = out / "incoming"
+    env = dict(probe, VERIFY_REPLACE=str(plot), VERIFY_ARRIVAL=str(arrival))
+    for recursive in (False, True):
+        shutil.copyfile(source, plot)
+        arrival.write_bytes(b"PoS2")
+        target = [directory, "--recursive", "--incremental", cache] if recursive else [plot]
+        result = subprocess.run([binary, "verify", *target, "--config", os.devnull, "--devices", "cpu", "--json"],
+                                env=env, capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert result.returncode == 2 and plot.read_bytes() == b"PoS2", result
+        report = json.loads(result.stdout)
+        if recursive:
+            assert report["failed"] == 1 and not report["verified"] and not list(cache.iterdir()), report
+            report, = report["results"]
+        assert report["status"] == "failed" and "Plot changed while checking it" in report["detail"], report
+
+    # Changing the cache must not redirect writes. Losing the scan root
+    # invalidates the walk even when no persistent cache is requested.
+    for changed in (cache, directory):
+        shutil.copyfile(source, plot)
+        target = [directory, "--recursive"]
+        if changed == cache:
+            target.extend(["--incremental", cache])
+        result = subprocess.run([binary, "verify", *target, "--config", os.devnull, "--devices", "cpu", "--json"],
+                                env=dict(env, VERIFY_DIRECTORY=str(changed), VERIFY_ARRIVAL=str(changed) + ".old"),
+                                capture_output=True, text=True, encoding="utf-8", timeout=90)
+        report = json.loads(result.stdout)
+        assert not list(changed.iterdir()), report
+        if changed == cache:
+            assert result.returncode == 4 and report["verified"] == 1 and not report["failed"], report
+            assert report["history_error"] and report["inventory_status"] == "unavailable", report
+        else:
+            assert result.returncode == 2 and any(Path(row["path"]) == directory and row["status"] == "failed"
+                                                 for row in report["results"]), report
+
+    # Only publication of a changed inventory needs a directory barrier.
+    shutil.copyfile(source, plot)
+    failure = dict(probe, SYNC_DIRECTORY=str(cache), SYNC_PLOT=str(plot), SYNC_FAIL="1")
+    scan = [binary, "verify", directory, "--recursive", "--incremental", cache, "--config", os.devnull, "--json"]
+    result = subprocess.run(scan, env=failure, capture_output=True, text=True, encoding="utf-8", timeout=90)
+    report = json.loads(result.stdout)
+    assert result.returncode == 4 and report["history_error"] and not report["failed"], report
+    assert report["inventory_status"] == "unavailable" and report["verified"] == 1, report
+    assert any(r["status"] == "history-unavailable" and "sync verification history directory" in r["detail"]
+               for r in report["results"]), report
+    repeat = subprocess.run([*scan, "--trials", "120"], env=failure, capture_output=True, text=True,
+                            encoding="utf-8", timeout=90)
+    report = json.loads(repeat.stdout)
+    assert repeat.returncode == 0 and report["verified"] == 1 and report["inventory_status"] == "compared", report
+    assert "observed plot directory sync" not in repeat.stderr and plot.read_bytes() == source.read_bytes()
+
+    # Stop after the new inventory was flushed but before it becomes current.
+    history, = cache.glob("members-v1-*")
+    previous = history.read_bytes()
+    renamed = plot.rename(directory / "new name.gplot")
+    stopped = subprocess.run(scan, env=dict(probe, VERIFY_INTERRUPT_HISTORY="1"), capture_output=True,
+                             text=True, encoding="utf-8", timeout=90)
+    report = json.loads(stopped.stdout)
+    assert stopped.returncode == 4 and report["interrupted"] and report["inventory_status"] == "skipped", report
+    assert not report["history_error"] and history.read_bytes() == previous and not list(cache.glob("*.partial.*"))
+    renamed.rename(plot)
+
+    # A history file that disappears mid-scan must not silently turn this
+    # into an initial scan and publish a new baseline.
+    moved = subprocess.run([*scan, "--trials", "121"], env=dict(env, VERIFY_HISTORY=str(history)),
+                           capture_output=True, text=True, encoding="utf-8", timeout=90)
+    report = json.loads(moved.stdout)
+    assert moved.returncode == 4 and report["history_error"] and not report["failed"], report
+    assert not history.exists() and arrival.read_bytes() == previous
+
+
+def check_batch_helper_startup(binary, out, probe):
+    # A single row runs on the caller even when several NUMA nodes are available.
+    for fmt in ("gplot-v2", "raw-v2"):
+        manifest = out / f"helper-{fmt}.tsv"
+        manifest.write_text(f'18 2 0 0 {fmt} {"ab" * 32} {"00" * 112} . member\n', encoding="utf-8")
+
+        def run(refusal, denied=False):
+            directory = out / f"helper-{fmt}-{refusal}{'-denied' if denied else ''}"
+            directory.mkdir()
+            env = dict(probe, BATCH_THREAD_REFUSAL=refusal, BATCH_THREAD_PERSISTENT="1")
+            if denied:
+                env["BATCH_THREAD_DENIED"] = "1"
+            result = subprocess.run([binary, "batch", manifest, "--config", os.devnull, "--compute", "off",
+                                     "--devices", "cpu", "--no-progress", "--verbose"], env=env, cwd=directory,
+                                    capture_output=True, text=True, encoding="utf-8", timeout=90)
+            return result, directory / "member"
+
+        healthy, expected = run("0")
+        writer, generating, cpu = healthy.stderr.partition("[batch:cpu] generating ")
+        assert healthy.returncode == 0 and expected.is_file() and generating, healthy
+        assert "batch thread attempt " in writer, healthy
+        # Exercise an empty and a partially started pool or CPU team when
+        # available. A one-lane CPU grant needs no generation helpers.
+        for output, code in ((writer, 2), (cpu, 3)):
+            attempts = re.findall(r"batch thread attempt (\d+)", output)[:2]
+            if not attempts:
+                continue
+            for attempt in attempts:
+                reduced, plot = run(attempt)
+                assert reduced.returncode == 0 and f"batch thread attempt {attempt}\n" in reduced.stderr, reduced
+                assert filecmp.cmp(plot, expected, shallow=False), reduced
+            failed, plot = run(attempts[-1], denied=True)
+            assert failed.returncode == code and os.strerror(errno.EPERM) in failed.stderr and not plot.exists(), failed
+    print("CPU and writer thread limits preserved both plot formats", flush=True)
+
+
+def check_bench_helper_startup(binary, out, probe):
+    # Fit one worker even on a multi-node host. Find the first helper for
+    # each team in the disk pass without assuming a fixed writer pool size.
+    args = [binary, "bench", "--config", os.devnull, "-k", "20", "-n", "1", "--warmup", "0",
+            "--devices", "cpu", "--cpu-workers", "1", "-M", "256M", "--no-progress",
+            "--phase-timing", "on", "--compute-only", "-o", out]
+
+    def run(refusal, *extra):
+        result = subprocess.run([*args, *extra], env=dict(probe, BATCH_THREAD_REFUSAL=refusal),
+                                capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert result.returncode == 0 and result.stderr.count("[cpu-tables]") == 2, result
+        return result.stderr
+
+    healthy = run("0", "--verbose")
+    disk = healthy.partition("[bench] steady-state:")[0]
+    _, generating, cpu = disk.partition("[batch:cpu] generating ")
+    generation, timed, sorting = cpu.partition("[cpu-tables]")
+    assert generating and timed, healthy
+    for phase in (generation, sorting):
+        helper = re.search(r"batch thread attempt (\d+)", phase)
+        if not helper:  # A one-lane grant needs no helpers.
+            continue
+        # Refuse only one helper, leaving the RAM pass unaffected. The
+        # comparison must also work without verbose or JSON stage timing.
+        reduced = run(helper[1])
+        assert f"batch thread attempt {helper[1]}\n" in reduced and "disk overhead unavailable" in reduced, reduced
+        if phase == generation:
+            lanes = re.findall(r"\[cpu-tables\] .*lanes=(\d+)", reduced)
+            assert lanes[0] == "1" and int(lanes[1]) > 1, reduced
+
+
 def check_batch_thread_startup(binary, out, probe):
     manifest = out / "worker-team.tsv"
     manifest.write_text("".join(f'18 2 0 0 gplot-v2 {bytes([i + 1] * 32).hex()} {"00" * 112} . m{i}.gplot\n'
                                 for i in range(3)), encoding="utf-8")
-    def run(refusal):
-        directory = out / f"worker-team-{refusal}"
+
+    def run(refusal, denied=False):
+        directory = out / f"worker-team-{refusal}{'-denied' if denied else ''}"
         directory.mkdir()
+        env = dict(probe, BATCH_THREAD_REFUSAL=str(refusal), BATCH_THREAD_PERSISTENT="1")
+        if denied:
+            env["BATCH_THREAD_DENIED"] = "1"
         result = subprocess.run([binary, "batch", manifest, "--config", os.devnull, "--compute", "off",
                                  "--devices", "cpu", "--cpu-workers", "2", "--no-progress", "--verbose"],
-                                env=dict(probe, BATCH_THREAD_REFUSAL=str(refusal)), cwd=directory,
+                                env=env, cwd=directory,
                                 capture_output=True, text=True, encoding="utf-8", timeout=90)
         return result, sorted(directory.glob("*.gplot"))
+
     healthy, plots = run(0)
     assert healthy.returncode == 0 and len(plots) == 3, healthy
     # The compression pool starts before the batch team. Discover its size
@@ -600,10 +1030,48 @@ def check_batch_thread_startup(binary, out, probe):
     attempts = [line.split()[-1] for line in startup.splitlines() if line.startswith("batch thread attempt ")]
     assert len(attempts) >= 2, healthy
     for attempt in attempts[:2]:
-        failed, plots = run(attempt)
+        reduced, retried = run(attempt)
+        assert reduced.returncode == 0 and "Continuing with one CPU worker" in reduced.stderr, reduced
+        assert len(retried) == len(plots) and all(filecmp.cmp(a, b, shallow=False)
+                                                  for a, b in zip(plots, retried)), reduced
+        failed, outputs = run(attempt, denied=True)
         assert failed.returncode == 2 and f"batch thread attempt {attempt}\n" in failed.stderr, failed
-        assert os.strerror(errno.EAGAIN) in failed.stderr and not plots, failed
-    print("Batch worker startup propagated the resource error before publication", flush=True)
+        assert os.strerror(errno.EPERM) in failed.stderr and not outputs, failed
+    print("Batch worker startup recovered from a thread limit and stopped safely on other errors", flush=True)
+
+
+def check_fill_thread_startup(binary, out, farmer, probe):
+    def run(construction, refusal, denied=False):
+        farm = out / f"fill-threads-{construction}-{refusal}{'-denied' if denied else ''}"
+        farm.mkdir()
+        env = dict(probe, BATCH_THREAD_REFUSAL=str(refusal), BATCH_THREAD_PERSISTENT="1")
+        if denied:
+            env["BATCH_THREAD_DENIED"] = "1"
+        result = subprocess.run([binary, "fill", farm, "--config", os.devnull, "--compute", "off",
+                                 "--devices", "cpu", "--workers", "2", "-M", "512M", "-k", "18",
+                                 "-f", farmer, "--pool-ph", "42" * 32, "-S", "ab" * 32,
+                                 "--group-members", "3", "--max-groups", "1", "--max-total-members", "3",
+                                 "--capacity-bytes", "128M", "--leave-free", "0", "--destination-temp", "off",
+                                 "--construction", construction, "--window-bytes", "64K", "--checkpoint-bytes", "64K",
+                                 "--no-progress", "--verbose"], env=env, capture_output=True, text=True, timeout=90)
+        return result, list(farm.glob("*.gplot"))
+
+    healthy, expected = run("incremental", 0)
+    assert healthy.returncode == 0 and len(expected) == 1, healthy
+    # The owner and progress reporter start first. The last three main-thread
+    # launches before generation are two codec helpers and the drive writer.
+    startup, generating, _ = healthy.stderr.partition("generating cpu member")
+    attempts = [line.split()[-1] for line in startup.splitlines() if line.startswith("batch thread attempt ")]
+    assert generating and len(attempts) >= 3, healthy
+    for construction, refusals in (("incremental", attempts[-3:]), ("merged", attempts[-3:-2])):
+        for refusal in refusals:
+            reduced, outputs = run(construction, refusal)
+            assert reduced.returncode == 0 and f"batch thread attempt {refusal}\n" in reduced.stderr, reduced
+            assert len(outputs) == 1 and filecmp.cmp(outputs[0], expected[0], shallow=False), reduced
+    for refusal in attempts[-2:]:
+        failed, outputs = run("incremental", refusal, denied=True)
+        assert failed.returncode == 2 and os.strerror(errno.EPERM) in failed.stderr and not outputs, failed
+    print("Thread-limited fill preserved incremental and merged group bytes", flush=True)
 
 
 def check_publication_sync(binary, out, farmer, probe):
@@ -683,6 +1151,22 @@ def check_publication_sync(binary, out, farmer, probe):
         assert healthy.returncode == 0 and healthy.stderr.count(marker) == 1 and "skipped 5" in healthy.stderr, healthy
         assert [stamp(p) for p in [plot, *siblings]] == before
         if fmt != "gplot-v2-grouped":
+            # Read errors must not turn a complete file into a repair job.
+            unreadable = dict(env, RESUME_READ_FAULT=str(plot))
+            checked = subprocess.run([binary, "verify", plot, "--config", os.devnull, "--json"], env=unreadable,
+                                     capture_output=True, text=True, encoding="utf-8", timeout=90)
+            problem = json.loads(checked.stdout)
+            assert checked.returncode == 2 and problem["status"] == "failed", problem
+            assert "Cannot read plot " + str(plot) in problem["detail"] and "truncated" not in problem["detail"], problem
+            failed = run(unreadable)
+            assert failed.returncode == 3 and "Cannot read plot for resume: " + str(plot) in failed.stderr, failed
+            failed = run(dict(env, RESUME_READ_FAULT=str(siblings[-1])))
+            assert failed.returncode == 3 and failed.stderr.count(marker) == 1 and "skipped 4" in failed.stderr, failed
+            assert "Cannot read plot for resume: " + str(siblings[-1]) in failed.stderr, failed
+            failed = subprocess.run([*batch, "--resume", "--continue-on-error"], env=unreadable,
+                                    capture_output=True, text=True, timeout=90)
+            assert failed.returncode == 3 and "skipped 4" in failed.stderr and str(plot) in failed.stderr, failed
+            assert [stamp(p) for p in [plot, *siblings]] == before
             failed = subprocess.run([*batch, "--resume", "--continue-on-error"], env=faulty,
                                     capture_output=True, text=True, timeout=90)
             assert failed.returncode == 3 and failed.stderr.count(marker) == 1 and not failed.stdout, failed
@@ -691,6 +1175,12 @@ def check_publication_sync(binary, out, farmer, probe):
         # reuse the new file cannot inherit the earlier snapshot's barrier.
         arrival = directory / "incoming"
         siblings[-1].rename(arrival)
+        if fmt != "gplot-v2-grouped":
+            failed = run(dict(env, SYNC_ARRIVAL=str(arrival), SYNC_NEW_PLOT=str(siblings[-1]),
+                              RESUME_READ_FAULT=str(siblings[-1])))
+            assert failed.returncode == 3 and "skipped 4" in failed.stderr, failed
+            assert "Cannot read plot for resume: " + str(siblings[-1]) in failed.stderr and stamp(siblings[-1]) == before[-1], failed
+            siblings[-1].rename(arrival)
         failed = run(dict(faulty, SYNC_ARRIVAL=str(arrival), SYNC_NEW_PLOT=str(siblings[-1])))
         if fmt == "gplot-v2-grouped":
             assert failed.returncode == 2 and not failed.stdout, failed
@@ -887,15 +1377,16 @@ def check_bench_interruption(binary, out, cancel_signal):
 
 
 def check_publication_paths(binary, out, row, common):
-    work = out / "publication paths"
+    directory = out / "publication paths"
+    work = inspection_path(directory)
     work.mkdir()
     manifest = work / ("m" * 250)
-    batch = [binary, "batch", str(manifest), *common]
+    batch = [binary, "batch", str(directory / manifest.name), *common]
 
     def write_rows(fmt, outputs, members=1):
         form = row.replace("gplot-v2", fmt)
         tail = f" {members}" if fmt == "gplot-v2-grouped" else ""
-        manifest.write_text("".join(f"{form} {json.dumps(str(p.parent), ensure_ascii=False)} "
+        manifest.write_text("".join(f"{form} {json.dumps(str(directory / p.parent.relative_to(work)), ensure_ascii=False)} "
                                     f"{json.dumps(p.name, ensure_ascii=False)}{tail}\n" for p in outputs), encoding="utf-8")
 
     for fmt in ("gplot-v2", "raw-v2", "gplot-v2-grouped"):
@@ -918,7 +1409,7 @@ def check_publication_paths(binary, out, row, common):
             stamp = long_output.stat().st_mtime_ns
             subprocess.run([*batch, "--resume", "--max-host-ram", "1"], check=True, capture_output=True, timeout=30)
             assert long_output.stat().st_mtime_ns == stamp and output_entries(work) == {manifest, long_output}
-            subprocess.run([binary, "verify", str(long_output), "--full", "--trials", "100",
+            subprocess.run([binary, "verify", str(directory / long_output.name), "--full", "--trials", "100",
                             "--config", os.devnull], check=True, capture_output=True, timeout=90)
             long_output.unlink()
 
@@ -1013,9 +1504,22 @@ def check_manifest_owner(args, job):
         job.write_bytes(b"invalid manifest\n")
         for options in ((), ("--manifest", job)):
             refused = resume(*options)
-            assert refused.returncode == 2 and "manifest line" in refused.stderr, refused
+            assert refused.returncode == 2 and f"{job}: manifest line 1:" in refused.stderr, refused
     finally:
         job.write_bytes(saved)
+    # A different manifest can stop discovery before the requested job is
+    # identified. Keep both records intact and allow explicit selection.
+    older = job.with_name("xchplot2-job-older.tsv")
+    legacy = b'28 2 0 0 raw-v1 ' + b"bd" * 32 + b' "" . unused.plot2\n'
+    try:
+        older.write_bytes(legacy)
+        refused = resume()
+        assert refused.returncode == 2 and not refused.stdout, refused
+        assert f"{older}: manifest line 1:" in refused.stderr and "--manifest FILE" in refused.stderr, refused
+        assert resume("--manifest", job).returncode == 0
+        assert older.read_bytes() == legacy and job.read_bytes() == saved
+    finally:
+        older.unlink()
     if os.name != "posix":
         return
     if os.geteuid():
@@ -1055,11 +1559,16 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
         assert result.returncode == status, (args, result.stdout, result.stderr)
         return result
 
-    def retry(failure, manifest):
+    native_cpu = ["--strategy", "work-queue", "--tier", "auto"]
+    sycl = "--sycl-cpu-test" in run(binary, "batch", "--help-all").stdout
+    if sycl:
+        native_cpu += ["--sycl-cpu-test", "off"]
+
+    def retry(failure, manifest, host_limit=("--max-host-ram", "536870912")):
         line, = (line for line in failure.stderr.splitlines() if "To resume this job on the CPU, run " in line)
         args = shlex.split(line.split(", run ", 1)[1])
-        assert args == [str(binary), "batch", "--resume", "--devices", "cpu",
-                        "--max-host-ram", "536870912", "--config", os.devnull, "--reserve-ram", "64M", "--", str(manifest)], args
+        assert args == [str(binary), "batch", "--resume", "--devices", "cpu", *native_cpu, "--cpu-workers", "auto",
+                        *host_limit, "--config", str(config), "--reserve-ram", "64M", "--", str(manifest)], args
         run(*args)
 
     config = out / "plot limits.toml"
@@ -1080,7 +1589,19 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
         assert args[-2:] == ["--", str(saved)]
         for key, value in zip(limits[::2], limits[1::2]):
             assert args[args.index(key) + 1] == ("8388608" if key == "--max-host-ram" else str(value)), args
-    options = ["--config", os.devnull, "--compute", "off", "--quiet", "--max-host-ram", "512M", "--reserve-ram", "64M"]
+    defaults = '[batch]\ncpu-workers = "off"\nstrategy = "pipeline"\ntier = "pool"\n'
+    if sycl:
+        defaults += 'sycl-cpu-test = "on"\n'
+    config.write_text(defaults, encoding="utf-8")
+    # A malformed pipeline remains a usage error. A valid team whose devices
+    # disappeared can resume the same job on the CPU without the GPU cap.
+    pipeline = [binary, "batch", saved, "--config", config, "--tier", "auto", "--strategy", "pipeline",
+                "--quiet", "--reserve-ram", "64M", "--max-vram", "1M", "--devices"]
+    invalid = run(*pipeline, "gpu0", status=2)
+    assert "requires 2 or 3 device ids" in invalid.stderr and "To resume this job, run " in invalid.stderr
+    retry(run(*pipeline, "gpu0,gpu1", status=2), saved, host_limit=())
+    assert len(list(capped.glob("*.gplot"))) == 1
+    options = ["--config", config, "--compute", "off", "--quiet", "--max-host-ram", "512M", "--reserve-ram", "64M"]
     failure = run(binary, "plot", *options, "-k", "18", "-n", "2", "-f", farmer, "--pool-ph", "42" * 32,
                   "-o", directory, status=2)
     manifest, = directory.glob("xchplot2-job-*.tsv")
@@ -1090,7 +1611,7 @@ def check_ordinary_gpu_recovery(binary, out, farmer):
     original = (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes())
     missing = second.read_bytes()
     second.unlink()
-    failure = run(binary, "batch", manifest, *options, "--devices", "gpu", "--resume", "--continue-on-error", status=3)
+    failure = run(binary, "batch", manifest, *options, *native_cpu, "--devices", "gpu", "--resume", "--continue-on-error", status=3)
     retry(failure, manifest)
     assert original == (first.stat().st_ino, first.stat().st_mtime_ns, first.read_bytes()) and second.read_bytes() == missing
 
@@ -1107,8 +1628,8 @@ def check_recovery(binary, scratch, cancel_signal):
         if not allocated_console and ctypes.get_last_error() != 5:
             raise ctypes.WinError(ctypes.get_last_error())
     try:
-        with tempfile.TemporaryDirectory(prefix="xchplot2 recovery é-", dir=scratch) as directory:
-            out = Path(directory)
+        with tempfile.TemporaryDirectory(prefix="xchplot2 recovery é-", dir=inspection_path(scratch)) as directory:
+            out = scratch / Path(directory).name
             # These checks exercise local CPU plotting with its ordinary defaults.
             os.environ["XDG_CONFIG_HOME"] = str(out / "empty-compute-settings")
             if sys.platform == "linux" and cancel_signal == signal.SIGINT:
@@ -1199,7 +1720,7 @@ def check_recovery(binary, scratch, cancel_signal):
                 assert job.read_bytes() == saved
                 run([binary, "verify", failed, "--full", "--trials", "100", "--config", os.devnull])
                 print(f"{label} publication failure: correct status, partial cleanup, recovery, and full proofs")
-                check_verify_interruption(binary, failed, log, cancel_signal)
+                check_verify_interruption(binary, failed, cancel_signal)
                 print(f"{label} verification: first signal stopped quality and full proof trials")
                 check_test_interruption(binary, out, cancel_signal)
                 print(f"{label} diagnostic: interrupted before publication")
@@ -1240,12 +1761,19 @@ def check_recovery(binary, scratch, cancel_signal):
                     job.write_text(original, encoding="utf-8")
                     row = next(line for line in job.read_text(encoding="utf-8").splitlines()
                                if line and not line.startswith("#")).rsplit(' "', 2)[0]
-                    check_public_plot_names(binary, out, farmer)
+                    grouped = check_public_plot_names(binary, out, farmer)
                     check_publication_paths(binary, out, row, common)
                     preload = publication_sync_environment(out)
                     if preload:
                         probe = dict(os.environ, **preload)
+                        one, two = pool_pk.glob("*.gplot")
+                        check_verify_index_interruption(binary, out, grouped, probe)
+                        check_verify_replacement(binary, out, one, probe)
+                        check_verify_move(binary, out, one, two, probe)
+                        check_batch_helper_startup(binary, out, probe)
+                        check_bench_helper_startup(binary, out, probe)
                         check_batch_thread_startup(binary, out, probe)
+                        check_fill_thread_startup(binary, out, farmer, probe)
                         check_publication_sync(binary, out, farmer, probe)
                     work = out / "batch limits"
                     work.mkdir()
@@ -1294,7 +1822,7 @@ def check_recovery(binary, scratch, cancel_signal):
                             assert alias.read_bytes() == contents == collision.read_bytes()
                             alias.unlink()
                     assert run(command + ["--max-host-ram", "1"], check=False).returncode != 0
-                    help_text = subprocess.check_output([binary, "--help", "--config", os.devnull],
+                    help_text = subprocess.check_output([binary, "--help-all", "--config", os.devnull],
                                                         stderr=subprocess.STDOUT, text=True, encoding="utf-8")
                     if "--sycl-cpu-test" in help_text:
                         diagnostic = run(command + ["--sycl-cpu-test", "on", "--max-host-ram", "1G"], check=False)
@@ -1325,8 +1853,13 @@ def check_recovery(binary, scratch, cancel_signal):
                         f'{json.dumps(str(work), ensure_ascii=False)} mixed-{i}.gplot\n'
                         for i, (k, strength, group_id) in enumerate(rows)), encoding="utf-8")
                     mixed_paths = [work / f"mixed-{i}.gplot" for i in range(len(rows))]
-                    command = [binary, "batch", str(mixed), *common, "--max-host-ram", "min"]
-                    run(command)
+                    command = [binary, "batch", str(mixed), "--config", os.devnull, "--devices", "cpu",
+                               "--cpu-workers", "2", "--max-host-ram", "min", "--progress"]
+                    plotted = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=True, timeout=180)
+                    first, second, last = [line for line in plotted.stderr.splitlines() if "progress: plot" in line]
+                    for line in (first, second):
+                        assert "batch ETA pending" in line and "s/plot avg" in line and "TiB/s" in line, line
+                    assert "plot 3/3 done (100.0%" in last and "batch ETA ~0s" in last, last
                     assert set(work.glob("mixed-*.gplot")) == set(mixed_paths)
                     controls = out / "independent mixed-row references"
                     controls.mkdir()
@@ -1340,12 +1873,22 @@ def check_recovery(binary, scratch, cancel_signal):
                     # Skip nonadjacent rows without renumbering the pending
                     # work; budget and callbacks apply once to each original row.
                     mixed_paths[1].unlink()
-                    resumed = subprocess.run([binary, "batch", str(mixed), "--resume", "--config", os.devnull,
-                        "--devices", "cpu", "--cpu-workers", "1", "--verbose", "--progress"],
+                    resume = [binary, "batch", str(mixed), "--resume", "--config", os.devnull,
+                              "--devices", "cpu", "--cpu-workers", "1", "--verbose", "--progress"]
+                    resumed = subprocess.run(resume,
                         capture_output=True, text=True, encoding="utf-8", check=True, timeout=180)
                     assert "skipping plot 0:" in resumed.stderr and "skipping plot 2:" in resumed.stderr
                     assert "plot 1 done:" in resumed.stderr
-                    assert "plot 3/3 done (100.0%, 2 skipped," in resumed.stderr
+                    first, second, last = [line for line in resumed.stderr.splitlines() if "progress: plot" in line]
+                    for line in (first, second):
+                        assert "batch ETA pending" in line and "s/plot avg" not in line and "TiB/s" not in line, line
+                    assert "plot 3/3 done (100.0%, 2 skipped," in last and "s/plot avg" in last and "batch ETA ~0s" in last, last
+                    existing = subprocess.run(resume,
+                        capture_output=True, text=True, encoding="utf-8", check=True, timeout=180)
+                    assert "plot 3/3 done (100.0%, 3 skipped, batch ETA ~0s)" in existing.stderr, existing
+                    assert "s/plot avg" not in existing.stderr and "TiB/s" not in existing.stderr, existing
+                    elapsed = re.search(r"wrote 0 plots in (\S+) s; skipped 3", existing.stderr)
+                    assert elapsed and float(elapsed[1]) > 0, existing
 
                     for label_order, sizes in (("middle", (18, 22, 18)), ("first", (22, 22, 18)), ("last", (18, 18, 22))):
                         destination = out / ("mixed admission " + label_order)

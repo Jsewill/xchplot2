@@ -4,6 +4,32 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 26 Tiny with limited RAM and VRAM
+
+When both limits are tight, [Tiny replay](../development/gpu-memory.md#tiny-replay)
+can reuse space in unfinished output to keep more inputs available.
+On a shared RTX 4090, SYCL went from 32 passes to two. Native CUDA
+needed two passes in both builds but rebuilt fewer inputs.
+
+| Backend | Host RAM limit | Before | With reuse | Time saved |
+|---|---:|---:|---:|---:|
+| Native CUDA | 1,024 MiB | 114.97 s | 99.74 s | 13% |
+| SYCL | 1,152 MiB | 151.00 s | 104.33 s | 31% |
+
+Each cell averages two separate Linux `batch` runs at k28, strength 2,
+from process start through writing one plot to RAM and exiting. Both
+development builds used the same CPU affinity, `--tier tiny --max-vram
+1536MiB --vram-margin 256MiB --no-auto-spill`, and the same input.
+The output matched the [reference digest](../../CONTRIBUTING.md#compare-kernel-and-format-changes)
+in every run.
+Other workloads were active. The new SYCL runs took 100.42 and 108.24 s,
+so allow for run-to-run variation.
+
+Leave room for the runtime and the output. Sampled peak GPU memory for
+the plotting process rose from 1,448 to 1,510 MiB on native CUDA and
+fell from 1,628 to 1,508 MiB on SYCL. The RAM drive used another 0.93 GiB
+outside the plotting budget.
+
 ## December 22 grouped plotting with limited VRAM
 
 If you have little free VRAM, leaving more system RAM available can

@@ -2,6 +2,7 @@
 #include "host/DashboardAppearance.hpp"
 #include "host/GroupFarmPace.hpp"
 #include "host/GroupScratchBudget.hpp"
+#include "host/PlotParameters.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -93,6 +95,7 @@ struct GroupOptions : GroupComputeOptions
     std::shared_ptr<group_grow::DashboardWeb> web;
     std::shared_ptr<group_grow::DashboardJob> dashboard_job;
     std::shared_ptr<group_grow::ProgressRegistry> parent_progress;
+    uint64_t parent_assembled = 0;
     std::function<bool()> cancelled;
     std::function<void(std::filesystem::path const&, uint16_t, uint64_t, bool)> on_output;
     // Migration constructs at a private stage and publishes through its journal.
@@ -106,6 +109,7 @@ struct GroupOptions : GroupComputeOptions
     uint64_t farm_adapter_timeout_ms = 180000;
     bool farm_adapter_set = false, farm_adapter_timeout_set = false;
     bool chia_root_set = false, chia_executable_set = false, farming_profile_set = false;
+    bool inherited_chia_paths = false;
     bool deferred_reader_selection = false;
     std::optional<uint64_t> replot_delete_ahead_bytes; // automatic when unset, replacement-first when zero
     std::string replot_objective = "balanced";
@@ -147,6 +151,18 @@ struct GroupOptions : GroupComputeOptions
     std::optional<std::string> farmer, pool_pk, pool_ph, pool_address, seed;
     std::optional<std::string> seed_owner;
     std::optional<uint64_t> k, strength, collection;
+    // A saved job can supply k after compute discovery. Probe with the
+    // smallest compatible member until we know which shapes it needs.
+    std::pair<uint8_t, uint8_t> initial_compute_shape() const
+    {
+        auto const s = strength.value_or(plot_format::min_strength);
+        if (!k)
+            for (auto size : plot_format::sizes)
+                if (supported_plot_strength(size, s)) return {size, uint8_t(s)};
+        auto const size = k.value_or(plot_format::farming_k);
+        validate_plot_parameters(size, s);
+        return {uint8_t(size), uint8_t(s)};
+    }
     bool fixed_collection = false; // Saved fixed assignments and the standalone reference runner.
     bool k_set = false, strength_set = false, collection_set = false;
     // Zero is resolved from available host memory before planning or plotting.
@@ -176,6 +192,13 @@ struct GroupOptions : GroupComputeOptions
     // A reviewed migration runs a single producer. Its CPU generator can
     // inherit the union of the selected NUMA nodes within that same grant.
     std::vector<int> producer_cpu_affinity;
+    auto const& native_cpu_affinity() const
+    {
+        // Keep the original selection available if a pool attaches later.
+        if (!local_compute && local_devices.size() == 1 && !local_devices.front().cpu_affinity.empty())
+            return local_devices.front().cpu_affinity;
+        return producer_cpu_affinity;
+    }
     std::vector<GroupLocalDevice> replot_gpu_devices;
     bool local_compute = false;
     std::string backend = "cpu";
@@ -186,6 +209,17 @@ struct GroupOptions : GroupComputeOptions
     std::string destination_temp = "off";
     bool destination_temp_set = false;
     bool temporary_from_policy = false;
+    std::string_view destination_temp_for(bool separate_scratch) const
+    {
+        if (destination_temp_set || temporary_from_policy) return destination_temp;
+        return separate_scratch ? "off" : "on";
+    }
+    void check_fresh_scratch_limit() const
+    {
+        if (temporary_capacity && temporary.empty() && destination_temp == "off")
+            throw std::runtime_error("--temp-capacity-bytes requires --temp-dir DIR or --destination-temp on. "
+                "To plot without scratch, omit --temp-capacity-bytes.");
+    }
     std::filesystem::path unavailable_scratch;
     bool io_overlap = true, generation_overlap = true, cache_release = true;
     bool window_set = false, checkpoint_set = false, generation_overlap_auto = true;

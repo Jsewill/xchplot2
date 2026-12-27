@@ -21,7 +21,7 @@ struct DiscoveryOptions
     // Empty role only browses. With no identity it lists public broker
     // announcements. Other roles advertise an enrolled broker or worker.
     std::string role;
-    bool browse_workers = false; // Include worker advertisements when browsing several enrolled pools.
+    bool browse_workers = false; // Only status and job inspection need direct worker routes.
     std::vector<Endpoint> listeners;
     bool pairing = false;
     std::function<PairingPolicy()> broker_policy;
@@ -55,6 +55,9 @@ public:
     ComputeDiscovery(ComputeDiscovery const&) = delete;
     ComputeDiscovery& operator=(ComputeDiscovery const&) = delete;
     std::vector<DiscoveredCompute> services() const;
+    // Matching announcements that could not fit the shared candidate table.
+    struct OmittedRoutes { bool brokers, workers; };
+    OmittedRoutes omitted_routes() const;
     AdvertisedPools pools() const;
     // The local broker's latest announcement on one of its actual interfaces.
     std::optional<DiscoveredCompute> announcement() const;

@@ -64,6 +64,7 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     if (!result.automatic_local_compute && result.compute_mode != "off")
     {
         require(selection.device_ids.empty() && selection.pci_device_tiers.empty() && selection.cpu_node_ids.empty(), "--compute-local off conflicts with selected local devices");
+        result.device_set = false;
         return;
     }
     // A single explicit GPU keeps the existing deferred admission: saved
@@ -82,6 +83,18 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
         return;
     }
 #ifdef XCHPLOT2_GROUP_COMMANDS
+    // An unrestricted set follows the same discovery and admission rules as
+    // the default. Keep explicit GPU, PCI and NUMA selections binding.
+    if (selection.use_all_devices && selection.use_all_cpu_nodes &&
+        selection.device_ids.empty() && selection.pci_device_tiers.empty())
+    {
+        result.device_set = false;
+#if !defined(GROW_GPU_BACKEND) || !GROW_GPU_BACKEND
+        result.local_device_backend = "cpu";
+#endif
+        if (!selection.all_gpus_tier.empty()) result.tier = selection.all_gpus_tier;
+        return;
+    }
     std::vector<pos2gpu::GroupLocalDevice> devices;
     bool const cpu_nodes_explicit = !selection.cpu_node_ids.empty();
     auto gpu_ids = selection.device_ids;
@@ -135,6 +148,9 @@ void resolve_group_devices(pos2gpu::GroupOptions& result)
     bool const cpu = std::any_of(devices.begin(), devices.end(), [](auto const& value) { return pos2gpu::is_cpu_device(value.device); });
     bool const gpu = std::any_of(devices.begin(), devices.end(), [](auto const& value) { return !pos2gpu::is_cpu_device(value.device); });
     result.local_device_backend = cpu && gpu ? "auto" : cpu ? "cpu" : gpu ? "gpu" : "";
+    // With no eligible local GPU, pool setup must still use automatic
+    // dispatch rules. A default or superseded index is not a selection.
+    result.device_set = gpu;
     if (devices.size() == 1 && !cpu_nodes_explicit)
     {
         if (gpu) { result.device = uint64_t(devices.front().device); result.tier = devices.front().tier; }
@@ -154,6 +170,10 @@ void load_harvester_profile(pos2gpu::GroupOptions& result, bool migration = fals
 {
     if (result.farming_detect_local)
     {
+        // Ordinary previews already contain the reviewed reader budgets,
+        // including any selected alternatives. Keep the local installation
+        // for monitoring without replacing those budgets with fresh defaults.
+        if (!migration && !result.from_plan.empty()) return;
         group_grow::ChiaDetectionOptions options;
         options.root = result.chia_root; options.executable = result.chia_executable;
         options.discover_chia = result.farm_adapter == "chia";
@@ -239,7 +259,8 @@ void reference_help(char const* program)
         "  --pool-ph HEX             v2 Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
         "  -c, --pool-contract-address ADDRESS  v2 Plot NFT pool contract address\n"
         "  -S, --seed HEX             base seed (required for rollover/additional destinations)\n"
-        "  --k EVEN                  18..28, default 28\n"
+        "  --k EVEN                  " << pos2gpu::plot_format::smallest_k << ".." << pos2gpu::plot_format::largest_k
+        << ", default " << pos2gpu::plot_format::farming_k << "\n"
         "  --strength N              default 2\n"
         "  -g, --collection N        collection number, default 0\n"
         "  -r, --resume              continue/recover an existing destination\n"
@@ -407,12 +428,23 @@ void pos2gpu::configure_group_compute(GroupOptions& result, bool use_saved_pool)
 
 void pos2gpu::configure_group_reader_options(GroupOptions& result, bool migration)
 {
+    require((result.replot_source_roots.empty() && result.replot_exclude_roots.empty() &&
+        !result.replot_max_source_files && !result.replot_max_source_bytes) || migration,
+        "replot source selection requires --replot or a saved migration");
+    require(!result.replot_confirmation || migration, "--replot-confirmation requires --replot or a saved migration");
+    require(!result.replot_verification || migration, "migration verification policy requires --replot or a saved migration");
     require(!result.farm_adapter_set || migration, "--farm-adapter requires inventory, replot review or a saved migration plan");
     require(!result.farm_adapter_timeout_set || migration, "--farm-adapter-timeout-ms requires inventory, replot review or a saved migration plan");
     require(result.harvester_logs.empty() || !migration, "--harvester-log requires an ordinary fill or fill plan");
-    require(result.farming_detect_local || migration || result.pace.kind == group_grow::FillPace::Kind::transition ||
-        (result.chia_root.empty() && result.chia_executable.empty()),
-        "--chia-root and --chia-executable require --harvester local, --pace transition or a migration");
+    // A directory can select a saved migration. Only discard lower-priority
+    // Chia defaults once we know no local reader or pacing query needs them.
+    if (!result.farming_detect_local && !migration && result.pace.kind != group_grow::FillPace::Kind::transition)
+    {
+        require(result.inherited_chia_paths || (result.chia_root.empty() && result.chia_executable.empty()),
+            "--chia-root and --chia-executable require --harvester local, --pace transition or a migration");
+        result.chia_root.clear(); result.chia_executable.clear();
+        result.chia_root_set = result.chia_executable_set = false;
+    }
     load_harvester_profile(result, migration);
     // An imported migration profile can supply compute settings, so resolve its
     // devices and budget only after choosing the applicable profile format.
@@ -422,13 +454,15 @@ void pos2gpu::configure_group_reader_options(GroupOptions& result, bool migratio
     result.deferred_reader_selection = false;
 }
 pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::string_view command,
-    std::optional<uint64_t> configured_delete_ahead)
+    GroupCommandDefaults const& defaults)
 {
     FarmOptionScope scope(command);
     bool const action = scope.action;
-    require(argc > 1 || command == "plan" || command == "status" || action, "destination required; use --help");
+    require(argc > 1 || command == "plan" || command == "fill" || command == "status" || action, "destination required; use --help");
     GroupOptions result;
-    result.replot_delete_ahead_bytes = configured_delete_ahead;
+    result.config_path = defaults.config_path;
+    result.replot_delete_ahead_bytes = defaults.replot_delete_ahead;
+    result.inherited_chia_paths = defaults.inherited_chia_paths;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     result.backend = "auto";
 #endif
@@ -447,6 +481,28 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     uint64_t listed_bytes = 0;
     auto path = [](std::string const& value)
     { return group_grow::file_io::absolute_path(group_grow::file_io::native_path(value)); };
+    auto replot_check = [&](std::string const& key, std::string const& value)
+    {
+        if (key == "--replot-inventory") result.replot_inventory = path(value);
+        else if (key == "--replot-verification") result.replot_verification = value;
+        else if (key == "--replot-confirmation") result.replot_confirmation = value;
+        else if (key == "--replot-proof-first-groups") result.replot_proof_first_groups = number(value.c_str(), key);
+        else if (key == "--replot-proof-every-groups") result.replot_proof_every_groups = number(value.c_str(), key);
+        else if (key == "--replot-source-root" || key == "--replot-exclude-root")
+        {
+            require(!value.empty(), "empty replot source root selector");
+            auto& roots = key == "--replot-source-root" ? result.replot_source_roots : result.replot_exclude_roots;
+            roots.push_back(path(value));
+        }
+        else if (key == "--replot-max-source-files" || key == "--replot-max-source-bytes")
+        {
+            auto& limit = key == "--replot-max-source-files" ? result.replot_max_source_files : result.replot_max_source_bytes;
+            limit = key == "--replot-max-source-files" ? number(value.c_str(), key) : compute_byte_size(value, key);
+            require(limit, key + " must be positive");
+        }
+        else return false;
+        return true;
+    };
     auto destination = [&](std::string const& value, bool positional = true)
     {
         require(!value.empty(), "empty destination path");
@@ -461,6 +517,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         // omit the inventory; --replot-inventory selects one explicitly.
         if (result.replot && fs::is_regular_file(location))
         {
+            require(positional && !result.directory_only, "expected a destination directory: " + value +
+                ". To use a saved inventory, pass --replot-inventory FILE");
             require(result.replot_inventory.empty(), "supply only one replot inventory");
             result.replot_inventory = std::move(location); return;
         }
@@ -483,9 +541,10 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         scope.select(key);
         if ((key == "-M" || key == "--max-host-ram") && i + 1 < argc)
             list_budget = number(argv[i + 1], argv[i]);
+        if (key == "--directory-only" || key == "--no-directory-only") result.directory_only = key == "--directory-only";
         if (key == "--replot" || key == "--replot-inventory" || key == "--no-replot")
         {
-            result.replot_disabled = key == "--no-replot";
+            result.replot_disabled = scope.replot_disabled;
             result.replot = scope.replot;
         }
         if (key == "--replot-proof-worker") proof_worker = true;
@@ -545,12 +604,13 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--compare" || key == "--no-compare")
         {
             require(command == "plan" && !scope.status && !scope.inspection() && !result.replot,
-                "--compare needs an ordinary fill plan. A replot preview already projects deletion timing");
+                result.replot ? key + " is unavailable for replotting. Preview replacement and deletion timing with " +
+                    pos2gpu::shell_program() + " plan DIR --replot." :
+                key == "--no-compare" ? "Omit --no-compare. Only plan can request a hardware comparison." :
+                "To compare resources without starting a fill, run " + pos2gpu::shell_program() + " plan DIR --compare.");
             result.compare = key == "--compare"; continue;
         }
-        if (key == "--directory-only" || key == "--no-directory-only")
-        { result.directory_only = key == "--directory-only"; continue; }
-        if (key == "--replot" || key == "--no-replot") continue;
+        if (key == "--directory-only" || key == "--no-directory-only" || key == "--replot" || key == "--no-replot") continue;
         if (key == "--discover-farm" || key == "--no-discover-farm")
         { result.discover_farm = key == "--discover-farm"; result.discover_farm_set = true; continue; }
         if (key == "--metadata-only") { result.metadata_only = true; continue; }
@@ -627,6 +687,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             }
             require(i + 1 < argc, "missing value for " + key);
             std::string const value = argv[++i];
+            if (replot_check(key, value)) continue;
             if (group_grow::DashboardAppearanceOptions::accepts(key)) result.appearance.set(key, value);
             else if (key == "--group-id") result.group = value;
             else if (key == "--pace")
@@ -660,11 +721,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             }
             else if (key == "--save-plan") result.save_plan = path(value);
             else if (key == "--from-plan" || key == "-F") result.from_plan = path(value);
-            else if (key == "--replot-inventory") result.replot_inventory = path(value);
-            else if (key == "--replot-verification") result.replot_verification = value;
-            else if (key == "--replot-confirmation") result.replot_confirmation = value;
-            else if (key == "--replot-proof-first-groups") result.replot_proof_first_groups = number(value.c_str(), argv[i - 1]);
-            else if (key == "--replot-proof-every-groups") result.replot_proof_every_groups = number(value.c_str(), argv[i - 1]);
             else if (key == "--farm-adapter") { result.farm_adapter = value; result.farm_adapter_set = true; }
             else if (key == "--farm-adapter-timeout-ms")
             { result.farm_adapter_timeout_ms = number(value.c_str(), argv[i - 1]); result.farm_adapter_timeout_set = true; }
@@ -679,17 +735,6 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             {
                 require(result.replot, key + " belongs in a fresh --replot job");
                 result.replot_delete_ahead_bytes = replot_delete_ahead_limit(key, value);
-            }
-            else if (key == "--replot-source-root" || key == "--replot-exclude-root")
-            {
-                require(!value.empty(), "empty replot source root selector");
-                auto& roots = key == "--replot-source-root" ? result.replot_source_roots : result.replot_exclude_roots;
-                roots.push_back(path(value));
-            }
-            else if (key == "--replot-max-source-files" || key == "--replot-max-source-bytes")
-            {
-                auto& limit = key == "--replot-max-source-files" ? result.replot_max_source_files : result.replot_max_source_bytes;
-                limit = number(value.c_str(), argv[i - 1]); require(limit, key + " must be positive");
             }
             else if (key == "--save-profile") result.save_profile = path(value);
             else if (key == "--resource-setting")
@@ -913,6 +958,20 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             "cannot determine an available RAM budget; retry when memory is available or set --max-host-ram");
     }
     bool const farm_command = command == "fill" || command == "plan";
+    // Only an ordinary positional file can select a saved plan. Resolve the
+    // shorthand before validating its selectors, just like --from-plan.
+    if (farm_command && !scope.status && !scope.inspection() && !result.target.empty() && fs::is_regular_file(result.target))
+    {
+        require(result.from_plan.empty() && result.destinations.empty(),
+            "supply a saved plan on its own, without destination directories");
+        require(!result.directory_only && !result.positional_destination_indices.empty(),
+            "expected a destination directory: " + group_grow::file_io::path_text(result.target) +
+            ". To use a saved plan, pass --from-plan FILE");
+        result.from_plan = std::move(result.target); result.target.clear();
+    }
+    if (result.plan_only && !result.repair_only && result.save_plan.empty() && !defaults.save_plan.empty() &&
+        (result.from_plan.empty() || result.replot_revalidate))
+        result.save_plan = path(defaults.save_plan);
     if (result.repair_only)
     {
         require(farm_command && (!result.resume_set || result.resume) && !result.replot &&
@@ -950,10 +1009,32 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(result.mounts_under.empty() || (farm_command && result.from_plan.empty() && !result.inventory &&
         !result.metadata_only && !result.assess_jobs && !result.calibrate && !result.replot_status),
         "--discover-drives selects plan or fill destinations; omit saved previews and inspection modes");
-    require((!result.discover_farm_set && result.farm_configs.empty() && result.excluded_destinations.empty()) ||
-        (farm_command && result.from_plan.empty() && result.manifest.empty() && !result.metadata_only &&
-            !result.assess_jobs && !result.calibrate && !result.replot_status && !result.extend && !result.update && !result.resume),
-        "directory discovery and exclusions require a new plan or fill job");
+    bool const farm_selection = farm_command && !result.metadata_only && !result.assess_jobs &&
+        !result.calibrate && !result.replot_status;
+    require((!result.discover_farm && result.farm_configs.empty()) ||
+        (farm_selection && result.from_plan.empty() && result.manifest.empty() &&
+            !result.extend && !result.update && !result.resume),
+        "--discover-farm and --farm-config require a new plan or fill job");
+    require(result.excluded_destinations.empty() || farm_selection || command == "resume" || command == "retire",
+        "--exclude-destination requires plan, fill, resume or retire");
+    if (command == "resume")
+    {
+        result.replot_disabled = defaults.replot_disabled;
+        for (auto const& [key, value] : defaults.resume_checks)
+        {
+            if (key == "--replot-objective") result.replot_objective = value;
+            else require(replot_check(key, value), "unknown migration constraint " + key);
+        }
+        if (result.replot_objective == "continuity") result.replot_delete_ahead_bytes = 0;
+    }
+    require(!result.replot_confirmation || *result.replot_confirmation == "directory" || *result.replot_confirmation == "file",
+        "--replot-confirmation requires directory or file");
+    require(!result.replot_verification || *result.replot_verification == "structural" || *result.replot_verification == "sampled" ||
+        *result.replot_verification == "strict", "--replot-verification requires structural, sampled or strict");
+    require(!(result.replot_proof_first_groups || result.replot_proof_every_groups) || result.replot_verification == "sampled",
+        "migration proof group schedules require --replot-verification sampled");
+    require(result.replot_verification != "sampled" || result.replot_proof_first_groups.value_or(1) || result.replot_proof_every_groups.value_or(0),
+        "sampled migration verification requires a nonzero first or periodic group count");
     if (result.replot_status || action)
     {
         require(result.compute_mode == "auto" || result.compute_mode == "off", "--compute requires auto or off");
@@ -966,13 +1047,15 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         {
             auto const magic = group_grow::farm::inventory_detail::saved_plan_header(result.target);
             if (magic.starts_with("ordinary-group-farming-v")) result.manifest = std::move(result.target);
-            else
-            {
-                require(!action || group_grow::farm::inventory_detail::is_replot_review(result.target),
-                    "farm control requires an existing job destination, manifest or migration review");
-                result.from_plan = std::move(result.target);
-            }
+            else result.from_plan = std::move(result.target);
             result.target.clear();
+        }
+        if (action && !result.from_plan.empty())
+        {
+            require(group_grow::farm::inventory_detail::is_replot_review(result.from_plan),
+                "A plan preview cannot control a job. Select an existing job destination or its manifest.");
+            require(command != "retire",
+                "A reviewed replot keeps its original drives. Use pause with --destination DIR to stop work on a drive.");
         }
         require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
         require(!result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
@@ -998,12 +1081,13 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             "continuity keeps old plots until replacement. Use --replot-delete-ahead off or choose a different --replot-objective");
         result.replot_delete_ahead_bytes = 0;
     }
+    bool const needs_job = result.extend || result.update || result.cancel_update || !result.relocations.empty();
+    require(!needs_job || !result.resume_set || result.resume,
+        "--no-resume conflicts with --extend, --update, --cancel-update and --relocate. Omit --no-resume to work on the saved job");
+    if (needs_job) result.resume = true;
     require(!result.replot || (farm_command &&
-        result.from_plan.empty() && result.manifest.empty() && !result.resume && !result.extend && result.relocations.empty() && !result.allow_missing),
+        result.from_plan.empty() && result.manifest.empty() && !result.resume && !result.allow_missing),
         "--replot requires plan or fill without an existing job selector");
-    require((result.replot_source_roots.empty() && result.replot_exclude_roots.empty() &&
-        !result.replot_max_source_files && !result.replot_max_source_bytes) || result.replot,
-        "replot source selection belongs in a fresh --replot review");
     if (result.metadata_only || result.assess_jobs || result.calibrate)
     {
         if (result.assess_jobs || result.calibrate)
@@ -1044,33 +1128,26 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         }
         return result;
     }
-    if (farm_command && !result.target.empty() && fs::is_regular_file(result.target))
-    {
-        require(!guided, "--alternative and --upgrade-job require destinations or --manifest, without a saved preview");
-        require(result.from_plan.empty() && result.destinations.empty(),
-            "supply a saved plan on its own, without destination directories");
-        result.from_plan = std::move(result.target); result.target.clear();
-    }
-    bool const verification_options = result.replot_verification || result.replot_proof_first_groups || result.replot_proof_every_groups;
-    require(!result.replot_confirmation || (result.replot &&
-        (*result.replot_confirmation == "directory" || *result.replot_confirmation == "file")),
-        "--replot-confirmation requires directory or file on a fresh --replot job");
-    require(!verification_options || (farm_command && (result.replot || result.replot_revalidate)),
-        "migration verification policy requires a fresh --replot review or saved --revalidate successor");
-    require(!result.replot_verification || *result.replot_verification == "structural" || *result.replot_verification == "sampled" ||
-        *result.replot_verification == "strict", "--replot-verification requires structural, sampled or strict");
-    require(!(result.replot_proof_first_groups || result.replot_proof_every_groups) || result.replot_verification == "sampled",
-        "migration proof group schedules require --replot-verification sampled");
-    require(result.replot_verification != "sampled" || result.replot_proof_first_groups.value_or(1) || result.replot_proof_every_groups.value_or(0),
-        "sampled migration verification requires a nonzero first or periodic group count");
+    // The same saved review can be selected by directory or file. On replay
+    // check_saved_replot_request compares these constraints before any work.
+    bool const saved_migration = farm_command && !result.from_plan.empty() &&
+        group_grow::farm::inventory_detail::is_replot_review(result.from_plan);
+    bool const migration = result.replot || saved_migration;
+    if ((saved_migration || (result.resume && result.from_plan.empty())) &&
+        result.replot_inventory.empty() && !defaults.replay_inventory.empty())
+        result.replot_inventory = path(defaults.replay_inventory);
     std::sort(result.harvester_logs.begin(), result.harvester_logs.end());
     result.harvester_logs.erase(std::unique(result.harvester_logs.begin(), result.harvester_logs.end()), result.harvester_logs.end());
-    if (result.extend || result.update || result.cancel_update || !result.relocations.empty()) result.resume = true;
     require(!result.cancel_update || (command == "fill" && !result.update && !result.extend && result.from_plan.empty() &&
         result.relocations.empty() && !result.plan_only && !result.allow_missing),
         "--cancel-update requires fill with one existing job, without another action");
-    require(!result.target.empty() || !result.mounts_under.empty() || result.discover_farm || !result.farm_configs.empty() || result.replot || (farm_command &&
-        (result.plan_only || result.resume || !result.manifest.empty() || !result.from_plan.empty())), "destination required");
+    bool const has_destination = !result.target.empty() || !result.mounts_under.empty() || result.discover_farm ||
+        !result.farm_configs.empty() || result.replot || (farm_command &&
+        (result.plan_only || result.resume || !result.manifest.empty() || !result.from_plan.empty()));
+    if (!has_destination && command == "fill")
+        throw std::invalid_argument("Choose a destination with " + pos2gpu::shell_program() +
+            " fill DIR. To list candidate drives without plotting, run " + pos2gpu::shell_program() + " plan");
+    require(has_destination, "destination required");
     require((!result.extend && !result.update && !result.allow_missing && result.manifest.empty() && result.relocations.empty()) || farm_command,
         "saved farming job options require plan or fill");
     require(!result.allow_missing || (result.resume && !result.extend && !result.update && result.relocations.empty()),
@@ -1081,9 +1158,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         "--save-plan requires plan or fill --plan-only");
     require(result.save_plan.empty() || result.from_plan.empty() || result.replot_revalidate,
         "--save-plan and --from-plan cannot be combined");
-    require(!result.replot_revalidate || (command == "plan" && !result.from_plan.empty() && !result.save_plan.empty() &&
-        !result.farming_profile_path.empty() && !result.farming_detect_local &&
-        group_grow::farm::inventory_detail::is_replot_review(result.from_plan)),
+    require(!result.replot_revalidate || (command == "plan" && saved_migration && !result.save_plan.empty() &&
+        !result.farming_profile_path.empty() && !result.farming_detect_local),
         "revalidation requires plan --from-plan MIGRATION --harvester UPDATED_PROFILE --save-plan NEW");
     require(result.from_plan.empty() || (result.target.empty() && result.destinations.empty() &&
         result.manifest.empty() && result.relocations.empty() && !result.resume && !result.extend && !result.update && !result.allow_missing),
@@ -1150,33 +1226,35 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(result.construction == "auto" || result.construction == "incremental" ||
             result.construction == "staged" || result.construction == "merged" || result.construction == "external",
             "--construction requires auto, incremental, staged, merged or external");
-    if (!result.destination_temp_set) result.destination_temp = result.temporary.empty() ? "on" : "off";
+    if (!result.destination_temp_set) result.destination_temp = result.destination_temp_for(!result.temporary.empty());
     require(!result.scratch_writes || result.scratch_writes->limit || result.construction != "external",
         "--construction external requires a positive scratch write allowance. Use --construction auto or incremental for a zero allowance");
     require(result.destination_temp == "off" || result.destination_temp == "on" ||
         result.destination_temp == "ssd" || result.destination_temp == "hdd",
         "--destination-temp requires off, on, ssd or hdd");
-    require(!result.temporary_capacity || !result.temporary.empty() || result.destination_temp != "off",
-            "--temp-capacity-bytes requires --temp-dir or --destination-temp");
-    // Farm commands resolve saved scratch permissions and eligible destination media in farming_arguments.
+    // A saved farm can still have checkpoint scratch to cap when the user
+    // turns off all new scratch. Resolve the job in farming_arguments first.
+    if (!result.directory_farm || migration || result.inventory) result.check_fresh_scratch_limit();
     require(result.directory_farm || result.construction != "external" || result.resume || !result.temporary.empty() || result.destination_temp != "off",
             "fresh external construction requires --temp-dir PATH or --destination-temp on");
     require(result.fixtures.empty() || result.backend != "gpu", "fixtures cannot use a GPU producer");
     require(result.window > 0, "--window-bytes must be greater than zero bytes");
     require(result.max_ram >= 16 * mib, "--max-host-ram must be at least 16 MiB (16777216 bytes)");
-    require(!result.k || pos2gpu::supported_plot_k(*result.k), "k must be even in [18, 28]");
-    require(!result.strength || pos2gpu::supported_plot_strength(result.k.value_or(28), *result.strength),
-        "strength must be in [2, min(17, k - 3)]");
+    pos2gpu::validate_plot_parameters(result.k.value_or(pos2gpu::plot_format::farming_k),
+        result.strength.value_or(pos2gpu::plot_format::min_strength));
     require(!result.collection || *result.collection <= 255, "invalid collection number");
+    // Cancelling a policy request does not start plotting or need a device.
+    if (result.cancel_update) return result;
     // A destination can select either an ordinary fill or its private migration
     // review. The latter can also hand a completed job back to ordinary fill.
     result.deferred_reader_selection = farm_command && !result.replot && result.from_plan.empty() && result.manifest.empty() &&
-        (directory_target || !result.destinations.empty() || !result.mounts_under.empty() || result.discover_farm || !result.farm_configs.empty()) &&
+        (directory_target || result.resume || !result.destinations.empty() || !result.mounts_under.empty() ||
+            result.discover_farm || !result.farm_configs.empty()) &&
         (result.farm_adapter_set || result.farm_adapter_timeout_set || result.chia_root_set || result.chia_executable_set ||
-            result.farming_profile_set || !result.harvester_logs.empty());
-    if (!result.deferred_reader_selection)
-        configure_group_reader_options(result, result.replot || (!result.from_plan.empty() &&
-            group_grow::farm::inventory_detail::is_replot_review(result.from_plan)));
+            result.farming_profile_set || !result.harvester_logs.empty() || result.replot_confirmation || result.replot_verification ||
+            !result.replot_source_roots.empty() || !result.replot_exclude_roots.empty() ||
+            result.replot_max_source_files || result.replot_max_source_bytes);
+    if (!result.deferred_reader_selection) configure_group_reader_options(result, migration);
     if (result.directory_farm && !farm_command)
     {
         result.target = fs::canonical(result.target);

@@ -30,16 +30,23 @@ inline void select_positional_farming_mounts(Arguments& args, std::map<fs::path,
 {
     bool const explicit_resume = (args.command == "plan" || args.command == "fill") && args.resume_set && args.resume;
     bool const management = args.replot_status || !args.farm_action.empty() || args.update || args.extend || args.cancel_update || explicit_resume;
-    if (args.directory_only || (!management && args.command != "plan" && args.command != "fill") ||
+    if ((!management && args.command != "plan" && args.command != "fill") ||
         !args.from_plan.empty() || !args.manifest.empty() || args.inventory || args.replot || args.metadata_only ||
         args.assess_jobs || args.calibrate || !args.relocations.empty() || args.upgrade_job || !args.farming_alternative.empty()) return;
 
     auto positions = args.positional_destination_indices;
+    // A selectorless control addresses the current directory. Keep that
+    // member for exclusions and private reviews even without a parent map.
+    if (management && args.target.empty() && args.destinations.empty() && args.mounts_under.empty() &&
+        !args.discover_farm && args.farm_configs.empty())
+    {
+        args.target = fs::current_path();
+        positions.push_back(0);
+    }
+    if (args.directory_only || positions.empty()) return;
     std::vector<fs::path> inputs;
     if (!args.target.empty()) inputs.push_back(args.target);
     inputs.insert(inputs.end(), args.destinations.begin(), args.destinations.end());
-    if (inputs.empty() && management) { inputs.push_back(fs::current_path()); positions.push_back(0); }
-    if (positions.empty()) return;
     FarmingPathExclusions const exclusions(args.excluded_destinations);
     std::vector<fs::path> roots;
     std::vector<fs::path> parent(inputs.size());
@@ -166,6 +173,10 @@ inline void discover_farm_destinations(Arguments& args, std::map<fs::path, std::
     bool const configured = args.discover_farm || !args.farm_configs.empty() ||
         (args.replot && args.replot_inventory.empty() && !args.discover_farm_set);
     if (!configured && args.mounts_under.empty() && args.excluded_destinations.empty() && args.positional_mount_roots.empty()) return;
+    // Exclusions protect a saved selection too. Only its loader knows the
+    // recorded destinations and scratch roots, including any offline members.
+    if (!configured && args.mounts_under.empty() && args.target.empty() && args.destinations.empty() &&
+        (!args.from_plan.empty() || !args.manifest.empty())) return;
     std::vector<fs::path> roots;
     std::set<std::string> identities;
     bool const inventory_scope = args.inventory || args.replot;

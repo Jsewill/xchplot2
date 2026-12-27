@@ -11,12 +11,15 @@
 #include "host/GroupDashboard.hpp"
 #include "host/Json.hpp"
 #include "host/PlotNames.hpp"
+#include "host/PlotParameters.hpp"
+#include "device_options.hpp"
 #include "plot_directory.hpp"
 #include "pos2_keygen.h"
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputeSession.hpp"
 #endif
+#include <cerrno>
 #include <map>
 #include <set>
 
@@ -37,7 +40,14 @@ struct Report
     }
     int print(bool json, bool quiet) const
     {
-        if (json) std::cout << "{\"ok\":" << (failed ? "false" : "true") << ",\"checks\":[";
+        if (json)
+        {
+            std::cout << "{\"ok\":" << (failed ? "false" : "true") << ",\"plot_format\":";
+            write_json_text(std::cout, plot_format::current);
+            std::cout << ",\"gpu_build\":";
+            write_json_text(std::cout, gpu_build);
+            std::cout << ",\"checks\":[";
+        }
         bool first = true;
         for (auto const& check : checks)
         {
@@ -86,7 +96,7 @@ inline void compare_paths(Report& report, std::vector<std::filesystem::path> con
     auto warn = [&](size_t& count, char const* name, fs::path const& path, std::string message = {}) {
         if (++count <= 3 || verbose) report.add(name, "warning", io::path_text(path) + message);
     };
-    plot_directory::walk(roots, true, [&](fs::path const& path, io::Stat const&) {
+    auto const changed = plot_directory::walk(roots, true, [&](fs::path const& path, io::Stat const&) {
         auto entry = loaded.extract(path);
         if (entry.empty()) { warn(absent, "Not listed by Chia", path); return true; }
 #ifdef XCHPLOT2_GROUP_COMMANDS
@@ -106,6 +116,8 @@ inline void compare_paths(Report& report, std::vector<std::filesystem::path> con
         warn(unreadable, "Scan incomplete", path, std::string("  ") + reason);
     });
     if (cancel_requested()) { report.add("Plot paths", "error", "Scan interrupted."); return; }
+    if (!changed.empty()) warn(unreadable, "Scan incomplete", changed,
+        "  Directory contents changed during the scan. Retry after moves or plotting finish.");
     std::set<fs::path> selected(roots.begin(), roots.end());
     for (auto const& [path, plot] : loaded)
     {
@@ -303,6 +315,64 @@ inline void check_compute(Report& report, std::string const& directory, bool liv
 }
 #endif
 
+inline std::filesystem::path check_chia_config(Report& report, std::filesystem::path const& supplied, bool required)
+{
+    using namespace group_grow;
+    namespace fs = std::filesystem;
+    std::error_code error;
+    fs::path root, file;
+    try
+    {
+        root = profile_detail::chia_root(supplied);
+        if (!root.empty()) file = root / "config/config.yaml";
+    }
+    catch (fs::filesystem_error const& e) { file = e.path1(); error = e.code(); }
+    if (!root.empty() && fs::is_regular_file(file, error) && std::ifstream(file))
+    {
+        report.add("Chia config", "ok", file_io::path_text(root));
+        return root;
+    }
+    if (!required && supplied.empty() && (file.empty() || error == std::errc::no_such_file_or_directory))
+        report.add("Chia config", "info", "No local configuration found. You can still plot with fill DIR -f FARMER_KEY -c POOL_ADDRESS.");
+    else
+    {
+        auto detail = file.empty() ? "No Chia root found" : file_io::path_text(file) + "  " +
+            (error ? error.message() : "Cannot read the configuration file");
+        report.add("Chia config", required || !supplied.empty() ? "error" : "warning",
+            detail + ". Check the path and permissions or set --chia-root DIR for the local Chia farm.");
+    }
+    return {};
+}
+
+inline std::filesystem::path check_chia_cli(Report& report, std::filesystem::path const& supplied, bool required)
+{
+    using namespace group_grow;
+    namespace fs = std::filesystem;
+    std::error_code error;
+    auto const executable = supplied.empty() ? profile_detail::find_chia_executable() : fs::canonical(supplied, error);
+    bool found = !executable.empty() && fs::is_regular_file(executable, error);
+#ifndef _WIN32
+    if (found && ::access(executable.c_str(), X_OK))
+    {
+        error = {errno, std::generic_category()};
+        found = false;
+    }
+#endif
+    if (found)
+    {
+        report.add("Chia CLI", "ok", file_io::path_text(executable));
+        return executable;
+    }
+    if (!supplied.empty())
+        report.add("Chia CLI", "error", file_io::path_text(supplied) + "  " +
+            (error ? error.message() : "Expected a regular file") +
+            ". Check that this account can execute the file or set --chia-executable FILE to the installed Chia CLI.");
+    else
+        report.add("Chia CLI", required ? "error" : "info", required ? profile_detail::chia_executable_not_found :
+            "No Chia CLI found. It's optional for a new plot destination. Replotting and live checks use the harvester.");
+    return {};
+}
+
 inline void check_solver(Report& report, group_grow::ChiaDetectionOptions const& options,
                          std::filesystem::path const& root, group_grow::profile_detail::ChiaConfig const& config)
 {
@@ -451,9 +521,24 @@ int run(std::span<std::string const> tokens, Help help)
     if (inspect) throw std::invalid_argument("doctor --inspect needs a build with farm support");
 #endif
     Report report;
+    if (!json) {
+        report.add("GPU build", "info", gpu_build);
+        report.add("Plot format", "info", std::string(plot_format::current));
+    }
     auto const memory = profile_detail::memory_bound();
-    report.add("Host", "info", std::to_string(profile_detail::logical_cpus()) + " logical CPUs. " +
+    auto const visible = profile_detail::affinity_cpus();
+    double allowance = 0;
+    auto const threads = profile_detail::cgroup_cpu_limit(visible, &allowance);
+    report.add("Host", "info", std::to_string(visible) + (visible == 1 ? " logical CPU visible. " : " logical CPUs visible. ") +
         (memory.observed ? dashboard_bytes(memory.available) + " RAM available." : "Available RAM could not be determined."));
+    if (allowance < visible)
+        report.add("CPU limit", "info", "This process shares a Linux quota of " +
+            (allowance < 0.01 ? std::string("less than 0.01") : dashboard_number(allowance, allowance == threads ? 0 : 2)) +
+            (allowance == 1 ? " CPU. " : " CPUs. ") + "Automatic CPU plotting uses up to " + std::to_string(threads) +
+            (threads == 1 ? " thread." : " threads."));
+    if (memory.reclaim_limited)
+        report.add("Memory limit", "info", "Linux memory.high limits the available RAM shown here. "
+            "Check MemoryHigh for this service or its parent slice if you expected more.");
     try
     {
         auto const devices = list_gpu_devices();
@@ -479,8 +564,8 @@ int run(std::span<std::string const> tokens, Help help)
     {
         try
         {
-            auto const root = fs::canonical(path);
-            if (!fs::is_directory(root)) throw std::runtime_error("expected a directory");
+            auto const root = file_io::resolved_path(path);
+            if (!fs::is_directory(private_storage_path(root))) throw std::runtime_error("expected a directory");
             if (supplied.insert(root).second) roots.push_back(root);
         }
         catch (std::exception const& e)
@@ -510,7 +595,7 @@ int run(std::span<std::string const> tokens, Help help)
         }
         try
         {
-            auto const space = fs::space(path);
+            auto const space = fs::space(private_storage_path(path));
             auto detail = file_io::path_text(path) + "  " + dashboard_bytes(space.available) + " available.";
             if (!entry.issue.empty()) detail += " " + entry.issue + ". Check mount options and directory permissions.";
             report.add(supplied.contains(path) ? "Storage" : "Storage selected by fill",
@@ -537,23 +622,10 @@ int run(std::span<std::string const> tokens, Help help)
     }
     try
     {
-        auto const root = profile_detail::chia_root(options.root);
-        bool const config = !root.empty() && fs::is_regular_file(root / "config/config.yaml") && bool(std::ifstream(root / "config/config.yaml"));
-        auto const executable = options.executable.empty() ? profile_detail::find_chia_executable() : fs::canonical(options.executable);
-        bool found = !executable.empty() && fs::is_regular_file(executable);
-#ifndef _WIN32
-        if (found && ::access(executable.c_str(), X_OK)) found = false;
-#endif
-        bool const needs_config = replot || live || !options.root.empty();
-        bool const needs_cli = replot || live || !options.executable.empty();
-        report.add("Chia config", config ? "ok" : needs_config ? "error" : "info",
-            config ? file_io::path_text(root) : needs_config ?
-            "No readable config/config.yaml. Set --chia-root DIR for the local Chia farm." :
-            "No local configuration found. You can still plot with fill DIR -f FARMER_KEY -c POOL_ADDRESS.");
-        report.add("Chia CLI", found ? "ok" : needs_cli ? "error" : "info",
-            found ? file_io::path_text(executable) : needs_cli ? profile_detail::chia_executable_not_found :
-            "No Chia CLI found. It's optional for a new plot destination. Replotting and live checks use the harvester.");
-        if (live && config && found)
+        auto const root = check_chia_config(report, options.root, replot || live);
+        auto const executable = check_chia_cli(report, options.executable, replot || live);
+        bool const ready = !root.empty() && !executable.empty();
+        if (live && ready)
         {
             options.executable = executable;
             std::vector<LoadedPlot> loaded;
@@ -576,7 +648,7 @@ int run(std::span<std::string const> tokens, Help help)
             if (farm.inventory_available && !roots.empty())
                 compare_paths(report, roots, loaded, farm.inventory_v1_files + farm.inventory_v2_files, verbose, inspect);
         }
-        else if (replot && !live && found && config) report.add("Harvester", "info", "Use --live to check loaded plots.");
+        else if (replot && ready) report.add("Harvester", "info", "Use --live to check loaded plots.");
         else if (!contract_hash.empty()) report.add("Plot NFT", "warning", "Address format is valid. Restore access to Chia to check the contract.");
     }
     catch (std::exception const& e)
@@ -584,11 +656,17 @@ int run(std::span<std::string const> tokens, Help help)
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
     try
     {
+        if (!compute_directory.empty())
+            compute_directory = file_io::path_text(file_io::absolute_path(file_io::native_path(compute_directory)));
         check_compute(report, compute_directory, live, verbose, memory.observed ? memory.available : options.max_memory_bytes,
             std::chrono::steady_clock::now() + options.timeout);
     }
     catch (std::exception const& e)
-    { report.add("Compute", "warning", std::string(e.what()) + ". Check " + pos2gpu::shell_program() + " compute status or use --compute off."); }
+    {
+        auto command = shell_program() + " compute status";
+        if (!compute_directory.empty()) command += " --directory " + shell_argument(compute_directory);
+        report.add("Compute", "warning", std::string(e.what()) + ". For a local fill, add --compute off. Check the pool with " + command);
+    }
 #endif
     if (replot) report.add("Replot", "info", "Run " + pos2gpu::shell_program() + " plan --replot with the same paths to review deletion and storage limits.");
     return report.print(json, quiet);

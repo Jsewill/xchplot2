@@ -15,6 +15,7 @@
 #include "host/DashboardPreferences.hpp"
 #include "host/WindowsFile.hpp"
 #include "host/GroupPlotter.hpp"
+#include "host/ShellArgument.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/VramBudget.hpp"
 #include "pos2_keygen.h"
@@ -29,6 +30,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <set>
 #include <sstream>
@@ -95,6 +97,7 @@ pos2gpu::GpuPlotOptions last_test_options;
 int batch_calls = 0;
 #ifdef XCHPLOT2_GROUP_COMMANDS
 pos2gpu::GroupOptions last_group_options;
+std::optional<pos2gpu::GroupIndexLimit> group_index_failure;
 int group_calls = 0;
 std::vector<std::filesystem::path> checked_group_directories;
 std::vector<std::filesystem::path> checked_group_paths;
@@ -106,6 +109,7 @@ bool fail_remaining = false;
 bool throw_remaining = false;
 bool lose_gpu = false;
 bool sample_shared_gpu = false;
+std::filesystem::path disappearing_bench_directory;
 class TestGpuUnavailable : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -153,8 +157,15 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
     ++batch_calls; last_options = opts; last_entries = entries;
     BatchResult result;
     WorkerTimeline worker;
+    if (opts.device_ids.size() > 1 && (opts.shard_plot || opts.pipeline_plot)) {
+        worker.device_id = opts.device_ids.front();
+        worker.team_devices = opts.device_ids;
+        worker.team_strategy = opts.shard_plot ? "shard-plot" : "pipeline-plot";
+        // Stage placement can differ from the requested device order.
+        if (opts.pipeline_plot) std::reverse(worker.team_devices.begin(), worker.team_devices.end());
+    }
     for (auto const& entry : entries) {
-        auto const path = std::filesystem::path(entry.out_dir) / entry.out_name;
+        auto const path = group_grow::file_io::native_path(entry.out_dir) / group_grow::file_io::native_path(entry.out_name);
         if (opts.skip_existing && std::filesystem::exists(path)) {
             ++result.plots_skipped;
             if (opts.on_plot_ready) opts.on_plot_ready(entry);
@@ -181,6 +192,8 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries, BatchOptions const
         if (opts.on_plot_ready) opts.on_plot_ready(entry);
         worker.completion_seconds.push_back(worker.completion_seconds.size() + 1);
     }
+    if (!disappearing_bench_directory.empty())
+        assert(std::filesystem::remove(disappearing_bench_directory));
     if (sample_shared_gpu) {
         // The shared RTX 4090 finished the queue while board-wide usage rose
         // 5,074 MiB, above the worker's 4,808 MiB allowance.
@@ -219,7 +232,12 @@ void check_group_output_directory(std::filesystem::path const& directory)
 void check_group_output_path(std::filesystem::path const& path)
 { checked_group_paths.push_back(path); }
 BatchResult run_group_batch(std::vector<BatchEntry> const& entries, BatchOptions const& opts, GroupOptions group)
-{ ++group_calls; last_group_options = group; return run_batch(entries, opts); }
+{
+    ++group_calls;
+    last_group_options = group;
+    if (group_index_failure) throw *group_index_failure;
+    return run_batch(entries, opts);
+}
 int run_compute_broker(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 int run_compute_worker(int argc, char** argv, std::string_view)
@@ -239,16 +257,24 @@ int run_compute_service(int argc, char** argv, bool, bool)
 int run_compute_firewall(int argc, char** argv)
 { last_compute.assign(argv, argv + argc); return 0; }
 #endif
-VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full, VerifyDevices const& devices)
+VerifyResult verify_plot_file(std::string const& path, size_t trials, bool full, VerifyDevices const& devices,
+                             VerifyProgress const& progress)
 {
     verified_trials = trials; verified_full = full; verified_devices = devices;
     VerifyResult result;
     result.trials = trials;
+    result.member_count = 1;
     if (path == "no-chains.gplot") return result;
     if (path == "invalid-proof.gplot") throw std::runtime_error("Quality chain has no valid full proof");
     result.challenges_with_proof = result.proofs_found = 1;
+    result.members_sampled = 1;
+    if (path.ends_with("partial-sample.gplot")) result.member_count = 2;
+    if (path.ends_with("unavailable.gplot")) throw VerifyDeviceError("GPU unavailable. Retry with --devices cpu.");
+    if (path.ends_with("low-ram.gplot")) throw VerifyResourcesUnavailable("Free memory and retry.");
+    if (progress) progress(0, 0, result.member_count);
     if (full) {
         result.full_proofs_validated = 1;
+        result.min_full_proofs_per_member = result.member_count == 1;
         if (path == "gpu-fallback.gplot") result.device_warnings.emplace_back("GPU candidate search failed");
         else result.proof_gpu_devices = devices.gpu_ids;
         if (result.proof_gpu_devices.empty()) result.cpu_candidate_searches = 1;
@@ -409,6 +435,7 @@ int main(int argc, char** argv)
             }
             auto const [help_status, help] = capture({"doctor", "--json", "--help"});
             assert(help_status == 0 && help.find("Usage:") != std::string::npos && gpu_discovery_calls == before);
+            assert(help.find("--verbose") != help.npos && help.find("--verbose") == help.rfind("--verbose"));
             std::filesystem::create_directory(dir / "mounted");
             {
                 auto const scan = dir / "scan";
@@ -430,7 +457,71 @@ int main(int argc, char** argv)
                     [](auto const&, auto const&) { assert(false); });
                 assert(seen.size() == 3 && seen.contains(scan / ".xchplot2-farm" / "copy.gplot"));
             }
+            {
+                auto const scan = dir / "changing";
+                auto const first = scan / "first", second = scan / "second";
+                for (auto const& drive : {first, second}) {
+                    std::filesystem::create_directories(drive);
+                    put(drive / "member.gplot", "plot");
+                }
+                // Both directories have been queued before either is visited.
+                std::filesystem::path replaced, failed;
+                pos2gpu::plot_directory::walk({scan}, false,
+                    [&](auto const& path, auto const&) {
+                        assert(replaced.empty());
+                        replaced = path.parent_path() == first ? second : first;
+                        std::filesystem::rename(replaced, dir / "offline");
+                        std::filesystem::create_directory(replaced);
+                        return true;
+                    }, [&](auto const& path, char const* reason) {
+                        assert(failed.empty() && std::string_view(reason).find("mount") != std::string_view::npos);
+                        failed = path;
+                    });
+                assert(!replaced.empty() && failed == replaced);
+                // The first drive can also be unplugged after its files
+                // were checked while we are still scanning the second.
+                put(replaced / "member.gplot", "replacement");
+                replaced.clear();
+                failed.clear();
+                pos2gpu::plot_directory::walk({scan}, false,
+                    [&](auto const& path, auto const&) {
+                        if (replaced.empty()) replaced = path.parent_path();
+                        else {
+                            assert(path.parent_path() != replaced);
+                            std::filesystem::rename(replaced, dir / "unmounted");
+                            std::filesystem::create_directory(replaced);
+                        }
+                        return true;
+                    }, [&](auto const& path, char const* reason) {
+                        assert(failed.empty() && std::string_view(reason).find("mount") != std::string_view::npos);
+                        failed = path;
+                    });
+                assert(!replaced.empty() && failed == replaced);
+                // Doctor can receive these same drives as separate roots.
+                // Check both the still-pending drive and the completed one.
+                for (bool before : {true, false}) {
+                    put(first / "member.gplot", "first");
+                    put(second / "member.gplot", "second");
+                    replaced.clear(); failed.clear();
+                    size_t visits = 0;
+                    pos2gpu::plot_directory::walk({first, second}, true,
+                        [&](auto const& path, auto const&) {
+                            ++visits;
+                            if (visits == 1) replaced = before ? (path.parent_path() == first ? second : first) : path.parent_path();
+                            if (visits == (before ? 1u : 2u)) {
+                                std::filesystem::rename(replaced, dir / (before ? "queued-root" : "finished-root"));
+                                std::filesystem::create_directory(replaced);
+                            }
+                            return true;
+                        }, [&](auto const& path, char const* reason) {
+                            assert(failed.empty() && std::string_view(reason).find("mount") != std::string_view::npos);
+                            failed = path;
+                        });
+                    assert(visits == (before ? 1u : 2u) && failed == replaced);
+                }
+            }
             auto const [ok, report] = capture({"doctor", "--json", dir.string()});
+            assert(report.find(std::string("\"gpu_build\":\"") + pos2gpu::gpu_build + '"') != report.npos);
             assert(ok == 0 && report.find("\"ok\":true") != std::string::npos && report.find("Storage") != std::string::npos);
 #ifdef XCHPLOT2_GROUP_COMMANDS
             assert(report.find("Storage selected by fill") != report.npos && report.find("read-only mount") != report.npos &&
@@ -452,6 +543,24 @@ int main(int argc, char** argv)
             assert(!std::filesystem::exists(dir / "mounted" / ".xchplot2"));
             assert(!std::filesystem::exists(dir / ".xchplot2"));
             assert(cli({"doctor", "--replot", "--chia-root", (dir / "absent").string()}) == 2);
+            auto const [missing, checks] = capture({"doctor", "--quiet", "--chia-root", (dir / "no-root").string(),
+                                                    "--chia-executable", (dir / "no-cli").string()});
+            assert(missing == 2 && checks.find("[error] Chia config") != checks.npos && checks.find("no-root") != checks.npos &&
+                checks.find("--chia-root") != checks.npos && checks.find("[error] Chia CLI") != checks.npos &&
+                checks.find("no-cli") != checks.npos && checks.find("--chia-executable") != checks.npos);
+#ifndef _WIN32
+            auto const reader = dir / "reader";
+            std::filesystem::create_directories(reader / "config");
+            put(reader / "config/config.yaml", "private content");
+            std::filesystem::permissions(reader / "config", std::filesystem::perms::none);
+            auto const [blocked, restricted] = capture({"doctor", "--json", "--chia-root", reader.string(),
+                                                       "--chia-executable", manifest.string()});
+            if (::access((reader / "config").c_str(), X_OK))
+                assert(restricted.find("\"name\":\"Chia config\",\"status\":\"error\"") != restricted.npos);
+            std::filesystem::permissions(reader / "config", std::filesystem::perms::owner_all);
+            assert(blocked == 2 && restricted.find("\"name\":\"Chia CLI\",\"status\":\"error\"") != restricted.npos &&
+                restricted.find("execute") != restricted.npos && restricted.find("private content") == restricted.npos);
+#endif
             assert(cli({"doctor", "--inspect", dir.string()}) == 1);
             assert(cli({"doctor", "--inspect", "--live"}) == 1);
             assert(cli({"doctor", "--inspect", "--no-inspect", dir.string()}) == 0);
@@ -528,9 +637,49 @@ int main(int argc, char** argv)
     put(empty_manifest, "# unfinished job\n");
     assert(cli({"batch", empty_manifest.string(), "--resume", "--config", config.string()}) == 2);
     put(config, "");
-    assert(cli({"--help", "--config", config.string()}) == 0);
-    assert(cli({"-h", "--config", config.string()}) == 0);
     put(config, "this is not valid configuration\n");
+    {
+        auto const* program = "user's tools/xchplot2-cuda";
+        auto const quoted = pos2gpu::shell_program(program);
+        auto help = [&](std::vector<std::string> command)
+        {
+            command.insert(command.end(), {"--config", config.string()});
+            auto const [code, text] = capture(command, nullptr, program);
+            assert(code == 0);
+            return text;
+        };
+        assert(help({"--help"}).starts_with("Usage: " + quoted + " COMMAND"));
+        assert(help({"--help-all"}).find(quoted + " verify ") != std::string::npos);
+        auto const verify = help({"verify", "--help"});
+        assert(verify.starts_with("Usage: " + quoted + " verify ") &&
+            verify.find(quoted + " verify --recursive") != std::string::npos &&
+            verify.find("Use " + quoted + " verify --help-all") != std::string::npos);
+        std::string error;
+        assert(help({"batch", "--help-all"}).find(quoted + " batch ") != std::string::npos);
+        assert(capture({"batch"}, &error, program).first != 0 &&
+            error.find("Usage: " + quoted + " batch ") != std::string::npos);
+    }
+    {
+        auto const [status, index] = capture({"--help", "--config", config.string()});
+        assert(status == 0 && index.starts_with("Usage:") && index.find("devices -v") != index.npos &&
+            index.find("--devices cpu") != index.npos && index.find("--help-all") != index.npos &&
+            index.find("will not be valid on Chia mainnet") != index.npos);
+        assert(capture({"-h", "--config", config.string()}).second == index);
+        auto const [full_status, full] = capture({"--help-all", "--config", config.string()});
+        assert(full_status == 0 && full.find("--max-host-ram") != full.npos && index.find("--max-host-ram") == index.npos);
+#ifdef XCHPLOT2_GROUP_COMMANDS
+        assert(index.find("plan DIR") != index.npos && index.find("compute join") != index.npos);
+#else
+        assert(index.find("fill DIR") == index.npos && index.find("compute join") == index.npos);
+#endif
+#ifdef XCHPLOT2_DESKTOP_COMMANDS
+        assert(index.find("practice") != index.npos && index.find("market") != index.npos);
+#else
+        assert(index.find("practice") == index.npos && index.find("market") == index.npos);
+#endif
+        auto const compute = capture({"compute", "--help"}, nullptr, "xchplot2-cuda");
+        assert(compute.first == 0 && compute.second.find("xchplot2-cuda") != compute.second.npos);
+    }
 #ifdef XCHPLOT2_GROUP_COMMANDS
     for (auto const* command : {"plan", "fill", "status", "compute"})
         assert(capture({command, "--help", "--config", config.string()}).first == 0);
@@ -616,7 +765,9 @@ int main(int argc, char** argv)
     assert(last_test_options.memo.empty());
     assert(cli({"test", "18", std::string(64, 'a'), "2", "0", "0", "1", "--no-verbose", "--config", config.string()}) == 0);
     assert(!last_test_options.verbose);
-    assert(cli({"test", "18", std::string(64, 'a'), "-q", "--config", config.string()}) != 0);
+    assert(cli({"test", "18", std::string(64, 'a'), "-q", "--config", config.string()}) == 0);
+    assert(!last_test_options.verbose);
+    assert(cli({"test", "18", std::string(64, 'a'), "-q", "-v", "--config", config.string()}) != 0);
     put(config, "[test]\nraw = true\ngpu-all = true\nprofile = true\n");
     assert(cli({"test", "18", std::string(64, 'a'), "--config", config.string()}) == 0);
     assert(last_test_options.raw && last_test_options.profile && last_test_options.gpu);
@@ -630,12 +781,61 @@ int main(int argc, char** argv)
     assert(verified_trials == 1 && verified_full);
     assert(cli({"verify", "unused.gplot", "--config", config.string(), "--trials", "2", "--no-full"}) == 0);
     assert(verified_trials == 2 && !verified_full);
+    {
+        auto const arguments = dir / "verify.args";
+        put(config, "\xef\xbb\xbf[defaults]\ndevices=cpu0\nverbose=true\n[verify]\nfull=true\n");
+        put(arguments, "\xef\xbb\xbf--quiet -d cpu --trials 7\n");
+        assert(cli({"verify", "unused.gplot", "--config", config.string(), "@" + arguments.string()}) == 0);
+        assert(verified_trials == 7 && verified_full && verified_devices.gpu_ids.empty() && verified_devices.allow_cpu);
+        put(arguments, std::string("--trials 3") + '\0' + "--full\n");
+        assert(capture({"verify", "unused.gplot", "--config", config.string(), "@" + arguments.string()}, &detail).first == 1);
+        assert(detail.find("NUL") != detail.npos);
+        put(config, "[defaults]\ntier=pool\n[doctor]\ncompute-directory=pools\n");
+        assert(cli({"bench", "--config", config.string(), "--out", dir.string(), "--tier", "auto", "--quiet"}) == 0);
+        put(config, "[verify]\ntrials=1\nfull=true\n");
+    }
     for (auto const* mode : {"--full", "--no-full"}) {
         assert(capture({"verify", "no-chains.gplot", "--config", config.string(), mode, "--quiet"}, &detail).first == 4);
         assert(detail.find("INCONCLUSIVE") != detail.npos && detail.find("Increase --trials") != detail.npos);
+        auto const [code, report] = capture({"verify", "partial-sample.gplot", "--config", config.string(),
+                                             mode, "--json", "--quiet"}, &detail);
+        assert(code == 4 && report.find("\"status\":\"inconclusive\"") != report.npos &&
+            report.find("\"members_sampled\":1") != report.npos && report.find("\"member_count\":2") != report.npos);
+        assert(detail.find("1 of 2 members") != detail.npos && detail.find("Increase --trials") != detail.npos);
     }
     assert(capture({"verify", "invalid-proof.gplot", "--config", config.string(), "--full"}, &detail).first == 2);
     assert(detail.find("no valid full proof") != detail.npos && detail.find("INCONCLUSIVE") == detail.npos);
+    {
+        auto const scan = dir / "verification";
+        std::filesystem::create_directory(scan);
+        auto const partial = scan / "partial-sample.gplot";
+        put(partial, "group");
+        auto check = [&](int expected) {
+            auto const [code, report] = capture({"verify", scan.string(), "--config", config.string(), "--recursive",
+                                                 "--devices", "cpu", "--verbose", "--json"}, &detail);
+            assert(code == expected);
+            return report;
+        };
+        auto const incomplete = check(4);
+        assert(incomplete.find("\"inconclusive\":1") != incomplete.npos &&
+            incomplete.find("\"members_sampled\":1") != incomplete.npos &&
+            detail.find("candidate search: cpu") != detail.npos);
+        auto const limited = scan / "low-ram.gplot";
+        std::filesystem::rename(partial, limited);
+        auto const [code, single] = capture({"verify", limited.string(), "--config", config.string(), "--json"}, &detail);
+        assert(code == 4 && single.find("resource-unavailable") != single.npos &&
+            detail.find("Free memory") != detail.npos && detail.find("INCONCLUSIVE") != detail.npos);
+        auto const busy = check(4);
+        assert(busy.find("\"inconclusive\":1") != busy.npos && busy.find("\"failed\":0") != busy.npos &&
+            busy.find("resource-unavailable") != busy.npos && busy.find("Scan stopped") != busy.npos);
+        std::filesystem::rename(limited, scan / "unavailable.gplot");
+        put(scan / "also-unavailable.gplot", "group");
+        auto const stopped = check(2);
+        assert(stopped.find("\"device_error\":true") != stopped.npos && stopped.find("\"failed\":0") != stopped.npos);
+        assert(stopped.find("device-unavailable") == stopped.rfind("device-unavailable") &&
+            stopped.find("device-unavailable") != stopped.npos && detail.find("No .gplot") == detail.npos);
+        std::filesystem::remove_all(scan);
+    }
     {
         auto verify = [&](std::vector<std::string> options, std::string const& file = "unused.gplot") {
             options.insert(options.begin(), {"verify", file, "--config", config.string(), "--verbose"});
@@ -675,9 +875,27 @@ int main(int argc, char** argv)
         assert(verify({}) == 0 && verified_devices.gpu_ids == std::vector<int>{1} && !verified_devices.allow_cpu);
         assert(verify({"-d", "cpu"}) == 0 && verified_devices.gpu_ids.empty() && verified_devices.allow_cpu);
         put(config, "[verify]\ntrials=1\nfull=true\n");
+        auto required_device_error = [&](std::string const& selector) {
+            auto const [code, missing_device] = capture({"verify", "unused.gplot", "--config", config.string(),
+                                                         "--devices", selector, "--json"}, &detail);
+            assert(code == 2 && missing_device.find("\"status\":\"device-unavailable\"") != missing_device.npos);
+            auto const [scan_code, unavailable] = capture({"verify", dir.string(), "--config", config.string(),
+                "--recursive", "--incremental", dir.string(), "--devices", selector, "--json"}, &detail);
+            assert(scan_code == 2 && unavailable.find("\"status\":\"device-unavailable\"") != unavailable.npos &&
+                unavailable.find("\"device_error\":true") != unavailable.npos && unavailable.find("\"failed\":0") != unavailable.npos &&
+                unavailable.find("\"inventory_status\":\"skipped\"") != unavailable.npos && detail.find("No .gplot") == detail.npos);
+        };
+        assert(verify({"-d", "pci:0000:08:00.0,cpu"}) == 0 && verified_devices.gpu_ids.empty() &&
+            detail.find("pci:0000:08:00.0 is unavailable") != detail.npos);
+        visible_gpus[0].physical_identity = second.physical_identity;
+        visible_gpus[0].backend = visible_gpus[1].backend = "cuda";
+        required_device_error(second.physical_identity);
+        assert(verify({"-d", second.physical_identity + ",gpu2,cpu"}) == 0 && verified_devices.allow_cpu &&
+            verified_devices.gpu_ids == std::vector<int>{2} && detail.find("has multiple visible devices") != detail.npos);
         fail_gpu_discovery = true;
         assert(verify({}) == 0 && detail.find("WARNING: GPU discovery failed") != detail.npos);
         assert(verify({"--devices", "gpu"}) == 2 && detail.find("--devices cpu") != detail.npos);
+        required_device_error("gpu");
         fail_gpu_discovery = false;
         visible_gpus.clear();
     }
@@ -790,7 +1008,38 @@ int main(int argc, char** argv)
     assert(json_report.find("\"queue_plots\":1") != std::string::npos);
     assert(json_report.find("\"s_per_plot\":1") != std::string::npos);
     assert(json_report.find("\"label\":\"end-to-end\"") != std::string::npos);
+    assert(json_report.find("\"devices_requested\":\"\"") != json_report.npos);
     assert(json_report.find("\"pipeline\":\"\"") != std::string::npos);
+    assert(json_report.find("\"strategy\"") == json_report.npos);
+    auto const [tier_code, tiers] = capture({"bench", "--config", config.string(), "--out", dir.string(),
+        "--devices", "cpu", "-d", "gpu:tiny,2:auto", "--tier", "plain", "--json"});
+    assert(tier_code == 0 && tiers.find("\"devices_requested\":\"gpu:tiny,2:auto\"") != tiers.npos &&
+           tiers.find("\"requested_tier\":\"plain\"") != tiers.npos);
+    // Lose the directory after the writer has released the last temporary
+    // plot. Only the optional estimate using free space depends on it.
+    disappearing_bench_directory = dir / "released-benchmark";
+    for (bool explicit_size : {false, true}) {
+        assert(std::filesystem::create_directory(disappearing_bench_directory));
+        std::vector<std::string> command{"bench", "--config", config.string(), "--out",
+            group_grow::file_io::path_text(disappearing_bench_directory), "--json"};
+        if (explicit_size) command.insert(command.end(), {"--target-size", "1"});
+        auto const [code, report] = capture(command, &detail);
+        assert(code == 0 && report.find("\"s_per_plot\":1") != report.npos);
+        assert((detail.find("Free space unavailable") != detail.npos) == !explicit_size);
+    }
+    disappearing_bench_directory.clear();
+    for (bool split : {false, true}) {
+        auto const [code, report] = capture({"bench", "--config", config.string(), "--out", dir.string(),
+            "--devices", "gpu0,gpu2", split ? "--pipeline-plot" : "--shard-plot", "-v", "--json", "--compute-only"});
+        auto const team = split ? R"("device":"gpu2,gpu0","strategy":"pipeline-plot","pipeline":"")"
+                                : R"("device":"gpu0,gpu2","strategy":"shard-plot","pipeline":"")";
+        assert(code == 0 && report.find(team) != report.npos && report.find(team) != report.rfind(team));
+        assert(last_options.streaming_tier.empty() && report.find("stage_seconds_per_plot") == report.npos &&
+               report.find("modeled_seconds_per_plot") == report.npos);
+    }
+    auto const [single_code, single_report] = capture({"bench", "--config", config.string(), "--out", dir.string(),
+        "--devices", "gpu0", "--shard-plot", "--json"});
+    assert(single_code == 0 && single_report.find("\"strategy\"") == single_report.npos);
     auto const [plain_code, plain_output] = capture({"bench", "--config", config.string(), "--out", dir.string(), "--json", "--no-json"});
     assert(plain_code == 0 && plain_output.empty());
 #ifndef _WIN32
@@ -1221,14 +1470,14 @@ int main(int argc, char** argv)
     // select a different backend for it. The already-admitted peer survives.
     {
         pos2gpu::BatchOptions selection; selection.use_all_devices = true; selection.device_ids = {2};
-        pos2gpu::BatchResult prior;
+        std::set<int> lost;
+        pos2gpu::BatchGpuSelection prior{lost};
         int enumerations = 0;
         auto discover = [&] { ++enumerations; return std::vector<int>{1, 2, 3}; };
         assert((pos2gpu::batch_gpu_candidates(selection, prior, discover) == std::vector<int>{1, 2, 3}));
-        for (int id : {-2, 1, 2}) {
-            pos2gpu::WorkerTimeline worker; worker.device_id = id; prior.workers.push_back(worker);
-        }
-        prior.lost_gpu_devices.insert(2);
+        lost.insert(2);
+        assert((pos2gpu::batch_gpu_candidates(selection, prior, discover) == std::vector<int>{1, 3}));
+        lost.insert(3);
         assert((pos2gpu::batch_gpu_candidates(selection, prior, discover) == std::vector<int>{1}));
         selection.use_all_devices = false;
         assert(pos2gpu::batch_gpu_candidates(selection, prior, discover).empty() && enumerations == 1);
@@ -1318,14 +1567,22 @@ int main(int argc, char** argv)
     assert(pos2gpu::parse_manifest(job.string()) == original);
     // A GPU failure after private identities exist includes the exact original
     // manifest even in quiet mode. Generic failures keep the selected device.
+    put(config, "[batch]\ntier=pool\nstrategy=pipeline\ncpu-workers=off\n");
     auto failed_job = args;
     auto const loss_path = dir / "worker's job.tsv";
     failed_job.insert(failed_job.end(), {"--manifest", loss_path.string(), "-d", "gpu0"});
     std::string recovery;
     lose_gpu = true;
     assert(capture(failed_job, &recovery).first == 3);
-    auto const cpu_retry = "xchplot2 batch --resume --devices cpu --max-host-ram 268435456 --config '" +
-        config.string() + "' -- ";
+    std::vector<std::string> cpu_resume{"batch", "--resume", "--devices", "cpu", "--strategy", "work-queue", "--tier", "auto",
+#ifndef XCHPLOT2_NATIVE_CUDA
+        "--sycl-cpu-test", "off",
+#endif
+        "--cpu-workers", "auto", "--max-host-ram", "268435456"};
+    std::string cpu_retry = "xchplot2";
+    for (auto const& token : cpu_resume) cpu_retry += " " + token;
+    cpu_retry += " --config '" + config.string() + "' -- ";
+    cpu_resume.insert(cpu_resume.end(), {"--config", config.string(), "--", loss_path.string()});
 #ifdef _WIN32
     std::string const quote_name = "worker''s job.tsv'";
 #else
@@ -1333,13 +1590,17 @@ int main(int argc, char** argv)
 #endif
     assert(recovery.find(cpu_retry) != recovery.npos && recovery.find(quote_name) != recovery.npos);
     auto batch_retry = std::vector<std::string>{"batch", loss_path.string(), "--config", config.string(),
-        "--resume", "--devices", "gpu0", "-M", "256M", "--quiet"};
+        "--resume", "--devices", "gpu0", "-M", "256M", "--quiet", "--tier", "auto", "--strategy", "work-queue"};
     throw_remaining = true; write_limit = 0;
     assert(capture(batch_retry, &recovery).first == 2 && recovery.find(cpu_retry) != recovery.npos);
     lose_gpu = false;
     assert(capture(batch_retry, &recovery).first == 2 && recovery.find("--devices 'gpu0'") != recovery.npos &&
+        recovery.find("--strategy work-queue") != recovery.npos && recovery.find("--tier 'auto'") != recovery.npos &&
         recovery.find("on the CPU") == recovery.npos);
-    throw_remaining = false; write_limit = 1;
+    throw_remaining = false; write_limit = std::numeric_limits<std::size_t>::max();
+    assert(capture(cpu_resume).first == 0 && last_options.cpu_selected() && last_options.device_ids.empty() &&
+           last_options.strategy == pos2gpu::BatchStrategy::WorkQueue && last_options.streaming_tier.empty());
+    put(config, "");
     assert(failed_output == (plots / original[0].out_name).string() + '\n');
     write_limit = 0; fail_remaining = false;
     auto resume = args; resume.push_back("-r");
@@ -1450,6 +1711,8 @@ int main(int argc, char** argv)
         auto wrong_workers = ordinary;
         wrong_workers.insert(wrong_workers.end(), {"--workers", "3"});
         assert(capture(wrong_workers, &error).first == 2 && error.find("Remove --workers") != error.npos);
+        assert(capture({"batch", single_job.string(), "--config", config.string(), "--backend", "gpu",
+                        "--devices", "cpu"}, &error).first == 2 && error.find("Remove --backend") != error.npos);
         assert(batch_calls == calls);
         assert(capture({"batch", single_job.string(), "--config", config.string(), "--resume", "--no-quiet"}, &error).first == 0);
         assert(error.find("1 plot queued") != error.npos);
@@ -1510,6 +1773,8 @@ int main(int argc, char** argv)
     assert(fill_help.find("-F, --from-plan") != std::string::npos && fill_help.find("[-r] --manifest FILE") != std::string::npos);
     assert(fill_help.find("fill farm.plan") != std::string::npos && fill_help.find("destination directory") != std::string::npos);
     assert(fill_help.find("--discover-drives") != std::string::npos && fill_help.find("--leave-free") != std::string::npos);
+    assert(fill_help.find("--paths-from") != fill_help.npos && fill_help.find("--max-total-members") != fill_help.npos);
+    assert(fill_help.find("chia keys show") != fill_help.npos && fill_help.find("chia plotnft show") != fill_help.npos);
     auto const [fill_all_code, fill_all] = capture({"fill", "--config", config.string(), "--help-all"});
     assert(fill_all_code == 0 && fill_all.find("--paths-from") != std::string::npos && fill_all.size() > fill_help.size());
     assert(fill_help.find("Enter on an empty line") != std::string::npos && fill_all.find("Enter on an empty line") != std::string::npos);
@@ -1652,6 +1917,18 @@ int main(int argc, char** argv)
         assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string()}) != 0);
         put(policy_config, "[fill]\nreclaim-before-bytes=0\nreplot-delete-ahead=auto\n");
         assert(cli({"fill", dir.string(), "--replot", "--config", policy_config.string()}) != 0);
+        put(policy_config, "[defaults]\nreplot-objective=balanced\n[fill]\nreplot-objective=continuity\n");
+        for (auto const* cmd : {"fill", "resume"}) {
+            assert(cli({cmd, dir.string(), "--config", policy_config.string()}) == 0);
+            assert(!last_group_options.replot && last_group_options.replot_delete_ahead_bytes == 0);
+        }
+        assert(cli({"pause", dir.string(), "--config", policy_config.string()}) == 0);
+        assert(!last_group_options.replot_delete_ahead_bytes);
+        put(policy_config, "replot-objective=continuity\n[fill]\nreplot-objective=balanced\n");
+        assert(cli({"resume", dir.string(), "--config", policy_config.string()}) == 0);
+        assert(!last_group_options.replot_delete_ahead_bytes);
+        assert(cli({"plan", dir.string(), "--config", policy_config.string(), "--replot", "--replot-objective", "fastest"}) == 0);
+        assert(!last_group_options.replot_delete_ahead_bytes && last_group_options.replot_objective == "fastest");
     }
     {
         put(dir / "automatic.gplot", "existing group fixture");
@@ -1718,11 +1995,20 @@ int main(int argc, char** argv)
             "]\nplan-only=true\nreplot=false\ndiscover-farm=false\n");
         assert(cli({command, dir.string(), "--config", config.string()}) == 0);
         assert(!last_group_options.replot && !last_group_options.discover_farm && last_group_options.destinations.empty());
+        put(config, std::string("[") + command + "]\nreplot=false\nreplot-inventory=old.json\n");
+        assert(cli({command, dir.string(), "--config", config.string()}) == 0);
+        assert(!last_group_options.replot && last_group_options.replot_disabled && last_group_options.replot_inventory.empty());
+        assert(cli({command, dir.string(), "--config", config.string(), "--replot"}) == 0);
+        assert(last_group_options.replot && last_group_options.replot_inventory == std::filesystem::current_path() / "old.json");
+        assert(cli({command, dir.string(), "--config", config.string(), "--replot-inventory", "new.json"}) == 0);
+        assert(last_group_options.replot && !last_group_options.replot_disabled &&
+            last_group_options.replot_inventory == std::filesystem::current_path() / "new.json");
     }
     put(config, "[fill]\nplan-only=true\njson=true\nmax-host-ram=\"512M\"\n");
     for (auto const* option : {"--temp-dirs", "--farm-config", "--exclude-destination"})
         assert(cli({"fill", dir.string(), "--config", config.string(), option, "--json"}) != 0);
-    assert(cli({"fill", dir.string(), "--config", config.string(), "--replot-confirmation", "directory"}) != 0);
+    assert(cli({"fill", dir.string(), "--config", config.string(), "--replot-confirmation", "directory"}) == 0);
+    assert(last_group_options.deferred_reader_selection);
     assert(cli({"fill", dir.string(), "--config", config.string(), "--replot", "--replot-confirmation", "none"}) != 0);
     auto const paths_file = dir / "destinations.txt";
     put(paths_file, other.string() + "\r\n" + third.string() + "\n");
@@ -1776,9 +2062,50 @@ int main(int argc, char** argv)
     assert(cli({"--config", config.string(), "plan", "--relocate", "--config", "@new"}) == 0);
     assert((last_group_options.relocations == std::vector{std::pair{dir / "--config", dir / "@new"}}));
     put(config, "[plan]\npaths-from=\"@paths\"\nmanifest=\"--help\"\ncapacity-bytes=\"64M\"\n");
+    assert(cli({"plan", "--config", config.string()}) == 0);
+    assert(last_group_options.target == third && last_group_options.destinations.empty());
+    assert(last_group_options.manifest == dir / "--help" && last_group_options.capacity_set);
     assert(cli({"plan", "--config", config.string(), "--", "--config"}) == 0);
+    assert(last_group_options.target == dir / "--config" && last_group_options.destinations.empty());
+    assert(last_group_options.manifest.empty() && last_group_options.capacity_set);
+    assert(cli({"plan", "--config", config.string(), "--paths-from", "@paths", "--manifest", "--help",
+                "--", "--config"}) == 0);
     assert(last_group_options.target == third && last_group_options.destinations == std::vector{dir / "--config"});
     assert(last_group_options.manifest == dir / "--help" && last_group_options.capacity_set);
+    put(config, "[defaults]\npaths-from=\"missing-list\"\n[plan]\npaths-from=\"@paths\"\n");
+    assert(cli({"plan", "--config", config.string(), "--temp-dirs", "one", "two", "--exclude-destination", "a", "b"}) == 0);
+    assert(last_group_options.target == third && last_group_options.destinations.empty());
+    assert(last_group_options.temporary.size() == 2 && last_group_options.excluded_destinations.size() == 2);
+    assert(cli({"plan", "--config", config.string(), "--directory-only", other.string()}) == 0);
+    assert(last_group_options.target == other && last_group_options.destinations.empty());
+    assert(cli({"fill", "--config", config.string(), "--discover-drives", other.string()}) == 0);
+    assert(last_group_options.target.empty() && last_group_options.mounts_under == std::vector{other});
+    put(config, "[defaults]\nmanifest=\"configured\"\nreplot-source-root=\"saved\"\n");
+    assert(cli({"status", "--config", config.string(), other.string()}) == 0);
+    assert(last_group_options.target == other && last_group_options.manifest.empty());
+    assert(cli({"plan", "--config", config.string(), other.string(), "--replot", "--replot-source-root", "first",
+                "--replot-source-root", "second", "--replot-exclude-root", "protected"}) == 0);
+    assert((last_group_options.replot_source_roots == std::vector{dir / "first", dir / "second"}));
+    assert(last_group_options.replot_exclude_roots == std::vector{dir / "protected"});
+    put(config, "[fill]\nreplot=true\nreplot-source-root=\"saved\"\nreplot-exclude-root=\"protected\"\n");
+    assert(cli({"fill", "--config", config.string(), "--no-replot", other.string()}) == 0);
+    assert(!last_group_options.replot && last_group_options.replot_disabled &&
+        last_group_options.replot_source_roots.empty() && last_group_options.replot_exclude_roots.empty());
+    assert(cli({"fill", "--config", config.string(), other.string(), "--replot-source-root", "chosen"}) == 0);
+    assert(last_group_options.replot && last_group_options.replot_source_roots == std::vector{dir / "chosen"} &&
+        last_group_options.replot_exclude_roots == std::vector{dir / "protected"});
+    put(config, "[defaults]\nmanifest=\"configured\"\ndestination=\"configured-drive\"\nexclude-destination=\"system\"\n"
+                "[fill]\nexclude-destination=\"private\"\npaths-from=\"missing-list\"\n");
+    for (auto const* action : {"pause", "drain", "resume", "retire"}) {
+        assert(cli({action, "--config", config.string(), other.string()}) == 0);
+        if (std::string_view(action) == "resume" || std::string_view(action) == "retire")
+            assert((last_group_options.excluded_destinations == std::vector{dir / "system", dir / "private"}));
+        else assert(last_group_options.excluded_destinations.empty());
+        assert(last_group_options.action_destinations == std::vector{dir / "configured-drive"});
+        assert(cli({action, "--config", config.string(), other.string(), "--destination", "one", "--destination", "two"}) == 0);
+        assert(last_group_options.target == other && last_group_options.manifest.empty());
+        assert((last_group_options.action_destinations == std::vector{dir / "one", dir / "two"}));
+    }
     put(config, "[fill]\nplan-only=true\njson=true\nmax-host-ram=\"512M\"\n");
     std::filesystem::current_path(previous_directory);
     assert(cli({"fill", "--config", config.string(), "-r", "--allow-missing", other.string()}) == 0);
@@ -1831,6 +2158,88 @@ int main(int argc, char** argv)
     auto const status_plan = dir / "status.plan", status_manifest = dir / "status.manifest";
     put(status_plan, "ordinary-group-farming-preview-v5\n");
     put(status_manifest, "ordinary-group-farming-v11\n");
+    put(config, "[defaults]\nresume=true\nallow-missing=true\n[fill]\nreplot=true\n"
+                "discover-farm=true\nreplot-delete-ahead=off\nexclude-destination=protected\nplan-only=true\n");
+    for (auto const* selector : {"--from-plan", "-F", "--"}) {
+        assert(cli({"fill", "--config", config.string(), selector, status_plan.string()}) == 0);
+        assert(last_group_options.from_plan == status_plan && last_group_options.plan_only);
+        assert(!last_group_options.replot && !last_group_options.resume_set && !last_group_options.allow_missing);
+        assert(!last_group_options.discover_farm && last_group_options.replot_delete_ahead_bytes == 0);
+        assert(last_group_options.excluded_destinations == std::vector{previous_directory / "protected"});
+    }
+    assert(cli({"fill", "--config", config.string(), "--from-plan", status_plan.string(), "--resume"}) != 0);
+    assert(cli({"fill", "--config", config.string(), "--from-plan", status_plan.string(), "--replot"}) != 0);
+    put(config, "[fill]\nresume=false\nreplot=false\n");
+    assert(cli({"fill", "--config", config.string(), status_plan.string()}) == 0);
+    assert(last_group_options.replot_disabled && last_group_options.resume_set && !last_group_options.resume);
+    auto const review = dir / "migration.plan";
+    put(review, "ordinary-group-replot-review-v7\n");
+    put(config, "[defaults]\nreplot=false\nresume=false\n[fill]\nresume=true\nreplot=true\n"
+                "replot-objective=continuity\nreplot-inventory=old.json\nreplot-source-root=old\n"
+                "replot-verification=strict\nreplot-confirmation=file\nreplot-max-source-bytes=1G\n");
+    for (auto const* option : {"--from-plan", "--"}) {
+        assert(cli({"fill", "--config", config.string(), option, review.string()}) == 0);
+        assert(last_group_options.from_plan == review && !last_group_options.replot && !last_group_options.replot_disabled);
+        assert(!last_group_options.resume_set && last_group_options.replot_delete_ahead_bytes == 0);
+        assert(last_group_options.replot_inventory == previous_directory / "old.json");
+        assert(last_group_options.replot_source_roots == std::vector{previous_directory / "old"});
+        assert(last_group_options.replot_max_source_bytes && last_group_options.replot_verification == "strict");
+        assert(last_group_options.replot_confirmation == "file");
+    }
+    for (auto const* option : {"--resume", "-r"}) {
+        assert(cli({"fill", "--config", config.string(), option, other.string()}) == 0);
+        assert(!last_group_options.replot && last_group_options.resume && last_group_options.deferred_reader_selection);
+        assert(last_group_options.replot_delete_ahead_bytes == 0 && last_group_options.replot_confirmation == "file");
+        assert(last_group_options.replot_inventory == previous_directory / "old.json");
+    }
+    assert(cli({"resume", "--config", config.string(), "--policy-only", other.string()}) == 0);
+    assert(last_group_options.replot_delete_ahead_bytes == 0 && last_group_options.replot_confirmation == "file");
+    assert(last_group_options.replot_inventory == previous_directory / "old.json" && last_group_options.replot_max_source_bytes == 1ull << 30);
+    put(config, "[defaults]\nreplot=true\ndiscover-farm=true\nfarm-config=absent\nexclude-destination=protected\n"
+                "[plan]\nsave-profile=unused.json\nupgrade-job=true\n[fill]\nupdate=true\n");
+    for (auto const* operation : {"plan", "fill"}) {
+        assert(cli({operation, "--config", config.string(), other.string(), "--repair-damaged", "affected.gplot"}) == 0);
+        assert(last_group_options.repair_only && last_group_options.repair_damaged == previous_directory / "affected.gplot");
+        assert(!last_group_options.replot && !last_group_options.update && !last_group_options.upgrade_job);
+        assert(last_group_options.save_profile.empty() && last_group_options.farm_configs.empty() && !last_group_options.discover_farm);
+        assert(last_group_options.excluded_destinations == std::vector{previous_directory / "protected"});
+        assert(cli({operation, "--config", config.string(), "--extend", other.string(), third.string()}) == 0);
+        assert(last_group_options.extend && last_group_options.resume && !last_group_options.replot && !last_group_options.update);
+        assert(cli({operation, "--config", config.string(), "--update", other.string()}) == 0);
+        assert(last_group_options.update && last_group_options.resume && !last_group_options.replot);
+    }
+    assert(cli({"fill", "--config", config.string(), "--cancel-update", other.string()}) == 0);
+    assert(last_group_options.cancel_update && !last_group_options.update && !last_group_options.replot);
+    assert(cli({"fill", "--config", config.string(), "--relocate", other.string(), third.string()}) == 0);
+    assert(last_group_options.relocations.size() == 1 && !last_group_options.update && !last_group_options.replot);
+    assert(cli({"fill", "--config", config.string(), "--repair-damaged", "affected.gplot", "--update", other.string()}) != 0);
+    for (auto const* selector : {"from-plan", "-F"}) {
+        put(config, std::string("[defaults]\nresume=true\nreplot=true\ndiscover-farm=true\nfarm-config=absent\n[fill]\n") +
+            selector + "=\"" + review.string() + "\"\n");
+        assert(cli({"fill", "--config", config.string()}) == 0);
+        assert(last_group_options.from_plan == review && !last_group_options.replot && !last_group_options.resume_set);
+        assert(!last_group_options.discover_farm && last_group_options.farm_configs.empty());
+    }
+    put(config, "[fill]\nreplot=true\n");
+    auto const inventory = dir / "regular farm inventory";
+    put(inventory, "{}\n");
+    assert(cli({"fill", "--config", config.string(), inventory.string()}) == 0);
+    assert(last_group_options.replot && last_group_options.replot_inventory == inventory && last_group_options.from_plan.empty());
+    put(config, "[defaults]\nwatch=true\ninspect=true\nlive=true\ntimeout-ms=180000\n"
+                "max-host-ram=min\ndiscover-farm=false\ntemp-dir=missing\n[status]\ntimeout-ms=270000\n");
+    assert(cli({"status", "--config", config.string(), "-M", "512M", status_plan.string()}) == 0);
+    assert(last_group_options.status_watch && last_group_options.status_inspect &&
+        last_group_options.status_live && last_group_options.status_timeout_ms == 270000);
+    assert(cli({"plan", "--config", config.string(), "-M", "512M", "-F", status_plan.string(),
+                "-t", other.string(), "--temp-dir", third.string()}) == 0);
+    assert(last_group_options.max_ram == (512ull << 20) && !last_group_options.status_watch &&
+        !last_group_options.status_inspect && !last_group_options.status_live && !last_group_options.discover_farm &&
+        (last_group_options.temporary == std::vector{other, third}));
+    assert(cli({"plan", "--config", config.string(), "-M", "512M", "-F", status_plan.string(), "--watch"}) != 0);
+    put(config, "[defaults]\nmax-host-ram=min\n[plan]\nmax-host-ram=256M\n");
+    assert(cli({"plan", "--config", config.string(), other.string()}) == 0);
+    assert(last_group_options.max_ram == (256ull << 20));
+    put(config, "");
     assert(cli({"status", "--config", config.string(), status_plan.string()}) == 0);
     assert(last_group_options.from_plan == status_plan && last_group_options.manifest.empty());
     assert(cli({"status", "--config", config.string(), status_manifest.string()}) == 0);
@@ -1875,6 +2284,17 @@ int main(int argc, char** argv)
         auto const [action_help_code, action_help] = capture({action, "--config", config.string(), "--help"});
         assert(action_help_code == 0 && action_help.find("--destination") != std::string::npos && action_help.find("--construction") == std::string::npos);
         assert(action_help.find("--policy-only") != std::string::npos && action_help.find("Without --destination") != std::string::npos);
+        bool const accepts_review = std::string_view(action) != "retire";
+        assert((action_help.find("-F, --from-plan REVIEW") != std::string::npos) == accepts_review);
+        assert(action_help.find("--max-host-ram") != std::string::npos);
+        for (auto const* option : {"-F", "--from-plan", "--"}) {
+            std::string reason;
+            assert(capture({action, "--config", config.string(), option, status_plan.string()}, &reason).first != 0);
+            assert(reason.find("job destination") != reason.npos && reason.find("plan preview") != reason.npos);
+            assert((capture({action, "--config", config.string(), option, review.string()}, &reason).first == 0) == accepts_review);
+            if (accepts_review) assert(last_group_options.from_plan == review && last_group_options.farm_action == action);
+            else assert(reason.find("pause with --destination DIR") != reason.npos);
+        }
         bool const starts_work = std::string_view(action) == "resume" || std::string_view(action) == "retire";
         assert((action_help.find("will not be valid on Chia mainnet") != std::string::npos) == starts_work);
         assert((action_help.find("permanently delete old plots") != std::string::npos) == (std::string_view(action) == "resume"));
@@ -1889,7 +2309,6 @@ int main(int argc, char** argv)
         assert(cli({action, "--config", config.string(), other.string(), "--policy-only"}) == 0 && last_group_options.policy_only);
         assert(cli({action, "--config", config.string(), other.string(), "--policy-only", "--no-policy-only"}) == 0 && !last_group_options.policy_only);
         assert(cli({action, "--config", config.string()}) == 0 && last_group_options.target.empty());
-        assert(cli({action, "--config", config.string(), status_plan.string()}) != 0);
         assert(cli({action, "--config", config.string(), other.string(), third.string()}) != 0);
         assert(cli({action, "--config", config.string(), other.string(), "--status"}) != 0);
         assert(cli({action, "--config", config.string(), "--paths-from", "missing-path-list"}) != 0);
@@ -1959,8 +2378,15 @@ int main(int argc, char** argv)
     assert(cli({"plan", dir.string(), "--config", config.string(), "@" + argfile.string()}) == 0);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "all"}) == 0);
     assert(last_group_options.devices == "all" && last_group_options.backend == "cpu" &&
-        last_group_options.compute_requested_backend == "auto");
+        last_group_options.compute_requested_backend == "auto" && last_group_options.gpu_device_id() < 0);
+    assert(cli({"plan", dir.string(), "--config", config.string(), "--device", "2", "--devices", "all"}) == 0);
+    assert(!last_group_options.device_set && last_group_options.gpu_device_id() < 0);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "gpu", "--compute", "off"}) != 0);
+    assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "gpu", "--compute-local", "off"}) == 0);
+    assert(last_group_options.backend == "gpu" && !last_group_options.device_set);
+    assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "gpu0", "--compute-local", "off"}) != 0);
+    assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "gpu0"}) == 0);
+    assert(last_group_options.backend == "gpu" && last_group_options.gpu_device_id() == 0);
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "cpu,cpu"}) == 0);
     assert(last_group_options.backend == "cpu");
     assert(cli({"plan", dir.string(), "--config", config.string(), "--devices", "all", "--backend", "gpu", "--device", "2"}) == 0);
@@ -2029,7 +2455,9 @@ int main(int argc, char** argv)
         "-f", std::string(96, 'a'), "--pool-ph", std::string(64, 'b'), "-o", group_dir.string(),
         "--group-members", "3", "-d", "cpu", "-M", "512M", "-j", "2", "-t", dir.string(),
         "--manifest", group_job.string(), "--quiet"};
+    put(config, "[defaults]\ngroup-members=auto\ntemp-dir=obsolete\npool-pk=" + std::string(96, 'c') + "\n");
     auto const [group_code, group_paths] = capture(group_args);
+    put(config, "");
     assert(group_code == 0 && std::count(group_paths.begin(), group_paths.end(), '\n') == 2);
     assert(last_entries.size() == 2 && last_entries.front().group_members == 3 && last_entries.front().grouped);
     assert(last_group_options.workers == 2 && last_group_options.max_ram == 512ull * 1024 * 1024);
@@ -2045,6 +2473,33 @@ int main(int argc, char** argv)
         last_group_options.tier == "tiny" && last_entries == group_entries);
     gpu_resume.insert(gpu_resume.end(), {"--devices", "gpu1"});
     assert(capture(gpu_resume).first == 0 && last_group_options.gpu_device_id() == 1 && last_entries == group_entries);
+    // Match fill's selector order through grouped conversion and the printed retry.
+    put(config, "[defaults]\nbackend=gpu\ndevice=2\n");
+    assert(capture(group_args).first == 0 && last_group_options.backend == "cpu" && last_group_options.devices == "cpu");
+    assert(capture(pci_resume).first == 0 && last_group_options.device_pci == "pci:0000:2a:00.0" &&
+        last_group_options.tier == "tiny");
+    std::vector<std::string> selected{"batch", group_job.string(), "--config", config.string(), "--devices", "cpu"};
+    auto limited = selected;
+    limited.insert(limited.end(), {"--batch-members", "1", "--max-host-ram", "512M"});
+    group_index_failure.emplace("intermediate index limit", false, 3);
+    assert(capture(limited, &recovery).first == 2);
+    assert(recovery.find("batch --resume") != recovery.npos && recovery.find("--max-host-ram 536870912") != recovery.npos);
+    assert(recovery.find("--batch-members 3") != recovery.npos &&
+           recovery.find("--batch-members") == recovery.rfind("--batch-members"));
+    group_index_failure.emplace("final index limit", true, 0);
+    assert(capture(limited, &recovery).first == 2 && recovery.find("batch --resume") == recovery.npos &&
+           recovery.find("different group size") != recovery.npos && recovery.find(group_job.string()) != recovery.npos);
+    group_index_failure.reset();
+    throw_remaining = true; write_limit = 0;
+    assert(capture(selected, &recovery).first == 2 && last_group_options.backend == "cpu");
+    auto const cpu_selection = recovery.find("--devices 'cpu'");
+    assert(cpu_selection != recovery.npos && recovery.find("--backend 'gpu'") < cpu_selection &&
+           recovery.find("--device '2'") < cpu_selection);
+    throw_remaining = false; write_limit = std::numeric_limits<std::size_t>::max();
+    selected.insert(selected.end(), {"--resume", "--backend", "gpu", "--device", "1"});
+    assert(capture(selected).first == 0 && last_group_options.devices.empty() &&
+           last_group_options.backend == "gpu" && last_group_options.gpu_device_id() == 1);
+    put(config, "");
     auto group_progress = group_args;
     group_progress.emplace_back("--progress");
     assert(capture(group_progress).first == 0);
@@ -2086,6 +2541,26 @@ int main(int argc, char** argv)
     put(config, "[compute.status]\nbroker=auto\n");
     assert(cli({"compute", "status", "--config", config.string()}) == 0);
     assert((last_compute == std::vector<std::string>{"status", "--broker", "auto"}));
+    assert(cli({"compute", "status", "--tui", "--worker", "127.0.0.1:18445", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"status", "--tui", "--worker", "127.0.0.1:18445"}));
+    put(config, "[compute]\nbroker=auto\n");
+    for (auto name : {"pause", "drain", "resume", "approve", "deny"}) {
+        assert(cli({"compute", name, "--config", config.string()}) == 0);
+        assert(last_compute == std::vector<std::string>{name});
+    }
+    assert(cli({"compute", "status", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"status", "--broker", "auto"}));
+    put(config, "[compute.pause]\nbroker=auto\n");
+    assert(cli({"compute", "pause", "--config", config.string()}) != 0);
+    put(config, "[compute]\npool=aaaabbbb\nworker=127.0.0.1:18445\n");
+    assert(cli({"compute", "status", "--broker", "auto", "--tui", "--config", config.string()}) == 0);
+    assert((last_compute == std::vector<std::string>{"status", "--pool", "aaaabbbb", "--broker", "auto", "--tui"}));
+    for (auto name : {"status", "pause", "drain", "resume"}) {
+        assert(cli({"compute", name, "--worker", "[::1]:18445", "--worker", "127.0.0.1:18446",
+            "--broker", "127.0.0.1:18444", "--config", config.string()}) == 0);
+        assert((last_compute == std::vector<std::string>{name, "--pool", "aaaabbbb", "--worker", "[::1]:18445",
+            "--worker", "127.0.0.1:18446", "--broker", "127.0.0.1:18444"}));
+    }
     put(config, "");
     for (auto const* command : {"plot", "batch", "plan", "fill", "grow", "status"}) {
         std::string errors;

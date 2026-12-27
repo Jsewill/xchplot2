@@ -67,11 +67,12 @@ submission, and completed dependencies are released under the queue mutex.
 Existing Intel toolchains need the
 [rebuild described in INSTALL.md](../../INSTALL.md#native-install).
 
-Linux archives also include OpenSSL 3 and the mdns license.
-Artifacts are written to `build/release-linux/dist/`. `acpp --acpp-deploy`
-collects CPU, CUDA, HIP, and ARM64 OpenCL runtime/JIT dependencies; the build
-script adds Level Zero, checks the GPU backends, collects license notices, and
-makes library paths relative.
+Both Linux archives include the mdns license. The native CUDA archive in
+`build/release-cuda/dist/` requires [OpenSSL 3 on the host](../../INSTALL.md#gpu-drivers-and-platform-details).
+The SYCL archive in `build/release-linux/dist/` bundles OpenSSL 3.
+`acpp --acpp-deploy` collects CPU, CUDA, HIP, and ARM64 OpenCL runtime/JIT
+dependencies. The SYCL build script adds Level Zero, checks the GPU backends,
+collects license notices, and makes library paths relative.
 
 ## Select a release build
 

@@ -2,15 +2,8 @@
 // CPU reference boundary. Single-member group bytes match upstream
 // PlotGroupFile::writeData; raw members match PlotFile::writeData.
 //
-// That .cpp is the SOLE TU in pos2-gpu that includes pos2-chip's plot/* and
-// pos/ProofParams.hpp headers — keeping it that way avoids the multiple-
-// definition link errors caused by non-inline soft_aesenc / soft_aesdec
-// in pos2-chip's pos/aes/soft_aes.hpp. Other TUs talk to us via raw bytes
-// and never see those types directly.
-//
-// Takes a span<uint64_t const> instead of PlotData so callers can pass
-// pinned-host memory directly, avoiding a ~1 s pinned→heap memcpy per plot
-// in batch mode.
+// The span interface lets GPU and batch callers pass pinned host memory
+// directly, without copying it into a separate PlotData allocation.
 
 #pragma once
 
@@ -21,18 +14,22 @@
 #include <functional>
 #include <array>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace pos2gpu {
 
 struct BatchEntry;
+struct CpuLaneCounts;
 struct PlotStageTimes;
 using PlotVisibleCallback = std::function<void(BatchEntry const&, PublishedPlotFile)>;
 std::array<uint8_t, 32> plot_id_for_group(
     std::array<uint8_t, 32> const& group_id, uint16_t index, uint8_t collection);
 // Bounded header/chunk-index validation. An optional pre-validation file
 // identity lets a resume caller confirm the same plot after its directory sync.
+// Missing or mismatched plots return false. Read and allocation errors throw
+// so resume cannot mistake a failed check for a plot that needs repair.
 bool plot_file_matches(std::string const& filename, BatchEntry const& expected,
     group_grow::file_io::Stat* observed = nullptr);
 // Before admitting a row, an occupied output must have its single-member
@@ -87,7 +84,7 @@ std::vector<uint64_t> native_cpu_fragments(uint8_t const* plot_id, uint8_t k, ui
 // ram_bytes includes worker overhead, just as in the batch admission grant.
 size_t write_cpu_plot_file(std::string const& filename, BatchEntry const& entry, unsigned threads,
     uint64_t ram_bytes, std::function<void()> const& check, PlotVisibleCallback const& on_visible = {},
-    PlotStageTimes* stages = nullptr);
+    PlotStageTimes* stages = nullptr, CpuLaneCounts* used = nullptr);
 
 // Compress complete sorted bands directly, or merge the independent
 // runs from each pass through the same bounded chunk writer.
@@ -122,6 +119,7 @@ struct VerifyResult {
     size_t proofs_found          = 0;
     size_t full_proofs_validated  = 0;
     // A group-wide total cannot establish that every member produced a proof.
+    size_t members_sampled = 0;
     size_t min_full_proofs_per_member = 0;
     std::vector<int> proof_gpu_devices;
     size_t cpu_candidate_searches = 0;
@@ -129,7 +127,13 @@ struct VerifyResult {
     // The family ID includes the collection. Groups start at index zero,
     // whereas a raw plot can represent a single member at another index.
     std::array<uint8_t, 32> member_zero_id{};
-    uint16_t first_member = 0, member_count = 1;
+    uint16_t first_member = 0, member_count = 0; // Unknown until the header is available.
+
+    bool covers_group(bool full) const
+    {
+        return member_count && proofs_found && members_sampled == member_count &&
+            (!full || (min_full_proofs_per_member && full_proofs_validated == proofs_found));
+    }
 };
 
 struct VerifyDevices {
@@ -137,11 +141,28 @@ struct VerifyDevices {
     bool allow_cpu = true;
 };
 
+// A required search device failed. Repeating the same operation on the
+// rest of a farm must not turn a driver error into a list of bad files.
+struct VerifyDeviceError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct VerifyResourcesUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// A recognizable header can belong to a different reader. Keep these
+// files out of the failed-proof count and the saved inventory.
+struct VerifyUnsupportedFormat : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // Samples quality chains. With full=true, solve and validate a full proof for
 // every returned chain; a chain without a valid full proof throws. Cancellation
 // returns the results of the fully verified trials so far.
+using VerifyProgress = std::function<void(size_t completed_trials, size_t sampled, size_t members)>;
 VerifyResult verify_plot_file(std::string const& filename, size_t n_trials, bool full = false,
-    VerifyDevices const& devices = {});
+    VerifyDevices const& devices = {}, VerifyProgress const& progress = {});
 
 // Check a complete ordinary v2 group's header, payload bounds and canonical
 // chunk index without reading quality chains or reconstructing full proofs.

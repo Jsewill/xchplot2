@@ -2,6 +2,7 @@
 // Real coordinator, fake GPU execution. A timeout turns a deadlock into failure.
 #undef NDEBUG
 #include "host/MultiGpuPipelineParallel.hpp"
+#include "host/BatchPipelinePlot.hpp"
 #include "host/MultiGpuShardBufferPool.hpp"
 #include "host/GpuBufferPool.hpp"
 #include "host/HostPinnedPool.hpp"
@@ -24,10 +25,14 @@
 namespace {
 using sycl::bound_device;
 int failing_device = -1;
+thread_local unsigned failed_stage_waits = 0;
 uint64_t free_vram = 8ULL << 30;
 std::atomic<int> calls{0};
 bool deny_host_reserve = false;
+bool lost_on_selection = false, interrupt_handoff = false;
+size_t host_reserved = 0;
 bool device_boundary = false;
+bool fail_boundary_free = false;
 bool consumer_tiny = false, consumer_full_sort = false;
 
 struct MatchClock {
@@ -422,13 +427,30 @@ void optional_scratch_failures()
 }
 }
 namespace pos2gpu {
+unsigned available_cpu_threads() { return 1; }
+bool batch_device_lost(std::exception const& error) { return dynamic_cast<sycl::exception const*>(&error); }
+// Neither a refused pipeline nor a failed stage may hand a row to the writer.
+bool skip_batch_output(BatchEntry const&, size_t, BatchOptions const&, BatchResult&, BatchProgress&,
+    std::chrono::steady_clock::time_point, std::string const&, int, char const*)
+{
+    assert(interrupt_handoff);
+    request_cancel();
+    throw PlotInterrupted{};
+}
+size_t write_plot_file_parallel(std::string const&, std::span<uint64_t const>, BatchEntry const&, unsigned,
+    std::function<void()> const&, PlotVisibleCallback const&, PlotStageTimes*, std::function<void()> const&)
+{
+    std::abort();
+}
 void bind_current_device(int id) { bound_device = id; }
-void host_pinned_reserve_check(size_t, char const*)
+void host_pinned_reserve_check(size_t bytes, char const*)
 {
     if (deny_host_reserve) throw std::runtime_error("injected host reserve denial");
+    host_reserved += bytes;
 }
 DeviceMemInfo query_device_memory()
 {
+    if (lost_on_selection) throw sycl::exception("lost device during selection");
     size_t const total = sycl_backend::gpu_devices.at(bound_device).memory;
     size_t const available = std::min<size_t>(free_vram, total);
     return {.free_bytes = available - std::min(available, sycl::resident_bytes(bound_device)), .total_bytes = total};
@@ -437,22 +459,36 @@ size_t vram_safety_margin() { return 128ULL << 20; }
 size_t streaming_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Compact, strength); }
 size_t streaming_minimal_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Minimal, strength); }
 size_t streaming_tiny_peak_bytes(int k, int strength) { return streaming_base_peak_bytes(k, StreamingTier::Tiny, strength); }
-GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const&, uint64_t* dst, size_t,
+GpuPipelineResult run_gpu_pipeline_streaming(GpuPipelineConfig const& cfg, uint64_t* dst, size_t,
                                              StreamingPinnedScratch const& scratch)
 {
     ++calls;
-    if (bound_device == failing_device) throw std::runtime_error("injected stage failure");
+    if (bound_device == failing_device) {
+        failed_stage_waits = 0;
+        sycl_backend::queue().waits = &failed_stage_waits;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        throw std::runtime_error("injected stage failure");
+    }
+    assert(dst == scratch.h_meta && dst != scratch.h_t2_meta && !sycl::is_device_allocation(dst));
     assert(!sycl::is_device_allocation(scratch.h_keys_merged));
     assert(sycl::is_device_allocation(scratch.h_t2_meta) == device_boundary);
     assert(sycl::is_device_allocation(scratch.h_t2_xbits) == device_boundary);
+    GpuPipelineResult r;
+    auto const tag = cfg.plot_id.front();
+    if (!scratch.start_at_t2_match && !scratch.start_at_t3_match) scratch.h_meta[0] = tag;
+    if (scratch.stop_after_t2_sort) scratch.h_keys_merged[0] = scratch.h_meta[0];
     if (scratch.start_at_t3_match) {
+        assert(scratch.h_keys_merged[0] == tag);
         consumer_tiny = scratch.tiny_mode;
         consumer_full_sort = scratch.t3_sort_full_cap;
+        if (fail_boundary_free) sycl::fail_free = scratch.h_t2_meta;
+        dst[0] = 42 + tag;
+        r.external_fragments_ptr = dst;
+        r.external_fragments_count = 1;
     }
-    dst[0] = 42;
-    GpuPipelineResult r;
-    r.external_fragments_ptr = dst; r.external_fragments_count = 1;
-    r.t1_count = r.t2_count = r.t3_count = 1;
+    r.t1_count = 1;
+    r.t2_count = !scratch.stop_after_t1_sort;
+    r.t3_count = scratch.start_at_t3_match;
     return r;
 }
 }
@@ -473,8 +509,39 @@ int main(int argc, char** argv)
     shard_pool_failures();
     std::vector<GpuPipelineConfig> configs(5);
     for (auto& c : configs) c.k = 18;
+    auto const capacity = match_phase_capacity(configs.front().k, plot_format::section_bits);
+    auto const columns = capacity * (sizeof(uint64_t) + sizeof(uint32_t));
     for (auto devices : {std::vector<int>{0, 1}, std::vector<int>{0, 1, 2}}) {
         device_boundary = peer_copy && devices.size() == 2;
+        // The writer can retain each result while the same metadata slot
+        // is used by later plots. No separate pinned output is needed.
+        auto tagged = configs;
+        for (size_t i = 0; i < tagged.size(); ++i) tagged[i].plot_id.front() = uint8_t(i);
+        std::vector<PipelineParallelSplitResult> written;
+        std::vector<PipelineStageStats> stats;
+        std::atomic<int> started{0};
+        host_reserved = 0;
+        run_pipeline_parallel_batch(tagged, devices, 1, {}, [&](int i, auto row) {
+            assert(started.load() == i + 1);
+            assert(size_t(i) == written.size());
+            written.push_back(std::move(row));
+            if (!i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }, [&] {
+            assert(host_reserved == columns * (device_boundary ? 1 : 2));
+            assert(sycl::resident_bytes(-1) == host_reserved);
+        }, &stats, {}, {}, [&] { ++started; });
+        assert(started.load() == int(tagged.size()));
+        assert(stats.size() == devices.size());
+        for (size_t i = 0; i < stats.size(); ++i) {
+            assert(stats[i].device_id == devices[i] && stats[i].stage == int(i));
+            assert(stats[i].plots == tagged.size() && stats[i].wait_seconds >= 0);
+            if (i + 1 == stats.size()) assert(stats[i].handoff_seconds >= 0.002);
+            else assert(stats[i].handoff_seconds == 0);
+        }
+        assert(written.size() == tagged.size() && sycl::allocations.empty());
+        for (size_t i = 0; i < written.size(); ++i)
+            assert(written[i].fragments_storage == std::vector<uint64_t>{42 + i});
+
         for (int fail = -1; fail < static_cast<int>(devices.size()); ++fail) {
             reset_cancel_for_tests(); failing_device = fail; calls = 0;
             bool threw = false;
@@ -487,15 +554,47 @@ int main(int argc, char** argv)
         }
         // The batch caller can account for a failed row and recycle its slot.
         // Without a callback the same stage error above still propagates.
+        std::array<BatchEntry, 2> entries;
+        for (auto& entry : entries) entry.k = 18;
+        std::array<size_t, 2> const indices{0, 1};
+        BatchOptions options;
+        options.pipeline_depth = 1;
+        auto batch = [&] {
+            return run_batch_pipeline_plot({entries, indices}, options, devices,
+                std::chrono::steady_clock::now(), entries.size(), {});
+        };
+        // Mixed tiers query the individual devices during placement. A lost
+        // adapter must not look like a shape that simply needs more memory.
+        options.pipeline_tiers.assign(devices.size(), PipelineStageTier::Tiny);
+        options.pipeline_tiers.back() = PipelineStageTier::Minimal;
+        lost_on_selection = true;
+        try { (void)batch(); assert(false); } catch (sycl::exception const&) {}
+        lost_on_selection = false;
+        options.pipeline_tiers.clear();
+        failing_device = -1;
+        interrupt_handoff = true;
+        auto const interrupted = batch();
+        assert(cancel_requested() && !interrupted.plots_failed && !interrupted.plots_written && !interrupted.plots_skipped);
+        reset_cancel_for_tests();
+        interrupt_handoff = false;
         failing_device = int(devices.size()) - 1;
         for (bool keep_going : {false, true}) {
             std::atomic<int> failed{0};
-            auto results = run_pipeline_parallel_batch(configs, devices, 1, {}, {}, {}, nullptr,
+            started = 0;
+            stats.clear();
+            auto results = run_pipeline_parallel_batch(configs, devices, 1, {}, {}, {}, &stats,
                 [&](int i, std::exception const& e) {
                     assert(i == failed++ && std::string_view(e.what()) == "injected stage failure");
-                }, [&] { return !keep_going && failed.load(); });
+                    assert(failed_stage_waits);
+                }, [&] { return !keep_going && failed.load(); }, [&] { ++started; });
             assert(failed == (keep_going ? int(configs.size()) : 1));
+            assert(started.load() == failed.load());
+            assert(stats.size() == devices.size() && !stats.back().plots);
+            assert(stats.back().busy_seconds >= 0.001 * failed.load());
             for (auto const& r : results) assert(r.fragments_storage.empty());
+            options.continue_on_error = keep_going;
+            auto const result = batch();
+            assert(!result.gpu_admission_failed && result.plots_failed == (keep_going ? entries.size() : 1));
         }
         failing_device = -1;
         bool threw = false;
@@ -514,6 +613,19 @@ int main(int argc, char** argv)
         catch (std::runtime_error const&) { threw = true; }
         assert(threw && calls == 0);
         free_vram = 8ULL << 30;
+        // A software cap that prevents startup allows a CPU retry. An
+        // interrupted batch must not suggest switching devices.
+        plot_runtime_options().max_vram = vram_safety_margin();
+        for (bool keep_going : {false, true}) {
+            options.continue_on_error = keep_going;
+            auto const refused = batch();
+            assert(refused.gpu_admission_failed && refused.plots_failed == (keep_going ? entries.size() : 1) && calls == 0);
+        }
+        request_cancel();
+        auto const cancelled = batch();
+        assert(!cancelled.gpu_admission_failed && !cancelled.plots_failed && calls == 0);
+        reset_cancel_for_tests();
+        plot_runtime_options().max_vram = 0;
 
         // A manifest submits each contiguous shape separately. Reject only
         // the middle run, before a stage can claim or publish any of its rows.
@@ -534,7 +646,8 @@ int main(int argc, char** argv)
                     [&](int i, auto result) {
                         assert(result.fragments_storage == std::vector<uint64_t>{42});
                         completed.push_back(start + i);
-                    }, {}, nullptr, [&](int i, std::exception const&) { failed.push_back(start + i); });
+                    }, {}, &stats, [&](int i, std::exception const&) { failed.push_back(start + i); });
+                for (auto const& stage : stats) assert(stage.plots == (middle ? 0 : shape.size()));
                 start += int(shape.size());
             }
             assert((completed == std::vector<int>{0, 3}) && (failed == std::vector<int>{1, 2}));
@@ -550,11 +663,36 @@ int main(int argc, char** argv)
         free_vram = 8ULL << 30;
     }
     device_boundary = peer_copy;
+    // Throw after pinning part of the split boundary. The batch and
+    // standalone split must both release every surviving column.
+    for (bool split : {false, true}) {
+        auto run = [&] {
+            if (split) run_pipeline_parallel_split(configs.front(), {0, 1});
+            else run_pipeline_parallel_batch({configs.front()}, {0, 1}, 1);
+        };
+        sycl::successful_before_failure = 2;
+        sycl::fail_allocation = sycl::allocation_failure::exception;
+        try { run(); assert(false); } catch (std::runtime_error const&) {}
+        sycl::fail_allocation = sycl::allocation_failure::none;
+        assert(sycl::allocations.empty());
+        GpuCleanupCharges retained;
+        ObserveGpuCleanup observe(retained);
+        fail_boundary_free = true;
+        host_reserved = 0;
+        run();
+        fail_boundary_free = false;
+        assert(host_reserved == columns * (peer_copy ? 1 : 2));
+        assert(retained.host == (peer_copy ? 0 : capacity * sizeof(uint64_t)));
+        assert(retained.device == (peer_copy ? capacity * sizeof(uint64_t) : 0));
+        assert(!sycl::fail_free && sycl::allocations.empty());
+    }
     for (auto first : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {
         for (auto second : {PipelineStageTier::Tiny, PipelineStageTier::Minimal}) {
             auto split = run_pipeline_parallel_split(configs.front(), {0, 1}, {first, second});
             assert(split.fragments_storage == std::vector<uint64_t>{42});
-            auto batch = run_pipeline_parallel_batch(configs, {0, 1}, 2, {first, second});
+            std::vector<PipelineStageStats> stats;
+            auto batch = run_pipeline_parallel_batch(configs, {0, 1}, 2, {first, second}, {}, {}, &stats);
+            assert(stats.size() == 2 && stats[0].tier == first && stats[1].tier == second);
             for (auto const& result : batch) assert(result.fragments_storage == std::vector<uint64_t>{42});
         }
     }

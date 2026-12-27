@@ -31,19 +31,25 @@ permits. Chia's configured directories are the default. A replot needs a
 synced full node with active PoS2, a connected farmer, a compatible
 harvester and a running solver.
 
-  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
+To preview the replot first, add --plan-only to the command. You can
+omit the plotting keys for the preview.
 
-For an optional preview before you run that fill, use ./bin/xchplot2 plan --replot.
-The preview needs no plotting keys.
+  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
 Fill free space with one remote worker
 
-On the machine with the drives, give the directory containing your mounted
-plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
-Reachable workers can join by default. To approve workers yourself, run
+On the machine with the drives, replace /mnt/farm with the parent of your
+mounted drives. With no child mounts, a new fill uses the parent itself.
+To require mounted drives, use --discover-drives /mnt/farm in place of the path.
+
+A fresh fill starts a LAN pool when RAM permits. Reachable workers can
+join by default. To approve workers yourself, run
 ./bin/xchplot2 compute create --no-start --broker-policy approve before the fill.
 
-  ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
+Use --no-replot to keep existing plots and refuse to resume a replot.
+To check the selected drives first, replace --tui with --plan-only.
+
+  ./bin/xchplot2 fill /mnt/farm --no-replot -f FARMER_KEY -c POOL_ADDRESS --tui
 
 On the worker, leave this running. The worker needs no plotting keys.
 
@@ -57,9 +63,10 @@ Check a finished plot with ./bin/xchplot2 verify FILE --full --trials 100.
 
 System requirements
 
-Linux needs glibc 2.35+, GLIBCXX_3.4.30, and either x86-64 with AES,
-SSSE3 and SSE4.1 or ARMv8-A with crypto extensions. ARM64 CUDA targets
-Linux SBSA. The CUDA 12.9.1 archive supports NVIDIA Maxwell and newer with
+Linux needs glibc 2.35+, GLIBCXX_3.4.30 and the OpenSSL 3 runtime (libssl3
+on Ubuntu 22.04). Use x86-64 with AES, SSSE3 and SSE4.1 or ARMv8-A with
+crypto extensions. ARM64 CUDA targets Linux SBSA.
+The CUDA 12.9.1 archive supports NVIDIA Maxwell and newer with
 a compatible driver (575.57.08+ recommended). The CUDA runtime is included.
 
 Dependency notices are in licenses/.

@@ -59,13 +59,16 @@
     progress(
       0,
       "Making your plot…",
-      "Keep this tab open. One CPU thread is working in memory on this device.",
+      "Keep this tab visible. One CPU thread is working in memory on this device.",
     );
     try {
       const task = new Worker("plotter/worker.js");
       worker = task;
-      timeout = setTimeout(failed, 120000);
-      task.onerror = task.onmessageerror = failed;
+      function failTask() {
+        if (worker === task) failed();
+      }
+      timeout = setTimeout(failTask, 120000);
+      task.onerror = task.onmessageerror = failTask;
       task.onmessage = async ({ data }) => {
         if (worker !== task) return;
         if (data.failed) return failed();
@@ -90,8 +93,9 @@
             );
             return;
           }
+          const url = URL.createObjectURL(new Blob([data.file], { type: "application/octet-stream" }));
           clear();
-          download = URL.createObjectURL(new Blob([data.file], { type: "application/octet-stream" }));
+          download = url;
           byId("save").href = download;
           byId("size").textContent = data.file.byteLength.toLocaleString() + " bytes";
           byId("digest").textContent = digest;
@@ -105,7 +109,7 @@
           );
           run.textContent = "Run again";
         } catch {
-          if (worker === task || !worker) failed();
+          failTask();
         }
       };
       task.postMessage({ k: 18, group: "ab".repeat(32) });
@@ -124,7 +128,10 @@
   }
   run.addEventListener("click", () => (worker ? stop() : start()));
   byId("close").addEventListener("click", () => dialog.close());
-  dialog.addEventListener("close", clear);
+  dialog.addEventListener("close", () => {
+    // A queued close event can arrive after the dialog has reopened.
+    if (!dialog.open) clear();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden && worker) stop();
   });

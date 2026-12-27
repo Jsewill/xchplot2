@@ -284,6 +284,52 @@ void check_saved_band()
     } catch (std::runtime_error const&) {}
 }
 
+void check_window_space()
+{
+    namespace window = pos2gpu::resident::replay::window;
+    using window::BandSpace;
+    // A short final range can lend entire bands. Active bands must
+    // reserve every low word the current output edge might overwrite.
+    BandSpace::Band bands[3];
+    for (unsigned edge = 0; edge < 4; ++edge) {
+        BandSpace const space{3, 2, window::saved_limit(edge)};
+        auto const reserved = BandSpace::Band::low_words(space.limit);
+        for (unsigned i = 0; i < space.active; ++i) bands[i].low_data()[reserved - 1] = 0xfeed;
+        constexpr auto last = window::right_bin_bytes / sizeof(uint32_t) - 1;
+        for (unsigned i = 0; i < space.bins(); ++i) {
+            auto* bin = space.borrow(bands, i);
+            bin[0] = i; bin[last] = ~i;
+        }
+        for (unsigned i = 0; i < space.bins(); ++i) {
+            auto const* bin = space.borrow(bands, i);
+            assert(bin[0] == i && bin[last] == ~i);
+        }
+        for (unsigned i = 0; i < space.active; ++i) assert(bands[i].low_data()[reserved - 1] == 0xfeed);
+        try { space.borrow(bands, space.bins()); assert(false); }
+        catch (std::logic_error const&) {}
+    }
+
+    // Check every possible split. Saving a partial source must buy
+    // a rebuild, and the planner and matcher must agree on each edge.
+    for (unsigned width = 1; width <= window::max_width; ++width) {
+        for (unsigned budget = window::right_bins; budget <= 4 * window::right_bins; ++budget) {
+            auto const bins = window::useful_bins(width, budget);
+            assert(bins <= budget && bins >= window::right_bins);
+            bool useful = false;
+            for (unsigned start = 0; start < window::max_width; start += width) {
+                auto const active = pos2gpu::replay::range_width(start, width);
+                for (unsigned edge = 0; edge < 4; ++edge) {
+                    BandSpace const space{width, active, window::saved_limit(edge)};
+                    auto const sources = space.sources(bins);
+                    assert(sources == space.sources(budget) && sources * window::right_bins <= bins + space.bins());
+                    useful |= space.sources(bins - 1) < sources;
+                }
+            }
+            assert(useful);
+        }
+    }
+}
+
 void check_fragment_merge()
 {
     using pos2gpu::detail::merge_fragment_tiles;
@@ -514,31 +560,44 @@ void check_gpu_replay()
     assert(tiled.host_budget() == window::table_bytes(tiled) + tiled.width * window::saved_band +
            layout::ordered_overhead);
     constexpr auto direct_cuda = layout::ordered_overhead < layout::replay_reserve;
-    assert(tiled.pass_count() == (direct_cuda ? 2u : 3u));
-    assert(tiled.prefix_only && tiled.device_bins && !tiled.host_left());
+    // A direct readback leaves enough RAM to justify a second source
+    // with the prefix index. With a staged writer, keep the exact index.
+    assert(tiled.pass_count() == (direct_cuda ? 2u : 4u));
+    assert(tiled.prefix_only == direct_cuda && tiled.device_bins && !tiled.host_left());
     // The first two edges of an eight-band window each hold an
     // extra T2 source. The last two must give all that space back.
-    assert(window::cache_for(1, 8, 0) == 2 && window::cache_for(1, 8, 1) == 2);
-    assert(window::cache_for(1, 8, 2) == 1 && window::cache_for(1, 8, 3) == 1);
-    assert(window::reads(tiled).sources == (direct_cuda ? 32u : 56u));
+    auto const available = [](unsigned edge) {
+        return window::BandSpace{8, 8, window::saved_limit(edge)}.sources(window::right_bins);
+    };
+    assert(available(0) == 2 && available(1) == 2 && available(2) == 1 && available(3) == 1);
+    // Two idle bands in the last six-band range now help even after
+    // the active bands must reclaim their own low words.
+    auto const last = window::BandSpace{6, 4, window::saved_limit(3)};
+    assert(last.sources(window::right_bins + 16) == 2);
+    assert(window::reads(tiled).sources == (direct_cuda ? 32u : 64u));
     assert(tiled.width * (tiled.pass_count() - 1) < pos2gpu::replay::bands);
     assert(tiled.width * tiled.pass_count() >= pos2gpu::replay::bands);
     auto const minimum = layout::peak(2, tiled) + layout::cache_margin;
     assert(minimum <= budget);
     assert(windowed(budget, minimum) == tiled);
-    assert(windowed(budget, minimum - 1).device_bins < tiled.device_bins);
+    auto const below_tiled = windowed(budget, minimum - 1);
+    assert(below_tiled && below_tiled != tiled && layout::peak(2, below_tiled) + layout::cache_margin < minimum);
+    assert(below_tiled.width < tiled.width || below_tiled.device_bins < tiled.device_bins);
     auto const small = windowed(budget, 768ULL << 20);
     assert(small.windowed() && small.host_left() && !small.host_planes());
-    assert(small.width == (direct_cuda ? 4u : 3u));
+    assert(small.width == (direct_cuda ? 5u : 3u));
     auto const window_floor = window::layout(1, 1, WindowInputs::host_left_and_planes, false, 0, true);
     auto const lower = layout::peak(2, window_floor) + margin;
-    assert(windowed(budget, lower) == window_floor);
+    assert(windowed(window_floor.host_budget(), lower) == window_floor);
+    auto const at_floor = windowed(budget, lower);
+    assert(at_floor && layout::peak(2, at_floor) + margin == lower && at_floor.ram <= budget);
+    assert(window::reads(at_floor).sources == (direct_cuda ? 288u : 320u));
     assert(!windowed(budget, lower - 1));
     auto const cached = layout::prefer_window(2, host, budget, margin, false);
     // The best fully cached traversal must still compete with the
     // smaller indexed table. Compare how much each actually reads.
     assert(cached.windowed() && cached.cached == 2 && cached.width == 16);
-    assert(window::reads(cached).sources == 10);
+    assert(window::reads(cached).sources == (direct_cuda ? 9u : 10u));
     auto const indexed = windowed(host, budget);
     assert(indexed.indexed_runs && indexed.ranges() == 2u);
     assert(layout::input_bytes_per_row(indexed) < layout::input_bytes_per_row(cached));
@@ -571,7 +630,7 @@ void check_gpu_replay()
     for (unsigned n : {2u, 4u}) {
         auto const model = window::layout(8, n, WindowInputs::device, false, n * window::right_bins);
         auto const vram = layout::peak(2, model) + layout::cache_margin;
-        auto const device = layout::prefer_window(2, budget, vram, margin, false);
+        auto const device = layout::prefer_window(2, model.host_budget(), vram, margin, false);
         assert(device.windowed() && device.device_bins == n * window::right_bins && device.cached == n);
         assert(device.width == 8 && device.pass_count() == 2 && device.host_budget() <= budget);
         assert(layout::peak(2, device) + margin <= vram);
@@ -581,6 +640,24 @@ void check_gpu_replay()
         assert(window::table_bytes(cpu) - window::table_bytes(device) ==
                window::device_bytes(device) - window::device_bytes(cpu));
         assert(window::reads(device).sources == (n == 4 ? 16u : 24u));
+    }
+    // At 1 GiB RAM and 1.5 GiB VRAM a prefix can save another rebuild,
+    // but resolving its targets on each probe costs more. Use the full
+    // index and keep the frequently copied T1 band on the GPU.
+    {
+        auto const vram = 3 * budget / 2;
+        auto const partial = windowed(budget, vram);
+        assert(partial.windowed() && !partial.prefix_only && partial.device_right_band());
+        assert(partial.extra_bins == (direct_cuda ? 32u : 16u));
+        assert(partial.device_bins > 2 * window::right_bins && partial.device_bins < window::retained_bins(partial));
+        assert(partial.host_budget() <= budget && layout::peak(2, partial) + layout::cache_margin <= vram);
+        auto const reads = window::reads(partial);
+        assert(reads.sources == (direct_cuda ? 20u : 22u));
+        auto const old = window::layout(8, 2, WindowInputs::device_right_band, false, 2 * window::right_bins);
+        assert(layout::input_bytes_per_row(partial) < layout::input_bytes_per_row(old));
+        auto const moved = window::layout(partial.width, partial.cached, WindowInputs::device, false,
+            partial.device_bins, false, partial.extra_bins);
+        assert(reads.transfer_bytes(partial) < window::reads(moved).transfer_bytes(moved));
     }
     // A fourth T1 band can live beyond the output on the GPU. The
     // retired host table must still hold a full band for the merge.
@@ -605,7 +682,8 @@ void check_gpu_replay()
     // A full sort can work with a split cache even when rounding
     // the device allocation up to the next whole source cannot.
     for (bool staged : {false, true}) {
-        auto const grant = 3 * budget / 2;
+        auto const grant = window::layout(16, 2, WindowInputs::device_right_band, staged,
+                                          window::right_bins + 1).host_budget();
         auto const vram = 1408ULL << 20;
         auto const partial = layout::prefer_window(2, grant, vram, margin, staged);
         assert(partial.windowed() && partial.pass_count() == 1 && partial.cached == 2);
@@ -936,6 +1014,7 @@ void check_resident_match()
     check_fragment_merge();
     check_vram_samples();
     check_saved_band();
+    check_window_space();
     check_gpu_replay();
     check_group_replay();
     using namespace pos2gpu;

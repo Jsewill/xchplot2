@@ -470,6 +470,11 @@ void saved_replot_selection(fs::path const& directory)
     require(!replot_handoff_complete(saved), "ordinary fill started before handoff completed");
     saved.state.phase = ReplotPhase::complete;
     require(replot_handoff_complete(saved), "an unavailable drive stranded a completed migration");
+    saved.authority = first;
+    saved.authority->pending.emplace();
+    require(!replot_handoff_complete(saved), "ordinary fill skipped a pending controller revision");
+    saved.authority->pending.reset();
+    require(replot_handoff_complete(saved), "the controller and available drives agreed on the completed revision");
     first.pending.emplace();
     require(!replot_handoff_complete(saved), "a pending revision lost migration recovery");
     first.pending.reset(); first.digest = "older";
@@ -492,6 +497,9 @@ void private_review_copies(fs::path const& directory)
     journal.replicas.push_back(replica("destination"));
     journal.authority = replica("authority");
     ReplotInputs inputs; inputs.review.farm.directories.resize(1);
+    auto& destination = inputs.review.farm.directories.front();
+    destination.directory = file_io::path_text(directory / "destination");
+    destination.directory_identity = farming_directory_identity(directory / "destination");
     auto& job = inputs.job.emplace();
     job.review = inputs.origin_review_body = "review"; job.profile = "{}";
     inputs.digest = stream_state::digest(job.review);
@@ -512,7 +520,29 @@ void private_review_copies(fs::path const& directory)
     auto copies = ReplotReviewCopies::restore(args, inputs, journal);
     require(read_farming_state(path, args.max_ram).body == body, "missing private job was not recovered");
     copies.check_destination(0); copies.check_authority();
+    inputs.stamp = stream_state::stamp(path);
+    inputs.allow_missing_roots = true;
+    fs::remove(path);
+    rejects([&] { copies.check_destination(0); }, "an online drive lost its private job unnoticed");
+    copies.reconnect(args, journal, 0);
+    copies.check(path, true);
+    copies.check(path.parent_path() / "." / path.filename(), true);
+    // Revalidation can select a separate review. The controller still
+    // owns the original private job while a destination is disconnected.
+    inputs.job.reset();
+    journal.replicas.front().available = false;
+    auto detached = ReplotReviewCopies::restore(args, inputs, journal);
+    journal.replicas.front().available = true;
+    fs::remove(path);
+    auto& metadata = journal.replicas.front().metadata;
+    metadata = std::make_shared<FarmingMetadataDirectory>(directory / "destination", false);
+    detached.reconnect(args, journal, 0);
+    require(read_farming_state(path, args.max_ram).body == body, "a returning drive lost its original private job");
+    detached.check_destination(0);
     save(path, "different");
+    metadata = std::make_shared<FarmingMetadataDirectory>(directory / "destination", false);
+    rejects([&] { detached.reconnect(args, journal, 0); }, "returning drive accepted a conflicting job");
+    require(read_farming_state(path, args.max_ram).body == "different", "conflicting job was overwritten");
     rejects([&] { copies.check_destination(0); }, "a changed destination review passed the publication check");
     save(authority, "different");
     rejects([&] { copies.check_authority(); }, "a changed controller review passed the publication check");
@@ -579,27 +609,28 @@ void pace_admission()
     std::chrono::steady_clock::time_point start{};
     FillSchedule duration({Kind::duration, 120}, start);
     require(!duration.delay(start, 0, 120), "first group was delayed");
-    duration.admit(start, 0, 30, 10);
+    duration.admit(start, {0, 0}, 30, 10);
     require(duration.delay(start + 10s, 0, 90) == 20 && duration.delay(start + 10s, 0, 30) == 50 &&
         !duration.delay(start + 30s, 0, 90), "membership or time in construction was ignored");
     FillSchedule rate({Kind::members, 2}, start);
-    rate.admit(start, 0, 3, 12);
+    rate.admit(start, {0, 0}, 3, 12);
     require(rate.delay(start + 1s, 0, 2) == 5 && !rate.delay(start + 20s, 0, 2), "member rate used group count");
-    rate.admit(start + 20s, 1, 1, 7);
+    rate.admit(start + 20s, {1, 0}, 1, 7);
     require(rate.delay(start + 20s, 0, 1) == 2, "idle time was banked");
     FillSchedule bytes({Kind::bytes, 0.5}, start);
-    bytes.admit(start, 0, 3, 12);
+    bytes.admit(start, {0, 0}, 3, 12);
     require(bytes.delay(start + 1s, 0, 2) == 5, "byte pace used member count");
-    bytes.admit(start + 2s, 1, 3, 10);
-    bytes.published(0, 3, 42);
+    bytes.admit(start + 2s, {1, 1}, 3, 10);
+    bytes.published({0, 1}, 3, 42);
+    bytes.published({1, 0}, 3, 42);
     require(bytes.delay(start + 3s, 0, 1) == 4, "a late publication changed the newest interval");
-    bytes.published(1, 3, 8);
+    bytes.published({1, 1}, 3, 8);
     require(bytes.delay(start + 3s, 0, 1) == 3, "actual output bytes did not correct the estimated interval");
     FillSchedule deadline({Kind::deadline, 1000}, start);
-    deadline.admit(start, 0, 5, 0);
+    deadline.admit(start, {0, 0}, 5, 0);
     require(deadline.delay(start, 800, 15) == 50 && !deadline.delay(start, 1001, 15), "UTC deadline not respected");
     FillSchedule transition({Kind::transition}, start);
-    transition.admit(start, 0, 5, 0);
+    transition.admit(start, {0, 0}, 5, 0);
     require(transition.delay(start, 0, 15, 200) == 50 && !transition.delay(start, 0, 15), "stale transition applied");
     transition.reset();
     require(!transition.delay(start, 0, 15, 200), "restored node charged work from before the outage");
@@ -726,6 +757,12 @@ int main() try
                 mapped.scratch_resources == declared.native.scratch_resources, "many plot directories multiplied or lost shared physical storage");
         };
         check();
+        auto const audit = controller::replot_handoff_memory(many, "test state");
+        require(audit / 2 > many.directories.size() * mib, "the handoff cannot hold the ordinary farm lane metadata");
+        auto busy = many;
+        busy.directories.front().layout.files += 32768;
+        require(controller::replot_handoff_memory(busy, "test state") > audit,
+            "the final audit omitted the replacement receipt and public plot indexes");
         auto const ordinary = replot_native_farming_assessment(state, 64 * mib);
         auto const expanded = replot_native_farming_assessment(many, 64 * mib);
         require(expanded.feasible == ordinary.feasible && expanded.response_bound_seconds == ordinary.response_bound_seconds,
@@ -1271,10 +1308,22 @@ int main() try
             publish_replot_journals(returning, returning.state, 64 * mib, [] {});
             require(returning.replicas.back().digest == returning.digest && replot_journals_unchanged(returning),
                 "returning stale drive did not reconcile from its native controller authority");
+            auto const body = replot_journal_text(returning.state);
+            auto const pending = returning.replicas.back().path(true);
+            stream_state::atomic_save(pending, body + returning.digest + '\n', false);
+            auto repeated = load_replot_journals(scope, initial.review_digest, 64 * mib);
+            require(repeated.replicas.back().pending == stream_state::stamp(pending) &&
+                repeated.replicas.back().pending_digest == returning.digest && replot_journals_unchanged(repeated),
+                "an identical staged journal lost its own stamp or digest");
+            auto damaged = body;
+            damaged.front() ^= 1;
+            stream_state::atomic_save(pending, damaged + returning.digest + '\n');
+            rejects([&] { (void)load_replot_journals(scope, initial.review_digest, 64 * mib); },
+                "a same-size staged journal reused its neighbor's checksum without checking its contents");
+            fs::remove(pending);
             auto fork = next_replot_revision(returning.state, returning.digest, [](auto& state)
             { stream_state::Stamp stamp; stamp.bytes = 1; state.verified_stage = stamp; });
             auto const fork_body = replot_journal_text(fork);
-            auto const body = replot_journal_text(returning.state);
             stream_state::atomic_save(returning.authority->path(), fork_body + stream_state::digest(fork_body) + '\n');
             require(!replot_authority_matches(returning, load_replot_journals(scope, initial.review_digest, 64 * mib)),
                 "returning drive accepted a controller revision outside its owned publication");

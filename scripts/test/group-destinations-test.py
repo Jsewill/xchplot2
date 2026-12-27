@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import subprocess
+import sys
 import tempfile
 
 
@@ -195,7 +196,9 @@ def check(args, root):
         if args.backend == "cpu":
             assert result["generation_overlap_batches"] == 0, result
         assert result["peak_file_bytes"] <= result["capacity_bytes"], result
-        assert result["written_bytes"] >= result["final_bytes"] and result["peak_rss_bytes"] > 0, result
+        assert result["written_bytes"] >= result["final_bytes"], result
+        rss_unit = 1 if sys.platform == "darwin" else 1024
+        assert 0 < result["peak_rss_bytes"] <= resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * rss_unit, result
         assert result["scratch_peak_bytes"] == 0 and result["construction_selected"] != "external", result
         assert [digest(path) for path in paths] == expected, "destination output differs from serial reference"
         assert set(paths[0].parent.iterdir()) == set(paths), "destination created a sidecar"

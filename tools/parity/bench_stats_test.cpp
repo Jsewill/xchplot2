@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -169,6 +170,25 @@ int main()
         gpu.pipeline = "pool";
         compact.pipeline = "compact";
         using pos2gpu::matching_bench_pipelines;
+        all_ok &= check(!matching_bench_pipelines({cpu}, {cpu}), "unknown or varying CPU grants cannot price disk overhead");
+        cpu.cpu_grant = {4, 3052ULL << 20};
+        auto fewer = cpu, single_pass = cpu;
+        fewer.cpu_grant.lanes = 2;
+        single_pass.cpu_grant.bytes = 3808ULL << 20;
+        all_ok &= check(!matching_bench_pipelines({cpu}, {fewer}) &&
+                        !matching_bench_pipelines({cpu}, {single_pass}),
+                        "CPU quota and generation pass changes invalidate the disk comparison");
+        auto generation_limited = cpu, sort_limited = cpu;
+        generation_limited.cpu_grant.used.generation = 1;
+        sort_limited.cpu_grant.used.sort = 1;
+        all_ok &= check(!matching_bench_pipelines({cpu}, {generation_limited}) &&
+                        !matching_bench_pipelines({cpu}, {sort_limited}) &&
+                        !matching_bench_pipelines({generation_limited}, {sort_limited}) &&
+                        matching_bench_pipelines({generation_limited}, {generation_limited}),
+                        "the same CPU grant can run different generation and sort teams");
+        all_ok &= check(matching_bench_pipelines({cpu, single_pass}, {single_pass, cpu}) &&
+                        !matching_bench_pipelines({cpu, single_pass}, {cpu, cpu}),
+                        "repeated CPU nodes compare the grants of every worker");
         all_ok &= check(matching_bench_pipelines({cpu, gpu, cpu}, {cpu, cpu, gpu}), "same workers in a different order");
         all_ok &= check(!matching_bench_pipelines({cpu, gpu, cpu}, {cpu, gpu, gpu}), "worker multiplicity changed");
         all_ok &= check(!matching_bench_pipelines({cpu, gpu}, {cpu}), "missing worker");
@@ -186,6 +206,15 @@ int main()
         all_ok &= check(bench_repeat_tier({cpu, replay, gpu}) == "tiny" &&
                         bench_repeat_tier({gpu, compact}).empty() && !matching_bench_pipelines({gpu}, {replay}),
                         "replay shares a tier but the measured layouts must still agree");
+        auto team = make_worker(0, 0, 1, 2, 4);
+        team.team_devices = {1, 0};
+        team.team_strategy = "pipeline-plot";
+        auto const stats = pos2gpu::compute_bench_stats({team}, 1);
+        all_ok &= check(stats.valid && stats.workers.size() == 1 && stats.s_per_plot == 2 &&
+                        !stats.model.baseline && !stats.workers.front().service_floor,
+                        "cooperating GPUs report a single team rate");
+        all_ok &= check(bench_repeat_tier({team}).empty() && !matching_bench_pipelines({team}, {team}),
+                        "a team strategy cannot pin a tier or establish matching pipelines");
     }
 
     // ---------------------------------------------------------------------
@@ -489,6 +518,20 @@ int main()
                        "reason: a worker with only warmup plots says so") && all_ok;
     }
 
+    // With equal shares the later worker still loses a plot to the drain.
+    // Repeating -n 3 would leave it short of three measured completions.
+    {
+        auto const stats = pos2gpu::compute_bench_stats(
+            {make_worker(0, 0, 1, 2, 4), make_worker(1, 0, 2, 2, 4)}, 1);
+        auto const& later = stats.workers[1];
+        all_ok = check(later.plots_measured == 2 && later.past_window == 1 &&
+                       later.suggested_num(1, 8, 2) == 4 && !stats.workers[0].suggested_num(1, 8, 2),
+                       "bench advice allows for plots excluded during the drain") && all_ok;
+        all_ok = check(!pos2gpu::WorkerStats{}.suggested_num(1, 8, 2) &&
+                       !later.suggested_num(1, std::numeric_limits<int>::max() - 1, 2),
+                       "bench advice needs an observed share and a supported queue length") && all_ok;
+    }
+
     // ---- estimate_eta_seconds -------------------------------------------
     {
         using pos2gpu::WorkerLive;
@@ -521,6 +564,33 @@ int main()
             std::vector<WorkerLive> live = {WorkerLive{7.0, 100.0, 0}};
             all_ok = check(near(estimate_eta_seconds(live, 0, 100.0).seconds, 0.0),
                            "eta: idle rig with an empty queue → 0") && all_ok;
+        }
+
+        // The resume audit can skip a prefix or the entire manifest.
+        {
+            WorkerLive const audit{}, first_plot{0.0, 0.0, 1};
+            auto const skipped = estimate_eta_seconds({audit}, 0, 100.0);
+            all_ok = check(skipped.valid && !skipped.lower_bound && skipped.seconds == 0.0 &&
+                           !estimate_eta_seconds({audit}, 1, 100.0).valid &&
+                           !estimate_eta_seconds({first_plot}, 0, 100.0).valid &&
+                           !estimate_eta_seconds({WorkerLive{7.0, 100.0, 0}, first_plot}, 0, 100.0).valid,
+                           "eta: only a finished audit can report zero without a rate for remaining work") && all_ok;
+        }
+
+        // A retired GPU keeps its measured rate for display but can no
+        // longer help a surviving worker drain the queue.
+        {
+            WorkerLive retired{7.0, 100.0, 0};
+            retired.available = false;
+            WorkerLive const cpu{63.0, 100.0, 0};
+            auto const remaining = estimate_eta_seconds({retired, cpu}, 1, 100.0);
+            all_ok = check(remaining.valid && near(remaining.seconds, cpu.s_per_plot) &&
+                           !estimate_eta_seconds({retired}, 1, 100.0).valid,
+                           "eta: a retired worker supplies no slots for queued plots") && all_ok;
+            retired.in_flight = 1;
+            auto const draining = estimate_eta_seconds({retired}, 0, 100.0);
+            all_ok = check(draining.valid && near(draining.seconds, retired.s_per_plot),
+                           "eta: a worker taking no new plots still owes its last claim") && all_ok;
         }
 
         // One worker: base + remaining*s, i.e. exactly the old meaning.
@@ -570,19 +640,18 @@ int main()
                 WorkerLive{7.0, 100.0, 1},
                 WorkerLive{0.0, 0.0, 1},  // no completion yet
             };
-            auto const est = estimate_eta_seconds(live, 9, 100.0);
-            double const eta = est.seconds;
-            all_ok = check(near(eta, 70.0, 1e-3),
-                           "eta: rate-less worker excluded, not invented") && all_ok;
-            // ...but it is holding a plot, and the batch cannot end before that
-            // plot does. Dropping it silently is the same optimism this whole
-            // estimator exists to kill, so the number has to be flagged a floor.
-            all_ok = check(est.lower_bound,
-                           "eta: busy rate-less worker makes the ETA a floor")
-                     && all_ok;
+            all_ok = check(!estimate_eta_seconds(live, 9, 100.0).valid,
+                           "eta: a first plot can still release a worker to help with the queue") && all_ok;
+            auto const drain = estimate_eta_seconds(live, 0, 100.0);
+            all_ok = check(drain.valid && drain.lower_bound && near(drain.seconds, live.front().s_per_plot),
+                           "eta: measured work sets a floor while the first plot drains") && all_ok;
+            live.back().available = false;
+            auto const retired = estimate_eta_seconds(live, 9, 100.0);
+            all_ok = check(retired.valid && retired.lower_bound && near(retired.seconds, 70.0, 1e-3),
+                           "eta: an unrated worker taking no new plots cannot shorten the queue") && all_ok;
             auto const idle_est = estimate_eta_seconds(
                 {WorkerLive{7.0, 100.0, 1}, WorkerLive{0.0, 0.0, 0}}, 9, 100.0);
-            all_ok = check(!idle_est.lower_bound,
+            all_ok = check(idle_est.valid && !idle_est.lower_bound,
                            "eta: an idle rate-less worker holds nothing → not a floor")
                      && all_ok;
         }

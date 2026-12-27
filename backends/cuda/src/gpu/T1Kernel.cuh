@@ -26,7 +26,7 @@ static_assert(sizeof(T1PairingGpu) == 12, "must match pos2-chip T1Pairing layout
 struct T1MatchParams {
     int k;
     int strength;             // ≥ 2
-    int num_section_bits;     // = (k < 28) ? 2 : (k - 26)
+    int num_section_bits;     // plot_format::section_bits
     int num_match_key_bits;   // = 2 for T1
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8;

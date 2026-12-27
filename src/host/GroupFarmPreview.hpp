@@ -18,7 +18,8 @@ struct FarmingPreview
 inline std::string farming_preview_text(FarmingState const& state, std::string const& source_digest,
     std::filesystem::path const& source,
     std::vector<std::pair<std::filesystem::path, std::filesystem::path>> const& relocations,
-    unsigned version = 1, std::string const& source_policy = {})
+    unsigned version = 1, std::string const& source_policy = {},
+    std::span<std::filesystem::path const> preview_paths = {})
 {
     require(version == 1 || version == 2, "unsupported farming preview version");
     std::ostringstream out;
@@ -28,7 +29,7 @@ inline std::string farming_preview_text(FarmingState const& state, std::string c
     if (version >= 2) out << std::quoted(source_policy) << '\n';
     for (auto const& [old, replacement] : relocations)
         out << std::quoted(file_io::path_text(old)) << ' ' << std::quoted(file_io::path_text(replacement)) << '\n';
-    out << std::quoted(farming_state_text(state, true)) << '\n';
+    out << std::quoted(farming_state_text(state, true, preview_paths)) << '\n';
     return out.str();
 }
 inline std::string farming_preview_text(FarmingPreview const& preview)

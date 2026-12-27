@@ -1,6 +1,7 @@
 // A verified view of the on-disk GSZ index for one open group. Keep the packed
 // bytes while sampling so that random challenges need no extra disk seeks.
 #pragma once
+#include "host/PlotParameters.hpp"
 
 #include "plot/PlotFile.hpp"
 #include <algorithm>
@@ -43,7 +44,7 @@ public:
     {
         if (check_cancelled) check_cancelled();
         auto const& info = file.getInfo();
-        if (info.k < 18 || info.k > 28 || (info.k & 1)) throw std::runtime_error("unsupported verification plot k");
+        if (!pos2gpu::supported_plot_k(info.k)) throw std::runtime_error("unsupported verification plot k");
         chunks_ = file.getChunkCount();
         auto const bytes = info.chunk_index_compressed_size;
         if (info.chunk_index_offset < info.chunks_pos || !bytes || bytes > chunks_ * 8)

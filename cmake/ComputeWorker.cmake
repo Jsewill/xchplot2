@@ -46,10 +46,11 @@ function(pos2_producer_sources repo_dir output)
         list(APPEND files ${sources})
     endforeach()
     if(XCHPLOT2_BACKEND STREQUAL "cuda")
-        list(APPEND files "${repo_dir}/backends/cuda/Build.cmake"
-            "${repo_dir}/backends/cuda/CudaArchitectures.cmake")
+        list(APPEND files "${repo_dir}/backends/cuda/Build.cmake")
     endif()
-    list(APPEND files "${repo_dir}/cmake/Pos2CpuInstructions.cmake")
+    list(APPEND files "${repo_dir}/cmake/Pos2CpuInstructions.cmake"
+        "${repo_dir}/cmake/TargetSelection.cmake" "${repo_dir}/cmake/CudaArchitectures.cmake"
+        "${repo_dir}/cmake/CudaHostCompiler.cmake")
     set(${output} "${files}" PARENT_SCOPE)
 endfunction()
 

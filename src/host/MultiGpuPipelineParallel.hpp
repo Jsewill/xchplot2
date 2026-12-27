@@ -1,17 +1,6 @@
-// MultiGpuPipelineParallel.hpp — Phase 2.1c orchestrator for plotting
-// a single plot across two GPUs by splitting the streaming pipeline at
-// the T2-sort boundary.
-//
-// GPU A (first device id) runs Xs / T1 / T2 phases. The sorted T2
-// outputs are populated in host pinned scratch (h_meta / h_t2_meta /
-// h_t2_xbits / h_keys_merged). GPU B (second device id) starts at T3
-// match, reading those host buffers, runs through fragment + sort,
-// and emits the final plot fragments.
-//
-// Supports the case where both ids point at the same physical device
-// (single-GPU virtual 2-GPU test) so parity tests can validate the
-// coordinator without real two-device hardware.
-
+// Pipeline stages share host buffers. An optional two-stage peer copy
+// puts T2 metadata and xbits on the receiving GPU. Repeated device IDs
+// support single-adapter validation.
 #pragma once
 
 #include "host/GpuPipeline.hpp"
@@ -40,95 +29,48 @@ struct PipelineParallelSplitResult {
 // pipeline-parallel boundary handoff — the upper tiers (Plain /
 // Compact) don't surface T2 sorted outputs to host pinned memory.
 //
-// Tiny is the smaller-VRAM default; Minimal trades device VRAM for
-// (typically) lower wall-clock per stage. On a heterogeneous rig you
-// can pick Minimal on the larger-VRAM card and Tiny on the smaller.
+// Minimal uses more device memory. Batch admission picks a tier per
+// stage when no explicit stage tiers were requested.
 enum class PipelineStageTier {
     Tiny,
     Minimal,
 };
 
-// Run a single plot across N GPUs by splitting the streaming pipeline
-// at one or more phase boundaries. Today only the T2-sort boundary is
-// implemented, so device_ids.size() must be 2: device_ids[0] runs
-// Xs / T1 / T2; device_ids[1] runs T3 / Frag. Setting both equal runs
-// both halves on the same device sequentially (validation path).
-//
-// `tiers[i]` selects per-stage streaming tier; empty (default) means
-// Tiny for every stage. When non-empty, tiers.size() must equal
-// device_ids.size().
+// Split a single plot across two stages after T2 sort. Repeating a device
+// id exercises the same handoff on one GPU. Explicit tiers are in stage order.
 PipelineParallelSplitResult run_pipeline_parallel_split(
     GpuPipelineConfig const&              cfg,
     std::vector<int> const&               device_ids,
     std::vector<PipelineStageTier> const& tiers = {});
 
-// Pipelined batch entry point. Runs a sequence of plots through the
-// N-stage split with `depth` plots in-flight at each boundary — while
-// plot N is on the last stage, plot N+1 starts on the first. Steady-
-// state throughput per plot ≈ max(stage_i_wall) once depth ≥ N.
-//
-// `depth` controls the number of pre-allocated boundary buffer sets
-// per boundary. 2 is enough to overlap one plot per stage; higher
-// depth helps when stage variance is high. Each set is cap-sized
-// (~6.2 GB pinned host at k=28 for the T2-sort boundary).
-// depth × num_boundaries × per-set cost is the host-pinned total;
-// default depth is 2.
-//
-// `device_ids[i]` runs stage i; today device_ids.size() must be 2.
-// `tiers` is parallel to device_ids; empty defaults to Tiny per stage.
-//
-// Returns one fragments vector per entry, in input order.
-// Optional plot-completion callback. Phase 2.1f: fires from the
-// final-stage worker thread immediately after plot N's result is
-// captured. Lets BatchPlotter hand the completed fragments to a
-// writer thread without waiting for the whole batch to finish
-// (overlaps FSE+disk with subsequent plots' GPU work). Runs on
-// the worker thread — keep it short + thread-safe; typically just
-// pushes (idx, result) onto a queue.
-//
-// When the callback is set the orchestrator MOVES result[cfg_idx]
-// into the callback parameter (avoids a ~240 MB copy at k=28); the
-// returned results vector has hollow fragments_storage for those
-// slots. Callers using the callback should consume the result via
-// the callback and not the return value.
+// The completion callback takes ownership of the final fragments. In this
+// mode the matching returned result has been moved into the callback.
 using PipelineBatchPlotCallback =
     std::function<void(int cfg_idx, PipelineParallelSplitResult result)>;
 
-// Fired exactly once, by whichever stage thread is LAST to bind its device and
-// construct its HostPinnedPool — i.e. the instant the rig is actually ready to
-// plot.
-//
-// The bench needs this. WorkerTimeline::work_start_seconds is documented as
-// "when this worker began its first plot — after its device init and pool
-// construction", and compute_bench_stats uses it as the measurement epoch
-// whenever warmup is 0. But run_batch_pipeline_plot could only stamp it BEFORE
-// calling in here, and the per-device contexts and pools are built INSIDE, on
-// the stage threads — so under --warmup 0 that setup was amortised into every
-// plot's measured cost, on the one strategy whose whole purpose is comparing
-// device assignments. (The default --warmup 1 anchors on a completion instead
-// and was never affected.)
+// Called once after every device is ready, before the first stage
+// takes any work. This starts the zero-warmup measurement window.
 using PipelineReadyCallback = std::function<void()>;
 
-// Where each stage's wall actually goes. A pipeline's throughput IS its slowest
-// stage, and which phase runs on which device is the only lever a --pipeline-plot
-// user has — so an aggregate s/plot on its own tells them nothing they can act
-// on. These three numbers name the bottleneck directly:
-//
-//   the bottleneck stage   → busy ~= wall,   starved ~= 0, blocked ~= 0
-//   a stage ahead of it    → blocked  large  (backpressured: downstream is slower)
-//   a stage behind it      → starved  large  (upstream cannot feed it)
-//
-// Wall-clock seconds, accumulated by the stage's own thread — no atomics needed,
-// each stage is exactly one thread.
+// Wall time for each stage thread, read only after the threads join.
+// The first stage waits for reusable slots. Other stages wait for input.
+// The final handoff includes copying results out of the slot and passing
+// them to the caller, which can block on the writer.
 struct PipelineStageStats {
-    int         stage            = 0;
-    int         device_id        = -1;
-    double      busy_seconds     = 0.0;  // inside run_gpu_pipeline_streaming
-    double      starved_seconds  = 0.0;  // blocked in recv() — nothing to take
-    double      blocked_seconds  = 0.0;  // blocked in send() — nowhere to put it
-    std::size_t plots            = 0;
+    int stage = 0;
+    int device_id = -1;
+    PipelineStageTier tier = PipelineStageTier::Tiny;
+    double busy_seconds = 0.0;
+    double wait_seconds = 0.0;
+    double handoff_seconds = 0.0;
+    std::size_t plots = 0;
 };
 
+// Pipeline two or three stages. Consecutive plots can overlap on separate
+// stages using depth reusable slots. The three-stage path splits after both
+// T1 sort and T2 sort. Empty tiers select the highest fitting streaming tier.
+// on_plot_start runs once when the first stage takes a row, before any
+// subsequent stage or writer can observe it.
 std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     std::vector<GpuPipelineConfig> const& cfgs,
     std::vector<int> const&               device_ids,
@@ -138,7 +80,8 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     PipelineReadyCallback                 on_ready = {},
     std::vector<PipelineStageStats>*      stage_stats = nullptr,
     std::function<void(int, std::exception const&)> on_plot_error = {},
-    std::function<bool()>                 stop_claiming = {});
+    std::function<bool()>                 stop_claiming = {},
+    std::function<void()>                 on_plot_start = {});
 
 // Prefer the larger card for the heavier compute stage and caller order on
 // ties. A batch can require a different assignment for its stage tiers and
@@ -159,9 +102,7 @@ struct PipelineDeviceAssignment {
     std::uint64_t dev_second_vram_bytes  = 0;
 };
 
-// Default form — looks up VRAM via
-//   sycl_backend::usable_gpu_devices()[id].get_info<global_mem_size>()
-// Two or three devices are supported.
+// Prefer higher-capacity devices for heavier stages.
 PipelineDeviceAssignment select_pipeline_devices(
     std::vector<int> const& device_ids);
 

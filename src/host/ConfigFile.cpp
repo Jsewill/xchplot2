@@ -104,6 +104,7 @@ ConfigFile ConfigFile::load(std::string const& path)
     size_t line_no = 0;
     while (std::getline(in, line)) {
         ++line_no;
+        if (line_no == 1 && line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
         auto invalid = [&](std::string const& message) {
             return std::runtime_error(path + ":" + std::to_string(line_no) + ": " + message);
         };

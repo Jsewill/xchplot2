@@ -2,6 +2,7 @@
 // passes copy the stream assembler's member-range packets; only final packing
 // encodes the ordinary group, whose bytes remain identical to the reference.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupMergeState.hpp"
 
 namespace group_grow
@@ -34,6 +35,7 @@ class MergeEngine
     struct Admission
     {
         uint64_t live = 0, growth = 0, largest = 0, canonical = 0, minimum = 0, peak = 0, codec_required = 0;
+        uint64_t maximum_incoming_work = 0;
         bool gsz = true, buffers = true;
     };
     MergeState arena_;
@@ -177,16 +179,22 @@ class MergeEngine
     };
     struct Gather
     {
-        std::vector<uint8_t> payload;
+        std::unique_ptr<uint8_t[]> payload;
+        size_t used = 0;
         std::vector<EncodedChunk> contributions;
-        explicit Gather(MergeEngine const& engine)
+        explicit Gather(MergeEngine const& engine, size_t chunks = 1)
         {
-            payload.reserve(size_t(engine.config().window_bytes));
-            contributions.reserve(UINT16_MAX);
+            auto const members = engine.arena_.state.members;
+            if (!members) return;
+            payload.reset(new uint8_t[size_t(engine.config().window_bytes)]);
+            // A packet covers at least one member. Reserve the complete
+            // window once so spans held by earlier tasks stay valid.
+            contributions.reserve(size_t(MergeState::multiply(chunks, members)));
         }
+        void clear() { used = 0; contributions.clear(); }
         uint64_t read(MergeEngine& engine, Inputs& input, uint64_t chunk, bool append = false)
         {
-            if (!append) { payload.clear(); contributions.clear(); }
+            if (!append) clear();
             uint64_t bytes = 0; uint32_t members = 0;
             for (size_t i = 0; i < input.size(); ++i)
             {
@@ -196,10 +204,10 @@ class MergeEngine
                     auto const packet = input.packet(i, chunk, uint16_t(member));
                     require(packet.bytes <= engine.config().window_bytes &&
                         bytes <= engine.config().window_bytes - packet.bytes &&
-                        packet.bytes <= payload.capacity() - payload.size(), "merged source chunk exceeds window budget");
-                    size_t const offset = payload.size(); payload.resize(offset + packet.bytes);
-                    auto part = std::span(payload).subspan(offset, packet.bytes); input.reader(i).read(part);
+                        used <= engine.config().window_bytes - packet.bytes, "merged source chunk exceeds window budget");
                     require(contributions.size() < contributions.capacity(), "merged packet descriptors exceed window budget");
+                    auto part = std::span(payload.get() + used, packet.bytes);
+                    input.reader(i).read(part); used += packet.bytes;
                     contributions.push_back({part, packet.count});
                     members += packet.count;
                     bytes = grow_add(bytes, grow_add(sizeof(Packet), packet.bytes)); member += packet.count;
@@ -215,8 +223,7 @@ class MergeEngine
                      Members incoming = {}, std::span<uint64_t> sizes = {}) const;
     uint64_t workspace(Admission const& plan, size_t runs) const;
     Admission exact(std::span<Summary const> summaries, Members incoming, std::span<uint64_t const> sizes);
-    Admission compact(Admission plan, std::span<Summary const> summary, Members incoming,
-                      std::span<uint64_t const> sizes);
+    Admission compact(Admission plan);
     void validate_remaining();
     struct ContributionWindow
     {
@@ -227,10 +234,11 @@ class MergeEngine
         std::vector<ChunkSummary> details;
         std::vector<uint64_t> lengths;
         std::vector<EncodedBlock> blocks;
-        ContributionWindow(size_t limit, size_t members)
+        ContributionWindow(CodecWindow capacity, size_t members)
         {
+            size_t const limit = size_t(capacity.chunks);
             regions.reserve(limit * members); tasks.reserve(limit); details.reserve(limit);
-            lengths.reserve(limit); blocks.reserve(limit);
+            lengths.reserve(limit); blocks.reserve(std::min<size_t>(capacity.workers, limit));
         }
     };
     // Match the ordinary grower's bounded producer. Joining on unwind drains
@@ -287,7 +295,7 @@ class MergeEngine
             config().window_bytes / contribution_metadata(members)})));
     }
     uint64_t contribution(Members members, std::span<uint64_t> sizes,
-                          std::span<Summary> summary, MergeState::Writer* output = nullptr);
+                          std::span<Summary> summary, uint64_t& required, MergeState::Writer* output = nullptr);
     void merge(size_t first, size_t count = 0);
     void balance(size_t limit, bool all = true);
     void pack();
@@ -337,7 +345,7 @@ public:
     }
     static uint64_t memory_bytes(uint8_t k, Config const& cfg, uint16_t batch_members = 1)
     {
-        require(k >= 18 && k <= 28 && !(k & 1) && cfg.window_bytes, "invalid merge memory admission");
+        require(pos2gpu::supported_plot_k(k) && cfg.window_bytes, "invalid merge memory admission");
         uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
         // One summary table, incoming and original sizes, validation of the
         // original index, codec windows, eight I/O windows shared by active readers,
@@ -477,6 +485,9 @@ inline MergeEngine::Admission MergeEngine::bounds(std::span<Summary const> summa
 {
     Admission result; result.minimum = result.growth = header_bytes(); uint64_t output = header_bytes(), consumed = 0;
     require(incoming.empty() || sizes.size() == chunks(), "invalid merged contribution bounds");
+    ChunkIndexSize const index_size(members);
+    std::optional<ChunkIndexSize> contribution_index;
+    if (!incoming.empty()) contribution_index.emplace(uint16_t(incoming.size()));
     auto reduce = [&](size_t chunk, MemberRegions regions, ChunkSummary const& detail)
     {
         auto entry = summaries[chunk];
@@ -484,10 +495,11 @@ inline MergeEngine::Admission MergeEngine::bounds(std::span<Summary const> summa
         {
             auto const [least, most] = ChunkCodec::size_bounds(detail);
             sizes[chunk] = most;
-            try { check_gsz_size(least, uint16_t(incoming.size())); check_gsz_size(most, uint16_t(incoming.size())); }
-            catch (UnencodableChunkSize const&) { result.gsz = false; }
-            if (most > config().window_bytes || most > UINT32_MAX ||
-                ChunkCodec::estimate_work(k(), 0, symbol_count(regions)) > config().codec_bytes)
+            if (!contribution_index->covers(least, most)) result.gsz = false;
+            // Count the input regions before deduplication, as the encoder does.
+            result.maximum_incoming_work = std::max(result.maximum_incoming_work,
+                ChunkCodec::estimate_work(k(), 0, symbol_count(regions)));
+            if (most > config().window_bytes || most > UINT32_MAX || result.maximum_incoming_work > config().codec_bytes)
                 result.buffers = false;
             entry.codec = ChunkCodec::combine(k(), entry.codec, detail, regions[0].front(), chunk);
             entry.bytes = grow_add(entry.bytes, grow_add(sizeof(Packet), most));
@@ -499,8 +511,7 @@ inline MergeEngine::Admission MergeEngine::bounds(std::span<Summary const> summa
         result.codec_required = std::max(result.codec_required, work);
         if (entry.bytes > config().window_bytes || source_work > config().codec_bytes) result.buffers = false;
         if (most > config().window_bytes || work > config().codec_bytes) result.gsz = false;
-        try { check_gsz_size(least, members); check_gsz_size(most, members); }
-        catch (UnencodableChunkSize const&) { result.gsz = false; }
+        if (!index_size.covers(least, most)) result.gsz = false;
         output = grow_add(output, most); consumed = grow_add(consumed, entry.bytes);
         result.minimum = grow_add(result.minimum, least);
         result.growth = std::max(result.growth, output > consumed ? output - consumed : 0);
@@ -578,14 +589,13 @@ inline MergeEngine::Admission MergeEngine::exact(std::span<Summary const> summar
         config().check_running();
         uint64_t source = 0;
         if (input) source = gathered.read(*this, *input, chunk);
-        else { gathered.payload.clear(); gathered.contributions.clear(); }
         if (!incoming.empty())
         {
             incoming_regions(incoming, chunk, cursors, fresh);
             source = grow_add(source, grow_add(sizeof(Packet), sizes[size_t(chunk)]));
         }
         require(source == summaries[size_t(chunk)].bytes, "merged summary does not cover its packets");
-        codec.prepare(ChunkCodec::estimate_work(k(), gathered.payload.size(), symbol_count(fresh)));
+        codec.prepare(ChunkCodec::estimate_work(k(), gathered.used, symbol_count(fresh)));
         auto const begin = std::chrono::steady_clock::now();
         uint64_t const bytes = input ? codec.joined_size(chunk, gathered.contributions, fresh)
             : codec.encoded_size(chunk, {}, 0, fresh);
@@ -607,14 +617,22 @@ inline MergeEngine::Admission MergeEngine::exact(std::span<Summary const> summar
     result.growth = std::max(result.growth, result.canonical > consumed ? result.canonical - consumed : 0);
     result.peak = workspace(result, arena_.state.run_count + (incoming.empty() ? 0 : 1)); return result;
 }
-inline MergeEngine::Admission MergeEngine::compact(Admission plan, std::span<Summary const> summary,
-                                                  Members incoming, std::span<uint64_t const> sizes)
+inline MergeEngine::Admission MergeEngine::compact(Admission plan)
 {
-    while (plan.buffers && plan.peak > config().capacity_bytes && arena_.state.run_count > 1)
+    if (!plan.buffers) return plan;
+    // Merging copies the same ordered packets. Only the per-run workspace
+    // changes. Leave a slot for the incoming run, and reject an impossible
+    // batch before rewriting any committed runs for a smaller retry.
+    size_t limit = arena_.state.run_count;
+    while (limit > 1 && (limit == MergeState::max_runs || plan.peak > config().capacity_bytes))
     {
-        arena_.restore_extent(); balance(arena_.state.run_count - 1);
-        plan = bounds(summary, uint16_t(arena_.state.members + incoming.size()), arena_.state.run_count + 1);
-        if (!plan.gsz || plan.peak > config().capacity_bytes) plan = exact(summary, incoming, sizes);
+        --limit;
+        plan.peak = workspace(plan, limit + 1);
+    }
+    if (limit < arena_.state.run_count && plan.peak <= config().capacity_bytes)
+    {
+        arena_.restore_extent(); balance(limit);
+        plan.peak = workspace(plan, arena_.state.run_count + 1);
     }
     return plan;
 }
@@ -660,7 +678,7 @@ inline void MergeEngine::validate_remaining()
     remember();
 }
 inline uint64_t MergeEngine::contribution(Members members, std::span<uint64_t> sizes,
-                                          std::span<Summary> summary, MergeState::Writer* output)
+                                          std::span<Summary> summary, uint64_t& required, MergeState::Writer* output)
 {
     config().check_running();
     uint64_t const baseline = ChunkCodec::estimate_base();
@@ -673,12 +691,9 @@ inline uint64_t MergeEngine::contribution(Members members, std::span<uint64_t> s
     bool immutable = true;
     for (size_t member = 0; member < members.size(); ++member)
         immutable = immutable && members[member].compact() && members[member].immutable_id();
-    uint64_t required = baseline;
-    // Discover the largest chunk from boundaries/counts before any output is
-    // borrowed. Keep the encoder and its worker budgets fixed across windows.
-    // Raw/borrowed input keeps the original serial per-window path rather
-    // than paying another full fragment scan just to discover its boundaries.
-    if (immutable)
+    // Reuse the largest input from bounds() or exact sizing. A reopened
+    // source can go straight to exact sizing without a summary pass.
+    if (immutable && !required)
         for (uint64_t chunk = 0; chunk < chunks(); ++chunk)
         {
             config().check_running();
@@ -723,8 +738,8 @@ inline uint64_t MergeEngine::contribution(Members members, std::span<uint64_t> s
         window.next = first + count;
         arena_.stats.contribution_workers = std::max<uint64_t>(arena_.stats.contribution_workers, window.workers);
     };
-    auto current = std::make_unique<ContributionWindow>(limit, members.size());
-    auto next = overlap ? std::make_unique<ContributionWindow>(limit, members.size()) : nullptr;
+    auto current = std::make_unique<ContributionWindow>(capacity, members.size());
+    auto next = overlap ? std::make_unique<ContributionWindow>(capacity, members.size()) : nullptr;
     std::unique_ptr<ParallelEncoder> encoder;
     auto encode = [&](ContributionWindow& window)
     {
@@ -742,7 +757,8 @@ inline uint64_t MergeEngine::contribution(Members members, std::span<uint64_t> s
     };
     // The worker dies before the encoder and both windows, including when a
     // writer failure leaves an asynchronous codec exception still pending.
-    auto worker = overlap ? std::make_unique<WindowWorker>() : nullptr;
+    auto worker = overlap ? try_window_worker<WindowWorker>() : nullptr;
+    if (!worker) next.reset();
     std::future<void> pending;
     uint64_t run_bytes = 0;
     prepare(*current, 0); encode(*current);
@@ -845,10 +861,6 @@ inline AppendResult MergeEngine::append(Members members)
         if (!member.compact()) require(member.raw().back() < (1ull << (k() * 2)) &&
             std::is_sorted(member.raw().begin(), member.raw().end()), "unsorted/out-of-range merged member");
     }
-    // Metadata runs may exceed the final reader set while the balanced tail
-    // develops. Always leave a table slot before admitting another full run.
-    if (arena_.active && arena_.state.run_count == MergeState::max_runs)
-    { arena_.restore_extent(); balance(MergeState::max_runs - 1); }
     auto summary = summaries(); std::vector<uint64_t> sizes(size_t(chunks()), 0);
     uint16_t const after = uint16_t(before + members.size());
     Admission plan;
@@ -858,15 +870,20 @@ inline AppendResult MergeEngine::append(Members members)
         plan = bounds(summary, after, arena_.state.run_count + 1, members, sizes);
         single_pass = plan.buffers && plan.gsz && plan.peak <= config().capacity_bytes;
     }
+    auto maximum_incoming_work = plan.maximum_incoming_work;
     if (!single_pass)
     {
-        run_bytes = contribution(members, sizes, summary);
-        plan = bounds(summary, after, arena_.state.run_count + 1);
-        if (!plan.buffers) return {false, false, plan.canonical, plan.peak, "merged final chunk exceeds codec/window admission", {}};
-        if (!plan.gsz || plan.peak > config().capacity_bytes || (before && recheck))
-            plan = exact(summary, members, sizes);
-        plan = compact(plan, summary, members, sizes);
+        try
+        {
+            run_bytes = contribution(members, sizes, summary, maximum_incoming_work);
+            plan = bounds(summary, after, arena_.state.run_count + 1);
+            if (!plan.buffers) return {false, false, plan.canonical, plan.peak, "merged final chunk exceeds codec/window admission", {}};
+            if (!plan.gsz || plan.peak > config().capacity_bytes || (before && recheck))
+                plan = exact(summary, members, sizes);
+        }
+        catch (UnencodableChunkSize const& error) { return AppendResult::index_limit(error.members); }
     }
+    plan = compact(plan);
     AppendResult result{plan.buffers && plan.peak <= config().capacity_bytes, false, plan.canonical, plan.peak, {}, {}};
     if (!result.accepted)
     {
@@ -885,7 +902,8 @@ inline AppendResult MergeEngine::append(Members members)
     // every provisional write and retains the previous committed members.
     Run incoming; incoming.first = before; incoming.count = uint16_t(members.size());
     MergeState::Writer output(arena_, incoming, config().window_bytes);
-    uint64_t const written = contribution(members, sizes, single_pass ? std::span(summary) : std::span<Summary>{}, &output);
+    uint64_t const written = contribution(members, sizes, single_pass ? std::span(summary) : std::span<Summary>{},
+        maximum_incoming_work, &output);
     if (single_pass)
     {
         run_bytes = written;
@@ -1083,7 +1101,7 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
         {
             config().check_running();
             (void)gathered.read(*this, input, chunk);
-            codec.prepare(ChunkCodec::estimate_work(k(), gathered.payload.size(), 0));
+            codec.prepare(ChunkCodec::estimate_work(k(), gathered.used, 0));
             auto const begin = std::chrono::steady_clock::now();
             auto bytes = codec.join(chunk, gathered.contributions);
             arena_.stats.codec_ns += elapsed_ns(begin); ++arena_.stats.encode_chunks;
@@ -1105,9 +1123,8 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
         std::vector<uint64_t> frontiers;
         unsigned workers = 0;
         uint64_t first = 0, next = 0;
-        Window(MergeEngine const& engine, size_t limit, uint16_t members, size_t runs) : gathered(engine)
+        Window(MergeEngine const& engine, size_t limit, size_t runs) : gathered(engine, limit)
         {
-            gathered.contributions.reserve(size_t(MergeState::multiply(limit, members)));
             tasks.reserve(limit); frontiers.reserve(limit * runs);
         }
     };
@@ -1115,7 +1132,7 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
     {
         config().check_running();
         auto& gathered = window.gathered; auto& tasks = window.tasks;
-        tasks.clear(); window.frontiers.clear(); gathered.payload.clear(); gathered.contributions.clear();
+        tasks.clear(); window.frontiers.clear(); gathered.clear();
         CodecWindow capacity{config().workers, limit};
         window.first = first; window.next = first; uint64_t source_bytes = 0;
         while (window.next < chunks() && tasks.size() < capacity.chunks)
@@ -1133,10 +1150,22 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
         }
         window.workers = std::min(capacity.workers, unsigned(tasks.size()));
     };
-    auto current = std::make_unique<Window>(*this, limit, state.members, input.size());
-    auto next = config().io_overlap ? std::make_unique<Window>(*this, limit, state.members, input.size()) : nullptr;
-    std::unique_ptr<ParallelEncoder> encoder;
+    auto current = std::make_unique<Window>(*this, limit, input.size());
     prepare(*current, state.chunk);
+    auto next = config().io_overlap && current->next < chunks()
+        ? std::make_unique<Window>(*this, limit, input.size()) : nullptr;
+    std::unique_ptr<ParallelEncoder> encoder;
+    std::span<EncodedBlock const> blocks;
+    auto encode = [&]
+    {
+        auto const begin = std::chrono::steady_clock::now();
+        blocks = encoder->encode(current->tasks, sizes.subspan(size_t(current->first), current->tasks.size()));
+        arena_.stats.codec_ns += elapsed_ns(begin);
+    };
+    // Join before releasing the borrowed window and encoder even if reading
+    // the next window fails. Only this writer reads or reclaims inputs.
+    auto worker = next ? try_window_worker<WindowWorker>() : nullptr;
+    if (!worker) next.reset();
     while (!current->tasks.empty())
     {
         config().check_running();
@@ -1145,23 +1174,14 @@ inline void MergeEngine::pack_chunks(Inputs& input, MergeState::Writer& output, 
         arena_.stats.packing_workers = std::max<uint64_t>(arena_.stats.packing_workers, workers);
         if (!encoder || encoder->workers() != workers)
         { encoder.reset(); encoder = std::make_unique<ParallelEncoder>(k(), workers, encoding_budget, config().cpu_scheduler); }
-        auto encode = [&]
+        if (worker && current->next < chunks())
         {
-            auto const begin = std::chrono::steady_clock::now();
-            auto blocks = encoder->encode(tasks, sizes.subspan(size_t(first), tasks.size()));
-            arena_.stats.codec_ns += elapsed_ns(begin); return blocks;
-        };
-        std::span<EncodedBlock const> blocks;
-        if (next && current->next < chunks())
-        {
-            // The future drains before either window can be reused, including
-            // exception unwinding. Only this writer reads or reclaims inputs.
-            auto pending = std::async(std::launch::async, encode);
+            auto pending = worker->encode(encode);
             if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
                 ++arena_.stats.packing_overlap_windows;
-            prepare(*next, current->next); blocks = pending.get();
+            prepare(*next, current->next); pending.get();
         }
-        else blocks = encode();
+        else encode();
         arena_.stats.encode_chunks += tasks.size(); size_t ordered = 0;
         for (auto const& block : blocks)
         {
@@ -1205,7 +1225,7 @@ inline void MergeEngine::pack()
         // Only restart pays for rescanning its already durable canonical
         // prefix. Its consumed input blocks may have been reused long ago.
         MergeState::Reader prefix(arena_, state.output, read_budget(), header_bytes());
-        std::vector<uint8_t> window(size_t(config().window_bytes));
+        TransferWindow window(std::min(config().window_bytes, prefix.remaining()));
         uint64_t begin = UINT64_MAX; size_t available = 0;
         for (uint64_t chunk = 0; chunk < state.chunk; ++chunk)
         {
@@ -1213,11 +1233,11 @@ inline void MergeEngine::pack()
                 available - size_t(prefix.position() - begin) < std::min(state.chunk_bound, prefix.remaining()))
             {
                 begin = prefix.position(); available = size_t(std::min<uint64_t>(window.size(), prefix.remaining()));
-                prefix.copy(begin, std::span(window).first(available));
+                prefix.copy(begin, window.first(available));
             }
             size_t const offset = size_t(prefix.position() - begin);
             codec.prepare(ChunkCodec::estimate_work(k(), std::min<uint64_t>(state.chunk_bound, available - offset), 0));
-            size_t const bytes = codec.scan(chunk, std::span(window).subspan(offset, available - offset), state.members);
+            size_t const bytes = codec.scan(chunk, window.first(available).subspan(offset), state.members);
             sizes[size_t(chunk)] = bytes; prefix.skip(bytes); prefix.evict_read();
         }
         require(!prefix.remaining(), "saved canonical merge prefix changed");
@@ -1245,7 +1265,7 @@ inline void MergeEngine::arrange()
     std::vector<uint32_t> owner(state.block_limit, MergeState::free_block);
     for (uint32_t i = 0; i < state.layout_blocks; ++i)
     { require(arena_.map[i] < owner.size() && owner[arena_.map[i]] == MergeState::free_block, "duplicate final merge block"); owner[arena_.map[i]] = i; }
-    std::vector<uint8_t> buffer(size_t(std::min(config().window_bytes, state.block_bytes)));
+    TransferWindow buffer(std::min(config().window_bytes, state.block_bytes));
     std::vector<uint32_t> ready, cycles, spares;
     ready.reserve(state.layout_blocks); cycles.reserve(state.layout_blocks / 2);
     spares.reserve(state.block_limit - state.layout_blocks);
@@ -1309,16 +1329,16 @@ inline void MergeEngine::arrange()
         for (uint64_t offset = 0; offset < bytes;)
         {
             size_t const count = size_t(std::min<uint64_t>(buffer.size(), bytes - offset));
-            auto part = std::span(buffer).first(count); arena_.read(uint64_t(source) * state.block_bytes + offset, part);
+            auto part = buffer.first(count); arena_.read(uint64_t(source) * state.block_bytes + offset, part);
             if (!logical && !offset)
             {
                 require(count >= sizeof(Header), "merge layout window cannot hold header");
                 Header marker = state.target; marker.version = MergeState::construction_version; marker.chunk_index_offset = state.anchor;
                 std::memcpy(part.data(), &marker, sizeof(marker));
             }
-            size_t const half = count / 2;
-            arena_.write(uint64_t(target) * state.block_bytes + offset, part.first(half)); grow_failpoint("merge-layout-partial");
-            arena_.write(uint64_t(target) * state.block_bytes + offset + half, part.subspan(half)); grow_failpoint("merge-layout-written");
+            write_recoverable_window("merge-layout-partial", count, [&](size_t begin, size_t length)
+            { arena_.write(uint64_t(target) * state.block_bytes + offset + begin, part.subspan(begin, length)); });
+            grow_failpoint("merge-layout-written");
             offset += count;
         }
         arena_.map[logical] = target;

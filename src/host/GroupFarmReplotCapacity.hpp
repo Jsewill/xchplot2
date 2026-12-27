@@ -27,6 +27,33 @@ inline std::string const& replot_filesystem(ReplotInputs const& inputs, farm::In
 inline uint64_t replot_receipt_native_memory(ReplotReview const& review)
 { return review.owned_roots.empty() ? 0 : product(review.batches.size(), 2048); }
 
+// The last reader check and the ordinary farm audit run in sequence. Even
+// an empty destination needs its ordinary lane, directory pins and copies
+// of the manifest. Do not size this phase from the RPC response alone.
+inline uint64_t replot_handoff_memory(FarmingState const& farm, std::string_view farm_text)
+{
+    auto retained = product(farming_extent_memory(farm), 2);
+    uint64_t receipts = 0, outputs = 0;
+    for (auto const& directory : farm.directories)
+    {
+        auto const root = file_io::native_path(directory.directory);
+        retained = sum(retained, sum(mib, farming_owner_memory_bound(root)));
+        receipts = sum(receipts, product(directory.layout.files, 2048));
+        // Public header index, memo and output locator, including native paths.
+        auto const entry = sum(4096, product(farm_metadata_detail::path_memory(root), 2));
+        outputs = sum(outputs, product(directory.layout.files, entry));
+    }
+    // FarmingMigrationOutputs gives a record one eighth of the remaining
+    // RAM. Its journal parser in turn admits text up to one eighth of that.
+    auto const escaped = std::count_if(farm_text.begin(), farm_text.end(), [](char c) { return c == '"' || c == '\\'; });
+    auto const journal = sum(sum(farm_text.size(), escaped), sum(16384, product(farm.directories.size(), 256)));
+    auto const records = sum(retained, product(8, std::max(receipts, product(8, journal))));
+    // The public index has a quarter of the remainder. All retained output
+    // metadata together must also fit in half of the ordinary farm budget.
+    retained = sum(retained, receipts);
+    return std::max({records, sum(retained, product(outputs, 4)), product(sum(retained, outputs), 2)});
+}
+
 inline void bind_replot_execution_resources(Arguments const& args, ReplotInputs& inputs)
 {
     using namespace farm;

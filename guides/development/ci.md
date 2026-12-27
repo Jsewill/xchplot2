@@ -82,9 +82,11 @@ also runs Rust tests and checks all release archives. Installer changes
 exercise every native and WSL install in
 the table, including the three Cargo toolchain bootstrap cases. Changes to
 the build system or its toolchains also rebuild all six production containers.
-Changes limited to `backends/cuda/` exercise the standalone image. SYCL GPU
-source changes exercise the five SYCL containers alongside the representative
-install. Compose and build helper changes exercise both sets.
+Under `backends/cuda/`, changes to `Cargo.toml`, `build.rs` or `src/main.rs`
+run the Ubuntu NVIDIA install that checks both Cargo commands. Other changes
+in that directory exercise the standalone image. SYCL GPU source changes
+exercise the five SYCL containers alongside the representative install.
+Compose and build helper changes exercise both sets.
 The CPU lane uses the Compose entrypoint to generate a
 plot, verify full proofs and reopen saved compute settings in a fresh container.
 Weekly and manual runs cover all installs and containers. The

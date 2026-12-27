@@ -32,6 +32,48 @@ inline void save(FarmingState const& state)
         stream_state::atomic_save(metadata.path / "grow-farm.plan", body);
     }
 }
+inline void shared_heartbeats(FarmingState const& state, uint64_t memory)
+{
+#ifdef __linux__
+    auto threads = [] { return std::distance(fs::directory_iterator("/proc/self/task"), fs::directory_iterator{}); };
+    auto const before = threads();
+#endif
+    std::vector<std::unique_ptr<DirectoryLock>> locks;
+    FarmingHeartbeats beats;
+    std::vector<std::unique_ptr<FarmingOwner>> owners;
+    auto const digest = farming_policy_digest(state);
+    for (size_t lane = 0; lane < state.directories.size(); ++lane)
+    {
+        auto const path = file_io::native_path(state.directories[lane].directory);
+        locks.push_back(std::make_unique<DirectoryLock>(path));
+        FarmingMetadataDirectory metadata(path, false);
+        owners.push_back(std::make_unique<FarmingOwner>(beats, metadata, state, lane, digest, farming_owner_reservation(4096), memory));
+    }
+#ifdef __linux__
+    check(threads() <= before + 4, "farming status requires a separate thread per drive");
+#endif
+    auto const paused = stream_state::digest("paused");
+    owners.front().reset();
+    for (size_t lane = 1; lane < owners.size(); ++lane) owners[lane]->activity("paused", paused);
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    for (size_t lane = 1; lane < owners.size(); ++lane)
+    {
+        FarmingMetadataDirectory metadata(file_io::native_path(state.directories[lane].directory), false);
+        for (;;)
+        {
+            try
+            {
+                auto const view = observe_farming_owner(metadata, state, lane, memory);
+                if (view.lock_held && view.heartbeat_current && view.control_digest == paused && view.last_state == "paused") break;
+            }
+            catch (std::runtime_error const&) {} // The heartbeat can be replaced while it is being read.
+            check(std::chrono::steady_clock::now() < deadline, "a drive did not acknowledge its updated control");
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    FarmingMetadataDirectory first(file_io::native_path(state.directories.front().directory), false);
+    check(observe_farming_owner(first, state, 0, memory).status == "stopped", "a detached drive continued sending heartbeats");
+}
 inline void idle_control_wakeup(fs::path const& parent)
 {
     using namespace grow_controller_test;
@@ -181,6 +223,27 @@ inline void run(fs::path const& parent)
             "repeating active resume changed its causal identity or interrupted the current owner unnecessarily");
     }
     auto const plan_before = bytes(farming_metadata_path(left, "grow-farm.plan", false));
+    {
+        FarmingPlanReader plans(memory);
+        auto const path = root / "replica.plan";
+        stream_state::atomic_save(path, plan_before);
+        auto const stamp = stream_state::stamp(path);
+        check(plans.read(farming_metadata_path(left, "grow-farm.plan", false)).revision == state.revision &&
+            plans.read(path, stamp).revision == state.revision, "replicated farm plans did not agree");
+        auto damaged = plan_before; damaged[0] ^= 1;
+        stream_state::atomic_save(path, damaged);
+        rejects([&] { (void)plans.read(path); }, "a matching checksum line hid a damaged plan replica");
+        auto invalid = std::string("not a farm plan\n");
+        stream_state::atomic_save(path, invalid + stream_state::digest(invalid) + '\n');
+        for (int attempt = 0; attempt < 2; ++attempt)
+            rejects([&] { (void)plans.read(path); }, "a failed parse returned an earlier valid plan");
+        auto changed = state; ++changed.revision;
+        auto const body = farming_state_text(changed);
+        stream_state::atomic_save(path, body + stream_state::digest(body) + '\n');
+        rejects([&] { (void)plans.read(path, stamp); }, "a replaced farm plan retained the observed allocation stamp");
+        check(plans.read(path).revision == changed.revision, "a revised plan reused a stale allocation");
+        check(!file_io::unlink_file(path), "could not remove the control reader fixture");
+    }
     auto const policy = farming_policy_digest(state);
     FarmingControlState empty;
     { FarmingUpdateMailbox mailbox(state, false, false, memory); empty = mailbox.control_state(); }
@@ -201,6 +264,41 @@ inline void run(fs::path const& parent)
         farming_control_view(state, {}, joined).effective(1) == "draining",
         "global causal context erased a retained control on an unrelated destination");
     {
+        // Ordinary snapshots grow with the number of destinations. Only
+        // independent commands on the same field need extra merge space.
+        auto farm = state; farm.directories.resize(256, state.directories.front());
+        for (size_t i = 0; i < farm.directories.size(); ++i)
+            farm.directories[i].directory_identity = "drive-\"\\-" + std::to_string(i);
+        auto start = empty; start.context.clear(); start.fields.clear();
+        start.native_members = farming_control_native_members(farm);
+        start.native_binding = farming_control_native_digest(farm);
+        auto const& ids = start.native_members;
+        auto const left = advance_farming_controls(farm, start, ids.front(), "pause", ids, policy);
+        auto const right = advance_farming_controls(farm, start, ids.back(), "resume", ids, policy);
+        auto const grant = farming_control_memory_bound(farm);
+        check(grant < 2 * 1024 * 1024 && farming_control_size_bound(farm) > grant,
+            "ordinary controls reserved RAM for every hypothetical concurrent command");
+        for (auto const* replica : {&left, &right})
+            check(parse_farming_controls(farm, farming_control_state_text(*replica), grant).fields == replica->fields,
+                "an ordinary pause or resume of every destination exceeded its grant");
+        FarmingControlBudget small(farm, grant);
+        check(merge_farming_controls(farm, left, left, &small).fields == left.fields,
+            "an identical control replica consumed extra conflict memory");
+        rejects([&] { (void)merge_farming_controls(farm, left, right, &small); },
+            "separately affordable controls exceeded their combined grant");
+        FarmingControlBudget larger(farm, memory);
+        auto const all = merge_farming_controls(farm, left, right, &larger);
+        auto const peak = larger.peak(); auto const body = farming_control_state_text(all);
+        check(peak > grant && parse_farming_controls(farm, body, peak).fields == all.fields &&
+            farming_control_view(farm, {}, all).conflicts.size() == ids.size(),
+            "concurrent controls did not fit the measured merge grant");
+        rejects([&] { (void)parse_farming_controls(farm, body, peak - 1); },
+            "dense saved controls bypassed their measured parsing grant");
+        auto const restored = advance_farming_controls(farm, all, ids.front(), "resume", ids, policy);
+        check(merge_farming_controls(farm, all, restored, &larger).fields == restored.fields && larger.peak() == peak,
+            "a newer resume lost an earlier merge high-water mark");
+    }
+    {
         auto many = state; many.directories.clear(); auto const many_root = root / "many-actors"; fs::create_directory(many_root);
         for (unsigned actor = 0; actor < 6; ++actor)
         {
@@ -210,6 +308,7 @@ inline void run(fs::path const& parent)
             many.directories.push_back(std::move(directory));
         }
         many.update_reserved_bytes = farming_update_reservation(8192, 4096) + farming_control_reservation(many, 4096); save(many);
+        shared_heartbeats(many, memory);
         FarmingControlState common;
         { FarmingUpdateMailbox mailbox(many, false, false, memory); common = mailbox.control_state(); }
         auto const selected = many.directories.front().directory_identity; auto const source = farming_policy_digest(many);
@@ -223,7 +322,21 @@ inline void run(fs::path const& parent)
                 "grow-farm.update.controls", false), body + stream_state::digest(body) + '\n');
         }
         {
-            FarmingUpdateMailbox mailbox(many, false, true, memory); auto const reunited = mailbox.control_state();
+            FarmingUpdateMailbox mailbox(many, false, true, memory);
+            uint64_t peak = 0;
+            auto const reunited = mailbox.control_state(nullptr, memory, &peak);
+            check(peak > farming_control_memory_bound(many) && mailbox.control_state(nullptr, peak).fields == reunited.fields,
+                "separate control replicas did not retain their combined memory requirement");
+            grow_controller_test::FarmingRun writer;
+            writer.state = many; writer.memory_limit = memory; writer.metadata = 4096;
+            writer.reserve_controls(farming_control_memory_bound(many));
+            check(writer.state.version == 8 && writer.observe_controls(mailbox).fields == reunited.fields &&
+                writer.control_memory == peak && writer.metadata == 4096 + peak,
+                "legacy capacity fill did not charge its reconciled controls exactly once");
+            bool exceeded = false;
+            try { (void)mailbox.control_state(nullptr, peak - 1); }
+            catch (FarmingControlMemoryError const&) { exceeded = true; }
+            check(exceeded, "an active writer must distinguish a control RAM shortfall from an unavailable drive");
             check(reunited.fields.at("control:" + selected).size() > farming_update_slots &&
                 farming_control_view(many, {}, reunited).effective(0) == "paused", "reunited native actors were limited by policy queue slots");
             check(farming_control_state_text(reunited).size() <= farming_control_size_bound(many) &&
@@ -363,14 +476,15 @@ inline void run(fs::path const& parent)
     auto const owner_before = observe_farming_owner(metadata, state, 0, memory);
     check(owner_before.status == "not-recorded" && !fs::exists(metadata.path / "grow-farm.owner"),
         "read-only ownership inspection created bookkeeping or invented a live owner");
-    rejects([&] { FarmingOwner refused(metadata, state, 0, view.digest, 0, memory); },
+    rejects([&] { FarmingHeartbeats beats; FarmingOwner refused(beats, metadata, state, 0, view.digest, 0, memory); },
         "owner heartbeat borrowed unreserved metadata from a legacy job");
     int ready[2]{}; check(!::pipe(ready), "cannot create owner fixture readiness pipe");
     auto const child = ::fork(); check(child >= 0, "cannot fork live owner fixture");
     if (!child)
     {
         ::close(ready[0]); DirectoryLock writer(left);
-        FarmingOwner owner(metadata, state, 0, view.digest, allowance, memory);
+        FarmingHeartbeats beats;
+        FarmingOwner owner(beats, metadata, state, 0, view.digest, allowance, memory);
         char marker = 'y'; if (::write(ready[1], &marker, 1) != 1) std::_Exit(2);
         ::close(ready[1]); for (;;) ::pause();
     }
@@ -418,7 +532,8 @@ inline void run(fs::path const& parent)
         killed_diagnosis.condition.find("lock is released") != std::string::npos,
         "killed owner's saved ready record produced live readiness or no safe recovery action");
     {
-        DirectoryLock writer(left); FarmingOwner replacement(metadata, state, 0, view.digest, allowance, memory);
+        DirectoryLock writer(left); FarmingHeartbeats beats;
+        FarmingOwner replacement(beats, metadata, state, 0, view.digest, allowance, memory);
         check(observe_farming_owner(metadata, state, 0, memory).status == "live", "stale owner prevented an authorized replacement");
     }
     check(observe_farming_owner(metadata, state, 0, memory).status == "stopped", "clean owner shutdown was reported as current or crashed");
@@ -434,7 +549,8 @@ inline void run(fs::path const& parent)
                 int descriptor = -1;
                 {
                     DirectoryLock writer(left);
-                    FarmingOwner owner(metadata, state, 0, view.digest, allowance, memory);
+                    FarmingHeartbeats beats;
+                    FarmingOwner owner(beats, metadata, state, 0, view.digest, allowance, memory);
                     descriptor = farming_owner_detail::parse(farming_owner_detail::read_record(metadata.path / "grow-farm.owner", memory).body).descriptor;
                     check(!::chmod(metadata.path.c_str(), 0500), "cannot prevent stopped-heartbeat publication in fixture");
                 }
@@ -485,7 +601,7 @@ inline void run(fs::path const& parent)
             farm::inventory_detail::Handle active(file_io::open_file(destination.path / "grow-farm.owner",
                 file_io::read_only | file_io::close_on_exec | file_io::no_follow));
             check(!file_io::lock_file(active.fd, file_io::lock_exclusive | file_io::lock_nonblocking), "cannot lock copied owner fixture");
-            rejects([&] { FarmingOwner refused(destination, target, 0, view.digest, allowance, memory, a); },
+            rejects([&] { FarmingHeartbeats beats; FarmingOwner refused(beats, destination, target, 0, view.digest, allowance, memory, a); },
                 "approved native mapping bypassed a held copied ownership inode");
         }
         auto const crash = ::fork(); check(crash >= 0, "cannot fork control native handoff fixture");

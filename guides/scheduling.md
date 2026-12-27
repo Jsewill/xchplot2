@@ -127,7 +127,9 @@ fits in the available time. A fill can have one such trial in flight.
 
 **While plotting.** The plotting host measures generation and transfer for
 each worker, batch size and output format. It checks which CPU or GPU can
-accept the batch with its current RAM. It can divide a group among workers
+accept the batch with its current RAM. When a worker offers both backends,
+the broker counts CPU tasks that fit alongside GPU work within the worker's
+thread, slot and memory limits. The host can divide a group among workers
 when their combined deliveries will finish sooner. A busy GPU can also keep
 a batch together if its measured completion time, including work ahead of
 it, beats sending individual members to other workers. The broker checks
@@ -289,8 +291,12 @@ renewal. An enrolled peer still applies its own policy to direct connections.
 `--compute-owner-id ID` overrides an enrolled machine's storage-owner
 namespace and uses that same ID on every selected broker for
 `--owner-share ID:WEIGHT`. Use a distinct explicit ID for each concurrent
-job. Finishing the job releases its owner slot. If a named owner disconnects,
-a full broker can reuse its slot after its work and lease interval have ended.
+job. Opening a new session with the same ID and certificate replaces the
+previous session. The broker immediately releases assignments that workers
+have yet to start. Running tasks keep their resources until they finish or
+their leases expire. Finishing the job releases its owner slot. If a named
+owner disconnects, a full broker can reuse its slot after its work and
+lease interval have ended.
 By default, automatic jobs get temporary broker owners. New grouped
 `plot` and `fill` jobs retain the enrolled machine's key namespace even
 when it has removed its last plotting pool. Resuming a saved job preserves

@@ -15,7 +15,7 @@
 namespace pos2gpu {
 
 std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts, unsigned lanes,
-                               std::uint64_t bytes, PlotStageTimes* stages)
+                               std::uint64_t bytes, PlotStageTimes* stages, CpuLaneCounts* used)
 {
     validate_batch_entry(entry);
     if (entry.memo.size() > 255) {
@@ -35,7 +35,7 @@ std::uint64_t run_one_plot_cpu(BatchEntry const& entry, BatchOptions const& opts
     return write_cpu_plot_file(io::path_text(path), entry, layout.lanes, bytes,
         [] {
             if (cancel_requested()) throw std::runtime_error("CPU plotting cancelled");
-        }, opts.on_plot_visible, stages);
+        }, opts.on_plot_visible, stages, used);
 }
 
 } // namespace pos2gpu

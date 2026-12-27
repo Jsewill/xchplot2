@@ -90,7 +90,7 @@ def frozen_plan(value):
     # stay fixed while live extent admission and its required resources have
     # their own assessment, checked against the declarations by plan().
     result = {name: field for name, field in value.items() if name not in (
-        "extent_assessment", "profile_input", "completion_forecast", "required_reader_memory_bytes",
+        "extent_assessment", "profile_input", "group_sizing", "completion_forecast", "required_reader_memory_bytes",
         "required_max_eligible_groups", "required_response_seconds")}
     result["destinations"] = [{name: field for name, field in lane.items()
                                if name not in ("admitted_files", "admitted_members", "sealed_files", "fill_stop")}
@@ -98,8 +98,29 @@ def frozen_plan(value):
     return result
 
 
-def same_saved_plan(previous, current):
-    return current == {**previous, "profile_input": "saved job", "completion_forecast": current["completion_forecast"]}
+def same_saved_plan(previous, current, *, gpu_idle=False):
+    # A resumed layout is loaded rather than selected again. An idle
+    # resume doesn't need the newly requested GPU to be present.
+    return current == {**previous, "profile_input": "saved job", "group_sizing": {"reason": "saved-layout"},
+                       "gpu_inventory": "deferred" if gpu_idle else previous["gpu_inventory"],
+                       "completion_forecast": current["completion_forecast"]}
+
+
+def check_resumed_fill(forecast, result):
+    # A resumed writer prices its actual remaining work after recovery.
+    # The preview's estimate for a new job isn't part of its saved layout.
+    expected = frozen_plan(forecast)
+    if expected["construction_ram"] == "minimum-fits":
+        assert expected["construction_minimum_bytes"] <= expected["construction_budget_bytes"]
+        assert expected["construction_budget_source"] == "--max-host-ram"
+        assert expected["cpu_generation_passes"] == 1
+        for name in ("construction_minimum_bytes", "construction_budget_bytes", "construction_budget_source",
+                     "cpu_generation_passes"):
+            del expected[name]
+        expected["construction_ram"] = "unassessed"
+    for lane in expected["destinations"]:
+        lane.update(missing_files=0, missing_members=0)
+    assert frozen_plan(plan(result)) == expected
 
 
 def metrics(result):
@@ -178,7 +199,7 @@ def progress_record(path):
 def observation_binding(metadata, binding, source_revision=None):
     manifest = metadata / "grow-farm.plan"
     rows = farming_fixtures()["farming_plan_rows"](farming_copy(manifest)[:-65])
-    assert re.fullmatch(rb"ordinary-group-farming-v(?:11-policy-)?(?:8|9|10)\n", rows[0]), manifest
+    assert re.fullmatch(rb"ordinary-group-farming-v(?:14 pos2-1\.0 )?(?:11-policy-)?(?:8|9|10)\n", rows[0]), manifest
     job = shlex.split(rows[5].decode())
     assert binding[:2] == (job[0], shlex.split(rows[4].decode())[0]), manifest
     if source_revision is not None:
@@ -444,6 +465,22 @@ def saved_external_pairs(args, root, references, results, construction):
         results["rejections"].append(name)
     print("PASS consecutive external saved-pair audit, prior-first recovery and bounds", flush=True)
 
+    for fault in ("missing-checkpoint", "replaced-partial"):
+        directory, scratch, _, command = fixture(fault)
+        run(command, 86, "external-published-after-checkpoint")
+        target = directory / f"grow-group-{0:020d}.gplot"
+        if fault == "missing-checkpoint":
+            target.with_suffix(".gplot.external").rename(directory.parent / "saved checkpoint")
+        else:
+            partial = target.with_suffix(".gplot.partial")
+            original = partial.rename(directory.parent / "saved partial")
+            partial.write_bytes(original.read_bytes())
+            partial.chmod(0o600)
+        reject_unchanged([*command, "--plan-only"], [directory, *scratch])
+        reject_unchanged(command, [directory, *scratch])
+        results["rejections"].append(fault)
+    print("PASS sealed partial requires its own external checkpoint and file identity", flush=True)
+
 
 def compatible_builds(original, replacement, root, maximum_ram):
     """Use genuinely different producers with the same explicit farm semantics."""
@@ -468,7 +505,7 @@ def compatible_builds(original, replacement, root, maximum_ram):
     records = [farming_copy(path) for path in manifests]
     producers = [json.loads(record.splitlines()[1]) for record in records]
     assert producers[0] != producers[1], "compatibility fixture requires different source build identities"
-    assert all(re.match(rb"ordinary-group-farming-v(?:11-policy-)?(?:[6-9]|10)\n", record) for record in records)
+    assert all(re.match(rb"ordinary-group-farming-v14 pos2-1\.0 (?:11-policy-)?(?:[6-9]|10)\n", record) for record in records)
 
     def stable_snapshot():
         return snapshot([original_job, replacement_job], observations=False)
@@ -557,14 +594,17 @@ def check(args, root):
             command += ["--destination", directory]
         return command
 
-    # Preview needs no keys, producer, lock, checkpoint or output artifact.
+    # A keyless preview checks an explicitly requested GPU without
+    # creating a job. The same layout can be previewed with a local CPU.
     preview = directories("preview", 2)
     preview_command = [args.grow, *options(preview), "--plan-only", "--k", 18,
                        "--group-members", 2, "--max-total-members", 5,
-                       "--capacity-bytes", 100000000, "--headroom-bytes", 0,
-                       "--backend", "gpu", "--device", 2147483647]
+                       "--capacity-bytes", 100000000, "--headroom-bytes", 0]
     before = snapshot(preview)
-    forecast = plan(run(preview_command))
+    blocked = plan(run([*preview_command, "--backend", "gpu", "--device", 2147483647], 2))
+    assert not blocked["feasible"] and blocked["farming_feasible"] and blocked["gpu_inventory"] == "unavailable"
+    assert "--devices cpu" in blocked["construction_next"] and snapshot(preview) == before
+    forecast = plan(run([*preview_command, "--backend", "cpu"]))
     assert snapshot(preview) == before and all(not list(directory.iterdir()) for directory in preview)
     assert forecast["destinations"][0]["resource"] == forecast["destinations"][1]["resource"], forecast
     assert sum(lane["capacity_bytes"] for lane in forecast["destinations"]) <= 100000000, forecast
@@ -655,7 +695,7 @@ def check(args, root):
     omitted = [args.grow, *options(opted), *keys, *construction, "--group-members", 2,
                "--max-total-members", 1, "--max-groups", 1, "--resume"]
     repeated = run([*omitted, "--backend", "gpu", "--device", 2147483647])
-    assert same_saved_plan(opted_preview, plan(repeated))
+    assert same_saved_plan(opted_preview, plan(repeated), gpu_idle=True)
     assert metrics(repeated)["generated_members"] == 0
     assert snapshot(opted) == before
     run([*omitted, "--group-members", 3], 1)
@@ -683,11 +723,15 @@ def check(args, root):
                      "--farming-max-eligible-groups", 3]
     original = plan(run(joint_command))
     assert original["certified_max_eligible_groups"] == 2, original
+    # A read-only admission forecast must find the same published members
+    # as the writer, regardless of what the owner named the files.
+    outputs(joint[0])[0].rename(joint[0] / "renamed.gplot")
     before = snapshot(joint)
     preview = plan(run([*joint_command, "--resume", "--max-total-members", 2, "--plan-only"], 1))
     applied = plan(run([*joint_command, "--resume", "--max-total-members", 2,
                         "--backend", "gpu", "--device", 2147483647], 1))
-    assert not applied["feasible"] and applied == preview, (preview, applied)
+    assert preview["gpu_inventory"] == "not-required"
+    assert not applied["feasible"] and applied == {**preview, "gpu_inventory": "deferred"}, (preview, applied)
     assert applied["extent_assessment"]["certified_max_eligible_groups"] == 4, applied
     assert snapshot(joint) == before and all(len(outputs(directory)) == 1 for directory in joint)
     results["rejections"].append("joint shared-resource new-family extensions exceed the frozen eligible-group limit")
@@ -759,7 +803,7 @@ def check(args, root):
     before = snapshot(multiple)
     repeated = run([*command, "--resume", "--backend", "gpu", "--device", 2147483647])
     assert metrics(repeated)["generated_members"] == 0 and snapshot(multiple) == before
-    assert same_saved_plan(saved_plan, plan(repeated))
+    assert same_saved_plan(saved_plan, plan(repeated), gpu_idle=True)
     results["recovery"].append("planned multi-group fill, terminal partial and producer-free no-op")
 
     # Preview and apply must reserve the same manifest space. Resume with no
@@ -863,6 +907,14 @@ def check(args, root):
     results["recovery"].append("shared-resource frozen layout extends partial files and new families beyond forecast")
 
     # Every saved output is audited before an earlier lane can grow.
+    last = outputs(partial[-1])[-1]
+    renamed = last.rename(last.with_name("extended group.gplot"))
+    try:
+        before = snapshot(partial)
+        blocked = run([args.plotter, "grow", renamed, "--max-members", 4, *construction], 2)
+        assert "saved farming job" in blocked.stderr and snapshot(partial) == before, blocked.stderr
+    finally:
+        renamed.rename(last)
     continuation = [*partial_command, "--resume", "--max-total-members", 4]
     for extra in (["--seed", OTHER_SEED], ["--farming-cores", initial_plan["harvester_cores"] + 1],
                   ["--farming-lookup-workers", initial_plan["lookup_workers"] + 1],
@@ -1015,7 +1067,7 @@ def check(args, root):
         else:
             assert all(value == current[0] for value in current) and all(not path.exists() for path in pending)
         recovered = run(legacy_command)
-        assert frozen_plan(plan(recovered)) == frozen_plan(forecast)
+        check_resumed_fill(forecast, recovered)
         copies = [farming_copy(path) for path in published]
         assert all(value == copies[0] for value in copies) and all(not path.exists() for path in pending)
         bounded(metrics(recovered), interrupted, args.max_ram)
@@ -1039,7 +1091,7 @@ def check(args, root):
         run(recovery_command, 86, "farm-plan-published:2")
         published = [farming_record(directory, "grow-farm.plan") for directory in interrupted]
         originals = [farming_copy(path) for path in published]
-        assert all(re.match(rb"ordinary-group-farming-v(?:11-policy-)?10\n", record) and record == originals[0] for record in originals)
+        assert all(re.match(rb"ordinary-group-farming-v14 pos2-1\.0 (?:11-policy-)?10\n", record) and record == originals[0] for record in originals)
         continuation = [*recovery_command, "--resume"]
         committed = {}
         if point in ("farm-progress-renamed", "farm-progress-published"):
@@ -1064,7 +1116,7 @@ def check(args, root):
         assert observed and all(item["version"] == 2 for item in observed)
         recovered = run(continuation)
         assert all((digest(path), path.stat().st_ino) == saved for path, saved in committed.items())
-        assert frozen_plan(plan(recovered)) == frozen_plan(forecast)
+        check_resumed_fill(forecast, recovered)
         assert [farming_copy(path) for path in published] == originals, "local journal recovery republished the global grant"
         assert all(not path.exists() for path in pending)
         bounded(metrics(recovered), interrupted, args.max_ram)

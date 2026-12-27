@@ -28,7 +28,7 @@ inline MatchLayout match_layout(Params const& p, int key_bits)
 {
     validate_plot_parameters(p.k, p.strength);
     if ((key_bits != 2 && key_bits != p.strength) ||
-        p.num_section_bits != 2 || p.num_match_key_bits != key_bits ||
+        p.num_section_bits != plot_format::section_bits || p.num_match_key_bits != key_bits ||
         p.num_match_target_bits != p.k - p.num_section_bits - key_bits ||
         p.fine_bits < 0 || p.fine_bits > p.num_match_target_bits)
         throw std::invalid_argument("invalid match index width");
@@ -82,7 +82,7 @@ inline constexpr int streaming_match_index_bits(int bucket_bits, int target_bits
 // The measured streaming floors already include the strength-two index.
 inline constexpr std::uint64_t streaming_match_index_growth(int k, int strength)
 {
-    int const section_bits = k < 28 ? 2 : k - 26;
+    constexpr int section_bits = plot_format::section_bits;
     int const bucket_bits = section_bits + strength;
     return match_index_bytes(std::uint64_t{1} << bucket_bits, streaming_match_index_bits(bucket_bits, k - bucket_bits))
          - match_index_bytes(std::uint64_t{1} << (section_bits + 2), 8);

@@ -105,6 +105,11 @@ struct WorkerGenerationCapacity
     std::shared_ptr<pool::GenerationRoster const> roster;
     // Private executor still has work or a fitting lane waiting for headroom.
     bool private_pending = false;
+    uint32_t private_slots = 0; // Included in slots only while offered.
+    // A publication cohort keeps its topology across changes in batch width.
+    // Whole-fill comparisons still need the widths offered by each worker.
+    std::shared_ptr<pool::GenerationRoster const> packed_roster;
+    auto const& offered_roster() const { return packed_roster ? packed_roster : roster; }
     enum class Scope { history, live };
     std::string signature(Scope scope) const;
 };
@@ -402,6 +407,7 @@ struct WorkerLocalOffer
     // CPU generation retains earlier results, boundaries and transport at every thread width.
     uint64_t cpu_task_overhead = 0;
     pool::Resources grant(uint8_t k, uint8_t strength, unsigned threads, uint64_t bytes) const;
+    uint32_t preferred_batch(uint8_t k, uint8_t strength, uint64_t bytes, uint64_t minimum) const;
 };
 class WorkerAdmissionRejected : public std::runtime_error
 {
@@ -467,7 +473,8 @@ private:
 int run_worker_gpu_child(char const* handle, char const* bytes);
 void default_worker_resources(WorkerConfig&);
 // Check finalized limits before changing a saved worker or starting a service.
-void validate_worker_config(WorkerConfig const&);
+// Resolve an impossible automatic GPU offer to CPU for this launch.
+void validate_worker_config(WorkerConfig&);
 // Complete startup service/transport and selected GPU runtime host allowance,
 // inside capacity.host_bytes rather than additional to that total partition.
 // An explicitly shared scheduler must also cover the complete offered CPUs.

@@ -716,6 +716,7 @@ public:
         {
             require(dir->kind == 's' && dir->scalar.starts_with('s'), "plot directory is not text"); auto path = dir->scalar.substr(1);
             inventory_detail::bounded_text(path);
+            require(!path.empty(), "empty plot directory in harvester.plot_directories. Remove the empty entry or supply the intended directory");
             if (strict_paths) require(file_io::native_path(path).is_absolute() && file_io::path_text(file_io::native_path(path).lexically_normal()) == path &&
                 std::find(result.directories.begin(), result.directories.end(), path) == result.directories.end(), "plot directories are not unique normalized absolute paths");
             result.directories.push_back(std::move(path));

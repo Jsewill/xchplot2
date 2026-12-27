@@ -231,12 +231,14 @@ pub fn check_resources(
         .map(CString::new)
         .transpose()?;
     let ptr = |value: &Option<CString>| value.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    let format = CString::new(PLOT_FORMAT)?;
     ensure!(
         (ctx.host.check_resources)(
             path.as_ptr(),
             ptr(&devices),
             ptr(&ram),
             ptr(&vram),
+            format.as_ptr(),
             ctx.network.k(),
             strength,
             members,
@@ -388,6 +390,7 @@ pub fn produce(
     member: Option<Member>,
     key: &SecretKey,
 ) -> Result<Product> {
+    order.offer().check_format()?;
     let (group, collection) = match member {
         Some(task) if order.is_fill() => (task.group, task.collection),
         None => order.file(index)?,
@@ -745,8 +748,8 @@ pub fn publish(
     Ok(Published { digest, proofs })
 }
 
-// The name is only a fast path. If it changed while the buyer was away,
-// look for the same group and private memo on this destination. Only a
+// Check the same group and private memo even if the file was renamed.
+// A match at the original name can still have a second copy. Only a
 // verified match to the provider's signed bytes can continue the order.
 fn matches_plot(path: &Path, order: &Order, d: &Delivery, memo: &[u8; MEMO]) -> Result<bool> {
     let meta = match fs::symlink_metadata(path) {
@@ -771,7 +774,6 @@ fn matches_plot(path: &Path, order: &Order, d: &Delivery, memo: &[u8; MEMO]) -> 
 
 pub fn recover(
     engine: &Engine,
-    expected: &Path,
     order: &Order,
     index: usize,
     delivery: &Signed<Delivery>,
@@ -780,29 +782,26 @@ pub fn recover(
     delivery.validate(order, index)?;
     let d = &delivery.body;
     let memo = buyer.keys()?.memo(order, index)?;
-    let path = if matches_plot(expected, order, d, &memo)? {
-        expected.to_owned()
-    } else {
-        let mut found = None;
-        for entry in fs::read_dir(&buyer.destination.path)? {
-            ensure!(
-                !engine.closing(),
-                "Cancelled while locating the delivered plot"
-            );
-            let entry = entry?;
-            let path = entry.path();
-            if path != expected
-                && entry.file_type()?.is_file()
-                && matches_plot(&path, order, d, &memo)?
-            {
-                ensure!(found.is_none(), "Multiple copies of the same plot group were found. Keep one copy in the destination and resume.");
-                found = Some(path);
+    let mut found: Option<PathBuf> = None;
+    for entry in fs::read_dir(&buyer.destination.path)? {
+        ensure!(
+            !engine.closing(),
+            "Cancelled while locating the delivered plot"
+        );
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_file() && matches_plot(&path, order, d, &memo)? {
+            if let Some(first) = found {
+                anyhow::bail!(
+                    "Multiple copies of the same plot group were found at {} and {}. Keep one copy in the destination and resume.",
+                    first.display(), path.display()
+                );
             }
+            found = Some(path);
         }
-        let Some(path) = found else {
-            return Ok(None);
-        };
-        path
+    }
+    let Some(path) = found else {
+        return Ok(None);
     };
 
     println!("Checking the previously published file before continuing…");

@@ -66,7 +66,7 @@ struct TierSpec {
     bool        caller_t3 = false;
 };
 
-// Mirrors BatchPlotter's tier configuration (BatchPlotter.cpp ~2298). Keep in
+// Mirrors BatchPlotter's tier configuration. Keep in
 // step with it — if the two drift, this test silently stops covering a tier
 // that ships.
 //

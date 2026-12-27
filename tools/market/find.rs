@@ -157,6 +157,7 @@ pub fn local(ctx: &ContextHost, args: &Find) -> Result<Vec<Pool>> {
         if args.discovery != Some(Discovery::Off) {
             match Lan::nearby(ctx, args.interface.as_deref()) {
                 Ok(rows) => pools.extend(rows),
+                Err(e) if args.interface.is_some() => return Err(e),
                 Err(e) => eprintln!("{e:#}"),
             }
         }
@@ -166,8 +167,13 @@ pub fn local(ctx: &ContextHost, args: &Find) -> Result<Vec<Pool>> {
             Err(e) if !pools.is_empty() => eprintln!("{e:#}"),
             Err(e) => return Err(e),
         }
+        unique(&mut pools);
+    } else if book.is_empty() {
+        println!(
+            "No saved names in this profile. Save an invitation with {} save NAME -.",
+            ctx.command()
+        );
     }
-    unique(&mut pools);
     Ok(pools)
 }
 

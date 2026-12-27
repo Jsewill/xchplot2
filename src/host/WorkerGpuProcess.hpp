@@ -1,6 +1,7 @@
 // Private scratch-free handoff to a fresh worker process after device loss.
 #pragma once
 #include "host/GroupCalibrationProcess.hpp"
+#include "host/PlotParameters.hpp"
 #include <charconv>
 #include <cstring>
 #include <span>
@@ -19,9 +20,15 @@ namespace group_grow::worker_gpu
 using calibration_process::check;
 enum Probe : uint32_t { generation, canary, budget_only };
 struct Profile { uint64_t borrowed = 0, tiled = 0, device = 0, minimum_tiled = 0; char tier[16]{}; };
-// Shared between this executable and its recovery child for even k=18..28, s=2..17.
-template<class T> using Profiles = std::array<T, 6 * 16>;
-constexpr size_t profile_index(unsigned k, unsigned strength) { return (k - 18) / 2 * 16 + (strength - 2); }
+// The parent and recovery child reserve the same stride even for k
+// values that cannot use every strength.
+template<class T> using Profiles = std::array<T, pos2gpu::plot_format::sizes.size() * pos2gpu::plot_format::strengths>;
+constexpr size_t profile_index(unsigned k, unsigned strength)
+{
+    if (!pos2gpu::supported_plot_parameters(k, strength)) throw std::invalid_argument("invalid GPU recovery profile");
+    return (k - pos2gpu::plot_format::smallest_k) / 2 * pos2gpu::plot_format::strengths +
+        (strength - pos2gpu::plot_format::min_strength);
+}
 struct ResourcesUnavailable : std::runtime_error
 {
     uint64_t host_bytes;

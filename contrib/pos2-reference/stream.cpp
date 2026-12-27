@@ -1,13 +1,11 @@
 // Bounded-batch external assembly with durable progress and optional raw reclamation.
 #include "host/GroupCheckpoint.hpp"
+#include "host/HostMemory.hpp"
 
 #include <chrono>
 #include <cstring>
 #include <iostream>
 #include <set>
-#ifdef __linux__
-#include <sys/resource.h>
-#endif
 
 namespace
 {
@@ -917,11 +915,7 @@ try
     }
     if (state.phase == Phase::final) finalize(checkpoint, budget, table.get());
     if (state.phase == Phase::ready) publish(checkpoint);
-    uint64_t peak_rss_kib = 0;
-#ifdef __linux__
-    rusage usage{};
-    if (getrusage(RUSAGE_SELF, &usage) == 0) peak_rss_kib = usage.ru_maxrss;
-#endif
+    auto const peak_rss_kib = group_grow::profile_detail::peak_resident_bytes() / 1024;
     double const seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::ostringstream report;
     report << "{\n  \"members\": " << job.members.size()

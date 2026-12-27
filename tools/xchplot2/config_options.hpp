@@ -71,7 +71,7 @@ constexpr std::string_view batch = "plot batch", plots = "plot batch bench", far
     public_commands = "plot batch bench test doctor verify devices parity-check plan fill grow status pause drain resume retire compute";
 constexpr Rule rules[] = {
     {"verbose quiet", public_commands, Value::flag},
-    {"progress", plot_resources, Value::flag},
+    {"progress", "plot batch bench plan fill grow verify", Value::flag},
     {"tui", dashboards, Value::flag},
     {"tui-layout", dashboards, Value::choice, "instrument explorer"},
     {"tui-theme", dashboards, Value::choice, "auto mint amber light terminal mono"},
@@ -88,7 +88,8 @@ constexpr Rule rules[] = {
     {"web", "status", Value::flag}, {"web-dir", "status", Value::text}, {"live replot inspect", "doctor", Value::flag},
     {"start", "compute.create", Value::flag}, {"background", "compute.join", Value::flag},
     {"harvester-log relocate", farm, Value::text},
-    {"k", "plot bench plan fill grow", Value::plot_k}, {"strength", "plot bench plan fill grow", Value::integer, {}, 2, 17},
+    {"k", "plot bench plan fill grow", Value::plot_k},
+    {"strength", "plot bench plan fill grow", Value::integer, {}, plot_format::min_strength, plot_format::max_strength},
     {"num", "plot bench", Value::integer, {}, 1, INT_MAX}, {"warmup", "bench", Value::integer, {}, 0, INT_MAX},
     {"trials", "verify", Value::integer, {}, 1, LONG_MAX}, {"target-size", "bench", Value::decimal},
     {"plot-index", "plot", Value::integer, {}, 0, 0}, {"collection", "plot plan fill grow", Value::integer, {}, 0, 255},
@@ -136,7 +137,8 @@ constexpr Rule rules[] = {
     {"alternative", "plan", Value::alternatives},
     {"destination", farm_control, Value::text},
     {"from-plan", "plan fill status pause drain resume retire", Value::text},
-    {"save-plan paths-from paths0-from discover-drives mounts-under farm-config exclude-destination", farm, Value::text},
+    {"save-plan paths-from paths0-from discover-drives mounts-under farm-config", farm, Value::text},
+    {"exclude-destination", "plan fill resume retire", Value::text},
     {"save-profile", "plan", Value::text}, {"resource-setting", farm, Value::text},
     {"farming-reader", farm, Value::choice, "cached sparse stateless"}, {"farming-objective", farm, Value::choice, "auto idle latency energy"},
     {"farming-standby-seconds farming-wake-ms", farm, Value::integer, {}, 0, UINT32_MAX},
@@ -163,7 +165,7 @@ constexpr Rule rules[] = {
     {"calibration-timeout-ms", "plan", Value::integer, {}, 1, UINT_MAX}, {"calibration-memory-bytes", "plan", Value::bytes, {}, 1},
     {"compute", "plot batch plan fill grow status", Value::choice, "auto off"},
     {"compute-local", build_group, Value::choice, "on off"},
-    {"compute-directory", "plot batch plan fill grow status", Value::text, {}, 1, 4096},
+    {"compute-directory", "plot batch plan fill grow status doctor", Value::text, {}, 1, 4096},
     {"compute-broker", "plot batch plan fill grow status", Value::endpoint, "auto", 1, 4096},
     {"compute-listen compute-advertise", build_group, Value::endpoint, {}, 1, 4096},
     {"compute-ca compute-cert compute-key", build_group, Value::text, {}, 1, 4096},
@@ -204,7 +206,8 @@ constexpr Rule rules[] = {
     {"max-window-chunks task-timeout-ms", "compute.join", Value::integer, {}, 1, UINT_MAX},
     {"max-batch-members", "compute.join", Value::integer, {}, 1, group_grow::pool::max_generation_batch_members},
     {"tls-timeout-ms", "compute.join", Value::integer, {}, 1, group_grow::pool::max_socket_timeout_ms},
-    {"timeout-ms", "plan fill status compute.discover compute.status compute.pause compute.drain compute.resume", Value::integer, {}, 100, 60000},
+    {"timeout-ms", "plan fill status", Value::integer, {}, 100, 3600000},
+    {"timeout-ms", "compute.discover compute.status compute.pause compute.drain compute.resume", Value::integer, {}, 100, 60000},
     {"timeout-ms lease-ms worker-ms idle-ms", "compute.broker", Value::integer, {}, 1, 3600000},
     {"limit", status, Value::integer, {}, 1, 4096},
     {"max-connections max-workers max-owners", "compute.broker", Value::integer, {}, 1, 4096},
@@ -326,6 +329,47 @@ struct Argument {
     std::optional<std::string> value;
 };
 
+// Resolve choices whose *earlier* spelling would otherwise be validated
+// by the wrong parser, add an unwanted scratch path or select two pool keys.
+// Keep repeatable settings within one layer and leave farm safety limits
+// to their dedicated checks.
+inline std::string_view selection(std::string_view key, std::string_view command)
+{
+    auto const name = long_option(key, command);
+    if (command == "plan" || command == "fill") {
+        if (name == "resume" || name == "no-resume") return "resume";
+        if (name == "replot" || name == "no-replot") return "replot";
+        if (name == "replot-objective") return name;
+    }
+    if (name == "pool-pk" || name == "pool-ph" || name == "pool-contract-address") return "pool-contract-address";
+    if (name == "temp-dirs") return "temp-dir";
+    if (name == "quiet" || name == "verbose") return "verbosity";
+    if (has_word(status, command) && (name == "worker" || name == "broker")) return "routes";
+    if (has_word("devices temp-dir max-host-ram group-members tier harvester farming-deadline-ms timeout-ms "
+                 "num trials interface broker compute", name)) return name;
+    return {};
+}
+
+inline bool connection_option(std::string_view key)
+{
+    if (key.starts_with("--compute-")) key.remove_prefix(10);
+    else if (key.starts_with("--pool-")) key.remove_prefix(7);
+    else return false;
+    return has_word("broker ca cert key listen advertise", key);
+}
+
+// When walking explicit arguments, do not treat a filename or another
+// option's value as an override. Farm path lists have their own parser.
+inline unsigned option_values(std::string_view key, std::string_view command)
+{
+    if (!key.starts_with('-') || key == "--no-incremental" || key == "--no-discovery") return 0;
+    auto name = long_option(key, command);
+    if (name.starts_with("no-")) name.remove_prefix(3);
+    for (auto const& rule : rules)
+        if (rule.type == Value::flag && has_word(rule.names, name) && applies(rule.sections, command)) return 0;
+    return 1;
+}
+
 // Shared sections are validated against the whole command family. Resolve
 // overloaded short options again in the command that will consume them.
 inline bool accepts(std::string_view command, Argument const& argument)
@@ -337,7 +381,8 @@ inline bool accepts(std::string_view command, Argument const& argument)
         alias = "compute-" + std::string(name.substr(5));
     for (auto const& rule : rules)
         if ((has_word(rule.names, name) || has_word(rule.names, alias)) && applies(rule.sections, command))
-            return true;
+            // Worker controls and approvals only accept concrete broker addresses.
+            return rule.type != Value::endpoint || argument.value != "auto" || has_word(rule.choices, "auto");
     return false;
 }
 

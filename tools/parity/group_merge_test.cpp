@@ -348,6 +348,33 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     using namespace grow_controller_test;
     auto directory = group_grow::ScratchRoot::inspect(root);
     directory.available_bytes = 128 * mib;
+#ifdef GROW_TEST_WRAP_PWRITE
+    {
+        // Model a locator whose private records live next to the scratch,
+        // with less free space there than at the plot destination.
+        auto records = std::make_shared<FarmingMetadataDirectory>(root);
+        records->path = root / "account records";
+        fs::create_directory(records->path);
+        records->account_pin = std::make_unique<farm::inventory_detail::RootHandle>(records->path);
+        FarmingRun run;
+        run.state.version = 9; run.state.manifest_reserved_bytes = 8 * mib;
+        run.lanes.resize(1); run.lanes.front().manifest_charge = mib;
+        run.available = run.metadata_writable = {1};
+        run.metadata_directories.push_back(records);
+        for (bool preview : {true, false})
+        {
+            std::array<uint64_t, 1> charges{mib};
+            ScratchPool projected(std::vector{directory}, 0);
+            auto& sample = group_farm_progress_test::progress_space;
+            sample = {records->path, 1, 1};
+            if (preview) run.reserve_scratch_records(projected, charges);
+            else run.reserve_scratch_records(projected);
+            require(sample.observations && !projected.available_for_output(0, directory),
+                "scratch admission spent the free space needed on the account record volume");
+            sample = {};
+        }
+    }
+#endif
     group_grow::ScratchPool pool{std::vector{directory}, 0};
     require(pool.try_reserve_output(0, directory, directory.available_bytes), "joint output reservation failed");
     pool.seal_recovery();
@@ -359,6 +386,20 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     uint64_t scratch = 0; for (auto const& part : grant->scratch) scratch += part.capacity_bytes;
     require(config.capacity_bytes + scratch <= directory.available_bytes,
         "joint output and scratch admission exceeded the shared filesystem");
+    {
+        auto selected = grant;
+        CachedPublication cache;
+        cache.key = "selected";
+        cache.grant = CachedPublication::grant_shape(*selected);
+        cache.workers[1] = config.workers; cache.batches[1] = 1;
+        Construction writer(file_io::path_text(root / "cache-grant.gplot"), config, false, initial, "auto", std::move(selected));
+        require(cache.matches(config.workers, 1, writer.external.get()),
+            "moving the grant into the writer lost its publication history");
+        selected = grant; selected->scratch.front().capacity_bytes--;
+        cache.grant = CachedPublication::grant_shape(*selected);
+        require(!cache.matches(config.workers, 1, writer.external.get()),
+            "a different scratch grant inherited the writer's timings");
+    }
     pool.release_scratch_after_cleanup(0);
     require(pool.try_reserve_output(0, root, directory.available_bytes),
         "ordinary handoff could not restore the original capacity after scratch cleanup");
@@ -370,7 +411,7 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     uint64_t const full = 128 * external_run_bound(id, 1);
     directory.device.drives.clear();
     directory.device.nonrotating = false;
-    directory.available_bytes = 4 * full;
+    directory.available_bytes = 8 * full;
     ScratchPool limited{std::vector{directory}, 0};
     require(limited.try_reserve_output(0, directory, full), "limited output reservation failed");
     limited.seal_recovery();
@@ -386,9 +427,46 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     require(!choose(true, 1, true) && refusal == ScratchRefusal::write_limit &&
         !choose(true, 1) && refusal == ScratchRefusal::write_limit && config.capacity_bytes == full,
         "automatic scratch ignored repeated merge writes or shrank the destination to bypass the allowance");
-    require(choose(true, 32) && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == 2 * full,
+    auto first = choose(true, 32);
+    require(first && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == 2 * full,
         "four runs that pack directly were refused or a preview charged the write allowance");
+    auto const wide = external_staging_writes(id, config, *first, 0, 128, 32, 0);
+    auto const narrow = external_staging_writes(id, config, *first, 0, 128, 1, 0);
+    require(limited.admit_writes(0, wide, true) && !limited.admit_writes(0, narrow, true) &&
+        first->write_forecast->remaining() == wide && narrow > 2 * full,
+        "RAM pressure changed the batch without repricing its scratch traffic");
+    require(limited.try_reserve_output(1, directory, full), "second output reservation failed");
+    auto second = [&](bool automatic, bool preview = false)
+    {
+        return temporary_grant(limited, 1, root, id, 128, 32, config, automatic,
+            &refusal, false, false, SIZE_MAX, false, false, preview);
+    };
+    require(!second(true, true) && refusal == ScratchRefusal::write_limit &&
+        !second(true) && refusal == ScratchRefusal::write_limit &&
+        !second(false) && refusal == ScratchRefusal::write_limit && config.scratch_writes->remaining() == 2 * full,
+        "concurrent outputs spent the same scratch allowance");
     limited.release_scratch_after_cleanup(0);
+    require(second(true).has_value(), "unused write forecast survived scratch cleanup");
+    limited.release_scratch_after_cleanup(1);
+
+    // Charge real writes once. After the first writer makes progress the two
+    // jobs should still fit exactly as they did at admission.
+    require(first->write_forecast && first->write_forecast->remaining(), "scratch grant lost its write forecast");
+    auto const estimate = first->write_forecast->remaining();
+    config.scratch_writes = std::make_shared<ScratchWriteBudget>(2 * estimate, true);
+    first = choose(true, 32);
+    require(first && first->write_forecast && second(true, true), "spare scratch write credit could not be shared");
+    auto const spent = estimate / 2;
+    config.scratch_writes->claim(spent);
+    first->write_forecast->written.fetch_add(spent);
+    first->write_forecast->revise(estimate);
+    require(!second(true, true) && refusal == ScratchRefusal::write_limit,
+        "a provisional group extension did not reserve its remaining writes");
+    first->write_forecast->revise(estimate - spent);
+    require(second(true) && config.scratch_writes->remaining() == 2 * estimate - spent,
+        "scratch progress was counted as both pending and spent");
+    limited.release_scratch_after_cleanup(0);
+    limited.cancel(1);
     config.scratch_writes = std::make_shared<ScratchWriteBudget>(full, true);
     require(!choose(true, 1) && refusal == ScratchRefusal::write_limit && config.capacity_bytes == full,
         "a daily write allowance shrank the target to fit a smaller workspace");
@@ -938,6 +1016,17 @@ void native_cpu_fragment_order()
             auto const digest = members_digest(uint8_t(k), Members(&expected, 1), nullptr, [] {});
             require(hash.digest_for(result) == digest && members_digest(uint8_t(k), result, nullptr, [] {}) == digest,
                 "parallel CPU windows changed the packed fragments or their recovery hash");
+            // Unlike the skewed inputs above, these bins can share one
+            // radix buffer per lane across many tasks in each window.
+            expected.clear();
+            for (unsigned bin = 0; bin < layout.buckets; ++bin)
+                for (uint64_t row = 0; row < 24 + bin % 17; ++row)
+                    expected.push_back((uint64_t(bin) << bits) | ((row * 0x9e3779b97f4a7c15ULL) & mask));
+            auto balanced = input();
+            std::sort(expected.begin(), expected.end());
+            actual.clear();
+            balanced.visit(balanced.window_bins(), {}, [&](auto values) { actual.insert(actual.end(), values.begin(), values.end()); });
+            require(actual == expected, "CPU sort scratch mixed bins between tasks or windows");
         }
     }
 }
@@ -1025,9 +1114,12 @@ void native_cpu_dense_table()
     tables::DenseSecondTable table(layout);
     std::vector<std::array<uint32_t, 4>> expected, actual;
     std::vector<uint64_t> left, right;
-    for (unsigned pass = 0; pass < 5; ++pass)
+    // End one run just before a continuation, one exactly on it, one
+    // just after, and one after crossing several packed word boundaries.
+    constexpr unsigned lengths[] = {Layout::run_rows + 1, 14, 15, 16, 255};
+    for (unsigned pass = 0; pass < std::size(lengths); ++pass)
     {
-        for (uint32_t i = 0; i < (pass ? 255u : Layout::run_rows + 1); ++i)
+        for (uint32_t i = 0; i < lengths[pass]; ++i)
         {
             uint32_t const info = 0x0fff0000u | (pass ? 0xffffu : (i % 512 ? i & 15 : i & 0xffff));
             tables::Second row{info, i, 0xffffff - pass, 0xfffffff - i};
@@ -1122,6 +1214,33 @@ void native_cpu_budget()
         probe.size_cpu(0, minimum + 1, 1);
         require(probe.cpu_grant.lanes == 1 && probe.next_peak(0) == minimum,
                 "a pending allocation failed to narrow live CPU generation");
+        Producer admitted{requested, nullptr, local, args, probe.budget, probe.fixed};
+        admitted.cpu_limit = probe.cpu_grant.bytes;
+        admitted.size_cpu(0, wide);
+        require(admitted.cpu_grant.lanes == 1 && admitted.input_peak(0) == minimum &&
+                admitted.next_peak(0) == minimum, "the writer's unallocated workspace was reused for CPU tables");
+        admitted.cpu_limit = wide;
+        admitted.size_cpu(0, minimum);
+        require(admitted.cpu_grant.lanes == 1 && admitted.next_peak(0) == minimum,
+                "a writer grant prevented narrowing after another application claimed RAM");
+        require(!probe.fits_peak(minimum, 0, minimum, 1) && probe.shortage.growth == minimum + 1 &&
+                probe.shortage.available == minimum, "pending workspace did not count against live RAM");
+        HostMemoryNeed waiting;
+        waiting.consider(probe.shortage);
+        require(!waiting.fits(minimum, 0) && waiting.available == minimum,
+                "an exhausted destination hid a peer with a smaller RAM deficit");
+        bool pressure = false;
+        try { probe.require_memory(false, "fixed grant"); }
+        catch (HostMemoryPressure const& error)
+        {
+            pressure = error.memory_budget && error.need.available == minimum &&
+                       std::string_view(error.what()).find("1 B") != std::string_view::npos;
+        }
+        require(pressure && probe.fits_peak(minimum, 0, minimum + 1, 1) && !probe.shortage.growth &&
+                probe.fits_peak(minimum, 0, std::nullopt, 1), "a fitting retry retained stale RAM pressure");
+        require(!probe.fits_peak(minimum, 0, 0, 0) && probe.shortage.growth == minimum &&
+                !probe.fits_peak(wide, 1, 0, 0) && !probe.shortage.growth,
+                "a fixed budget violation would wait for other applications");
 
         saved.header.k = 28;
         auto const large = identity_from(saved);
@@ -1792,10 +1911,24 @@ void capacity_pressure(fs::path const& root, Members input, Config cfg)
     cfg.capacity_bytes = 9 * 1024 * 1024;
     cfg.memory_limit_bytes = MergeEngine::memory_bytes(18, cfg, 16);
     auto const path = root / "pressure-capacity.gplot";
+    uint64_t const chunks = PlotGroupFile::getChunkCountForK(18);
     {
         MergeEngine output(path.string(), cfg, false, identity()); output.confirm_identity();
         for (size_t member = 0; member < input.size(); ++member)
+        {
+            if (member + 1 == input.size())
+            {
+                auto const before = contents(path); auto const stamp = fs::last_write_time(path);
+                auto const rejected = output.append(input);
+                require(!rejected.accepted && rejected.attempted_peak_bytes > cfg.capacity_bytes &&
+                    output.committed_member_count() == member && contents(path) == before && fs::last_write_time(path) == stamp,
+                    "oversized batch rewrote committed runs before a smaller retry");
+            }
+            auto const sized = output.stats().sized_chunks;
             require(output.append(input.subspan(member, 1)).accepted, "capacity-pressure contribution did not fit");
+            // Size the incoming contribution and, if needed, the joined group once.
+            require(output.stats().sized_chunks - sized <= 2 * chunks, "compaction repeated exact group sizing");
+        }
         require(output.stats().merge_passes && output.stats().max_active_runs <= MergeEngine::packing_inputs(cfg),
                 "capacity pressure did not compact the bounded run set");
         auto const result = output.finish();
@@ -2284,6 +2417,23 @@ void single_pass(fs::path const& root, Members input, Config cfg)
 
 void fresh_payload_forecast(fs::path const& root, Config cfg)
 {
+#ifdef __linux__
+    {
+        auto const path = (root / "fresh-writer.gplot").string();
+        auto bootstrap = cfg; bootstrap.identify_new_output = true;
+        farm::inventory_detail::Handle owner(create_group_target(path, bootstrap, identity(), incremental_bootstrap_version));
+        farm::inventory_detail::Handle competitor(publication::open(path, file_io::read_write | file_io::close_on_exec | file_io::no_follow));
+        require(file_io::lock_file(competitor.fd, file_io::lock_exclusive | file_io::lock_nonblocking) &&
+            (errno == EWOULDBLOCK || errno == EAGAIN), "fresh farm group lost its lock before engine admission");
+        require(!file_io::lock_file(owner.fd, file_io::lock_exclusive | file_io::lock_nonblocking),
+            "the original writer could not retain its own lock");
+        owner = {};
+        require(!file_io::lock_file(competitor.fd, file_io::lock_exclusive | file_io::lock_nonblocking),
+            "the fresh farm group remained locked after its owner exited");
+        competitor = {};
+        publication::remove(path);
+    }
+#endif
     auto raw = members(1, 32);
     std::array<Member, 1> input{Member(std::move(raw.front()))};
     input.front().compact(18);
@@ -2306,7 +2456,18 @@ void fresh_payload_forecast(fs::path const& root, Config cfg)
         {
             observed.push_back({output.stats().overlap_windows, output.stats().checkpoints, peak, remaining});
         });
+#ifdef GROW_TEST_WRAP_PWRITE
+        size_t header_write = 0;
+        construction_write_observer = [&](int, size_t bytes, off_t offset)
+        {
+            if (!offset) header_write = bytes;
+        };
+#endif
         auto const result = output.append(Members(std::span<Member const>(input)));
+#ifdef GROW_TEST_WRAP_PWRITE
+        construction_write_observer = {};
+        require(header_write == sizeof(Header), "normal publication split the final header at a fault injection boundary");
+#endif
         require(result.accepted && result.fresh_single_pass && output.stats().overlap_windows == windows - 1,
             "fresh payload forecast fixture did not produce its exact codec windows");
         if (windows == 1) require(observed.empty(), "a terminal window offered a successor");
@@ -2327,6 +2488,12 @@ void fresh_payload_forecast(fs::path const& root, Config cfg)
             payload_bytes = output.identity().header.chunk_index_offset - identity().header.chunk_index_offset;
         }
         else require(actual == expected, "fresh payload timing changed canonical bytes");
+        if (!checkpoints)
+        {
+            auto const forecast = construction_forecast(18, cfg, 0, 0, 1, 1, payload_bytes);
+            require(output.stats().syncs == forecast.incremental.syncs,
+                "the fresh writer and planner disagree on durable flushes for a single transaction");
+        }
     }
 }
 
@@ -2438,7 +2605,7 @@ void contribution_pipeline(fs::path const& root, Config cfg)
     // A chunk that needs the aggregate codec allowance must still work with
     // overlap requested. Use the codec's admission estimate for this fixture.
     std::vector<FragmentRegion> regions(compact.size());
-    uint64_t required = ChunkCodec::estimate_base();
+    uint64_t required = ChunkCodec::estimate_base(), incoming_work = 0;
     for (uint64_t chunk = 0; chunk < chunks; ++chunk)
     {
         uint64_t symbols = 0;
@@ -2446,8 +2613,8 @@ void contribution_pipeline(fs::path const& root, Config cfg)
         { regions[member] = compact[member].view().region(chunk); symbols += regions[member].size(); }
         auto const detail = ChunkCodec::fresh_summary(18, chunk, regions);
         auto const most = ChunkCodec::size_bounds(detail).second;
-        required = std::max({required, ChunkCodec::estimate_work(18, 0, symbols),
-            ChunkCodec::estimate_work(18, most + 8, 0)});
+        incoming_work = std::max(incoming_work, ChunkCodec::estimate_work(18, 0, symbols));
+        required = std::max({required, incoming_work, ChunkCodec::estimate_work(18, most + 8, 0)});
     }
     cfg.codec_bytes = required; cfg.workers = 4; cfg.io_overlap = true;
     cfg.memory_limit_bytes = MergeEngine::memory_bytes(18, cfg, uint16_t(compact.size()));
@@ -2459,6 +2626,27 @@ void contribution_pipeline(fs::path const& root, Config cfg)
         output.finish();
     }
     require(contents(fallback) == expected, "tight codec budget changed packed output");
+
+    // Discarding duplicates in the admission estimate would incorrectly
+    // enable overlap just below the incoming window's scratch requirement.
+    auto const interrupted = directory / "packing-interrupted.gplot";
+    cfg.codec_bytes = 2 * incoming_work - 1;
+    cfg.memory_limit_bytes = MergeEngine::memory_bytes(18, cfg, uint16_t(compact.size()));
+    {
+        auto bounded = cfg; MergeEngine* live = nullptr;
+        bounded.cancelled = [&] { return live && live->stats().packing_workers; };
+        MergeEngine output(interrupted.string(), bounded, false, identity()); output.confirm_identity();
+        require(output.append(compact).accepted && !output.stats().sized_chunks && !output.stats().overlap_windows,
+            "compact contribution ignored duplicates in its scratch estimate");
+        // Interrupt preparation of the next window after scheduling the
+        // first encode. Its borrowed inputs must survive until the join.
+        auto const encoded = output.stats().encode_chunks;
+        live = &output; bool stopped = false;
+        try { (void)output.finish(); } catch (ConstructionInterrupted const&) { stopped = true; }
+        require(stopped && output.stats().encode_chunks == encoded, "packing did not stop before emitting the first window");
+    }
+    complete(interrupted, compact, true, cfg);
+    require(contents(interrupted) == expected, "interrupted packing changed resumed canonical bytes");
 
     // Fail a later bounded summary window, then reuse the same destination.
     // All queued readers must finish before their borrowed regions go away.
@@ -2539,9 +2727,7 @@ void contribution_pipeline(fs::path const& root, Config cfg)
     auto const sparse_path = directory / "sparse.gplot";
     {
         MergeEngine output(sparse_path.string(), cfg, false, identity()); output.confirm_identity();
-        bool rejected = false;
-        try { rejected = !output.append(many).accepted; } catch (UnencodableChunkSize const&) { rejected = true; }
-        require(rejected && !output.committed_member_count() && !fs::file_size(sparse_path),
+        require(!output.append(many).accepted && !output.committed_member_count() && !fs::file_size(sparse_path),
                 "oversized task descriptors bypassed bounded chunk admission");
         require(output.append(compact).accepted, "oversized task descriptors prevented a valid retry"); output.finish();
     }
@@ -3201,7 +3387,8 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
         pool.try_reserve_output(1, target_info, 128 * mib), "successor test could not reserve both outputs");
     pool.seal_recovery();
     auto old_scratch = pool.grant(0, 128 * mib, 128 * mib, mib, 2);
-    auto next_scratch = pool.grant(1, 128 * mib, 128 * mib, mib, 2);
+    auto writes = std::make_shared<ScratchWriteBudget>(UINT64_MAX);
+    auto next_scratch = pool.grant(1, 128 * mib, 128 * mib, mib, 2, false, 0, 0, 1, SIZE_MAX, {}, false, 0, 0, {writes, {}});
     require(old_scratch && next_scratch, "successor test could not reserve independent contribution scratch");
     auto gate = std::make_shared<std::recursive_mutex>();
     old_scratch->target_gate = next_scratch->target_gate = gate;
@@ -3215,6 +3402,7 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
     require(old_owned.has_value(), "successor test has no current scratch namespace");
     auto old_io = pool.try_io(0); require(bool(old_io), "successor test could not acquire the old final writer");
     GroupSuccessor next(next_path, requested, 4, 128 * mib, 1);
+    cfg.scratch_writes = writes;
     next.owner = 1; next.workers = 1; next.batch_cap = 1; next.scratch = next_scratch;
     next.io = pool.try_stage_io(1); require(bool(next.io), "independent successor stage was blocked by the old pack lease");
     next.engine = std::make_unique<Construction>(next.path.string(), cfg, false, identity(), "external", next.scratch);
@@ -3299,6 +3487,13 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
     auto const staged_stats = next.engine->stats();
     auto const staged_waits = next.metrics.controller_waits.nanoseconds;
     auto const preserved = detach_successor(next, fixed, active, lane.successor_ordinal);
+    auto const prior_peak = writes->peak_reserved_bytes();
+    uint64_t parked = 0;
+    for (auto bytes : saved.reserved_bytes) parked += bytes;
+    writes->reserve_space(prior_peak);
+    require(parked && writes->peak_reserved_bytes() == prior_peak + parked,
+        "detaching a successor dropped scratch still held on disk");
+    writes->release_space(prior_peak);
     lane.reserved_members = lane.next_reserved_members = 0;
     require(!next.engine && !next.io && next.detached && !lane.successor_ordinal && active < plan.active &&
         sum(fixed, memory(1, 1)) <= budget && pool.memory_bytes() == pool_memory &&
@@ -3894,6 +4089,29 @@ void execution_planning()
     generation.add(2, 1000, 22, 2);
     require(generation.member_ns(22, 2) == 500 && !generation.member_ns(28, 2) && !generation.member_ns(22, 3),
         "a changed farm cohort inherited an incompatible local generation rate");
+    {
+        LocalGenerationHistory timings;
+        LocalGenerationHistory::Layout normal{"cpu", {}, {8, 3840 * mib}}, cold{"cpu", {}, {}};
+        auto tight = normal; tight.cpu.bytes = 3052 * mib;
+        auto fewer = normal; fewer.cpu.lanes = 4;
+        timings.add(normal, 28, 2, 4, 400);
+        timings.add(tight, 28, 2, 1, 300);
+        timings.add(fewer, 28, 3, 1, 200);
+        require(timings.member_ns(cold, 28, 2) == 300 && timings.member_ns(cold, 28, 3) == 200 &&
+            timings.member_ns(normal, 28, 2) == 100 && !timings.member_ns(fewer, 28, 2),
+            "a pre-admission forecast used another team's timing or erased a prior grant");
+        timings.add(normal, 28, 2, 2, 220);
+        timings.add(tight, 28, 2, 0, 900);
+        LocalGenerationHistory::Layout gpu{"gpu", "tiny", {}, true};
+        timings.add(gpu, 28, 2, 2, 30);
+        require(timings.member_ns(normal, 28, 2) == 105 && timings.member_ns(cold, 28, 2) == 105 &&
+            timings.member_ns(gpu, 28, 2) == 15 && !timings.member_ns({"gpu", "tiny", {}, false}, 28, 2) &&
+            !timings.member_ns({"gpu", "tiny-replay", {}, true}, 28, 2),
+            "local generation mixed CPU grants, GPU pipelines or overlap settings");
+        for (size_t i = 0; i < GenerationHistory::capacity; ++i) timings.add(tight, 28, 2, 1, 330);
+        require(timings.member_ns(cold, 28, 2) == 330 && !timings.member_ns(normal, 28, 2),
+            "a dormant generation layout retained stale timings");
+    }
     std::vector<ExecutionLane> lanes;
     for (size_t i = 0; i < 60; ++i)
     {
@@ -4561,7 +4779,7 @@ void construction_histories()
         "inherited history changed fresh single-pass construction admission");
     auto fresh_config = cfg; fresh_config.checkpoint_bytes = 16 * 1024 * 1024;
     auto const fresh = construction_forecast(18, fresh_config, 0, 0, 1, 1, 654187);
-    require(fresh.incremental.syncs == 11,
+    require(fresh.incremental.syncs == 10,
         "fresh ordinary forecast imposed a nonexistent old-source checkpoint frontier");
     auto const full_first = construction_forecast(18, fresh_config, 0, 0, 9, 10, 654187);
     auto const short_first = construction_forecast(18, fresh_config, 0, 0, 9, 10, 654187, true);
@@ -4806,6 +5024,8 @@ void external_batch_selection()
     auto const requested = identity_from(identity());
     Backend backend; backend.mode = "gpu"; backend.generation_overlap = true;
     backend.generated_members = 8; backend.generation_ns = 8000000000ull;
+    backend.gpu_pipeline = "compact";
+    backend.record_generation(requested, backend.generated_members, backend.generation_ns);
     // No GPU is constructed or called. The controller uses its real member
     // bound and a modeled producer peak to exercise the actual policy helper.
     Producer producer{requested, nullptr, backend, args, args.max_ram, mib, 0};
@@ -4831,6 +5051,10 @@ void external_batch_selection()
         "external batching probed before observing its maximum batch");
     add(history, 8, 8, 8);
     auto clone = history;
+    backend.gpu_pipeline = "tiny";
+    require(select(clone) == 8 && !clone.half_attempted,
+        "a changed GPU pipeline inherited the lifetime generation average");
+    backend.gpu_pipeline = "compact";
     require(select(clone) == 4 && clone.half_attempted && !history.half_attempted,
         "ambiguous external planning did not permit one isolated half-batch trial");
     require(select(clone) == 8 && clone.half_attempted,
@@ -4914,6 +5138,9 @@ void external_batch_selection()
     // first selection, without changing the cold group's large-batch policy.
     args.member_storage = "compact"; args.batch = 9;
     backend.generated_members = 9; backend.generation_ns = 18000000000ull;
+    backend.gpu_pipeline = "plain";
+    backend.record_generation(requested, backend.generated_members, backend.generation_ns);
+    require(producer.member_ns(9, 16) == 2000000000ull, "a new GPU tier blended older generation measurements");
     producer.budget = sum(sum(producer.fixed, producer.next_peak(0)), product(8, storage));
     resources = {}; resources.packet_bytes = 8; resources.readers = 64;
     ExternalBatchHistory successor;
@@ -4946,6 +5173,18 @@ void external_batch_selection()
     require(!successor.half_attempted && !successor.source_members && !successor.source_bytes &&
         !successor.sizes[0].planning.count && !successor.sizes[1].encoding.count,
         "changed successor ceiling retained incompatible timing or shape evidence");
+
+    backend.mode = "cpu"; backend.gpu_pipeline.clear(); backend.generation_overlap = false;
+    require(!producer.member_ns(9, 16), "CPU fallback inherited GPU rates");
+    producer.cpu_grant = {8, 3456 * mib};
+    backend.record_generation(requested, 2, 4000, producer.cpu_grant);
+    require(producer.member_ns(9, 16) == 2000, "CPU observations were not used for an identical grant");
+    producer.cpu_grant.bytes = 3072 * mib;
+    require(!producer.member_ns(9, 16), "a tighter replay grant used the earlier CPU estimate");
+    producer.cpu_grant = {4, 3456 * mib};
+    require(!producer.member_ns(9, 16), "a smaller CPU team used the original team's estimate");
+    producer.cpu_grant = {8, 3456 * mib};
+    require(producer.member_ns(9, 16) == 2000, "a speculative CPU grant discarded the observed rate");
 }
 
 void external_finish_grants(fs::path const& root, Members input, Config cfg)
@@ -5309,7 +5548,7 @@ void replot_save_diagnostics(fs::path const& root)
         structural.review.resources_json = resource_text.str();
         // Mapping previews use the reviewed resource grant before execution
         // samples live RAM, which can be in use by other plotting jobs.
-        auto const bounded = replot_request(args, structural, false);
+        auto const bounded = replot_request(args, structural, ReplotAdmission::preview);
         require(bool(replot_mapping_capacity(structural.resources, structural.inventory, structural.review, bounded)) &&
             assess_replot_review(args, structural).feasible, "structural mapping required a migration proof grant");
         structural.review.verification = ReplotVerification{ReplotVerificationMode::sampled, 0, 2};
@@ -6560,8 +6799,13 @@ void replot_review_options(fs::path const& directory)
     reject("plan", {"destination", "--replot", "inventory.plan", "--replot-proof-first-groups", "1"});
     reject("plan", {"destination", "--replot", "inventory.plan", "--replot-verification", "unknown"});
     reject("plan", {"destination", "--replot", "inventory.plan", "--replot-verification", "sampled", "--replot-proof-first-groups", "18446744073709551616"});
-    reject("plan", {"--from-plan", origin.string(), "--replot-verification", "structural"});
-    reject("fill", {"--from-plan", origin.string(), "--replot-verification", "structural"});
+    for (auto const* command : {"plan", "fill"})
+    {
+        reject(command, {"--from-plan", ordinary.string(), "--replot-verification", "structural"});
+        auto const replay = parse(command, {"--from-plan", origin.string(), "--replot-verification", "strict", "--compute", "off"});
+        require(!replay.replot && replay.replot_verification == "strict",
+            "saved migration lost its verification constraint or became a new job");
+    }
     reject("plan", {"--status", origin.string(), "--replot-verification", "structural"});
     reject("plan", {"destination", "--harvester", profile.string()});
     reject("plan", {"--from-plan", ordinary.string(), "--harvester", profile.string()});
@@ -6905,6 +7149,41 @@ void replot_retirement_protocol(fs::path const& root)
 void farming_saved_reads(fs::path const& root)
 {
     using namespace grow_controller_test;
+    // Interleaved directories and earlier cohorts can reuse a family
+    // number. Compare a shared scan with independent derivations, including
+    // a disabled table and a small table with frequent evictions.
+    auto farm = farming_format_fixture(8);
+    farm.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
+    auto const keys = saved_farming_keys(farm);
+    for (unsigned bytes : {0, 512, 65536})
+    {
+        FarmingScanFamilies scan(keys, bytes);
+        for (unsigned lane = 0; lane < 6; ++lane)
+        {
+            FarmingDirectory directory;
+            directory.identity_resources = 3; directory.identity_resource = lane / 2;
+            directory.layout.resource_lanes = 2; directory.layout.resource_rank = lane % 2;
+            directory.layout.collection_slots = 4; directory.layout.collection_bits = 2;
+            directory.cohorts.push_back(farming_cohort(farm, directory, 0));
+            directory.layout_first = 6;
+            directory.identity_epoch = 1;
+            directory.layout.collection_base = 17;
+            directory.grant_config = farm.config;
+            if (lane == 2) directory.grant_config->strength = 3;
+            if (lane == 4) directory.grant_config->k = 22;
+            FarmingLaneIdentities identities(scan, farm, directory);
+            for (uint64_t file : {1, 4, 7, 0, 6, 11, 9, 2, 1})
+            {
+                auto const expected = farming_identity(keys, farm, directory, file);
+                std::bitset<256> present;
+                require(!identities.candidate(file, present), "empty inventory selected a candidate");
+                present.set(expected.params.get_meta_group());
+                auto const* found = identities.candidate(file, present);
+                require(found, "farm scan skipped a possible matching collection");
+                same_identity(expected, *found);
+            }
+        }
+    }
     auto reject = [](auto operation, char const* message)
     {
         bool rejected = false;
@@ -6935,6 +7214,22 @@ void farming_saved_reads(fs::path const& root)
 void farming_compatibility_format(fs::path const& root)
 {
     using namespace grow_controller_test;
+    // Standalone host planning cannot link the reference codec. Compare
+    // its projected chunk limits with the writer for every group size.
+    for (unsigned members = 1; members <= UINT16_MAX; ++members)
+    {
+        auto const center = gsz_expected_for_g(members);
+        auto const rice = gsz_rice_k_for_g(members);
+        auto const limit = std::ldexp(1.0L, rice) * (63 - rice);
+        FarmingConfig config;
+        for (auto k : pos2gpu::plot_format::sizes)
+        {
+            config.k = k;
+            auto const bytes = farming_detail::member_bytes(config) * members / PlotGroupFile::getChunkCountForK(k);
+            require(farming_detail::shape(config, members) == (std::abs(bytes - center) < limit),
+                "planner's modeled chunk limit differs from the group writer");
+        }
+    }
     {
         FarmingState farm;
         auto& c = farm.config;
@@ -6980,6 +7275,25 @@ void farming_compatibility_format(fs::path const& root)
         try { operation(); } catch (std::runtime_error const&) { rejected = true; }
         require(rejected, message);
     };
+    {
+        auto state = farming_format_fixture(6);
+        auto const original = farming_state_text(state);
+        require(parse_farming_state(original).format() == "pos2-1.0", "legacy farm format changed");
+        state.plot_format = pos2gpu::plot_format::current;
+        auto const tagged = farming_state_text(state);
+        require(tagged != original && farming_state_schema(state) == 14 &&
+            farming_state_text(parse_farming_state(tagged)) == tagged, "new farm did not preserve its plot format");
+        state.plot_format = "example-9";
+        auto const other = farming_state_text(state);
+        reject([&] { (void)parse_farming_state(other); }, "a different plot format was accepted for recovery");
+        auto const inspected = parse_farming_state(other, mib, FarmingStateLoad::metadata_only);
+        require(!inspected.supported_format() && inspected.format() == "example-9" &&
+            farming_state_text(inspected) == other, "inspection changed a farm's plot format");
+        auto malformed = tagged;
+        malformed.insert(malformed.find("pos2-1.0"), "/");
+        reject([&] { (void)parse_farming_state(malformed, mib, FarmingStateLoad::metadata_only); },
+            "malformed format name was accepted during inspection");
+    }
     for (unsigned version : {3u, 4u, 5u, 6u})
     {
         auto state = farming_format_fixture(version);
@@ -7458,6 +7772,9 @@ void farming_reader_scope()
     directory.cohorts.front().config.k = 28;
     require(farming_layout_index_bytes(sparse) == 16400 + 4 * 32,
         "sparse cache forecast lost a retained cohort's original plot size");
+    require(farming_index_total(sparse, [&](size_t lane) { return lane ? 0ull : 1ull; }) == 16400 &&
+            farming_index_total(sparse, [&](size_t lane) { return lane ? 0ull : 3ull; }) == 16400 + 2 * 32,
+        "sparse lookup assessment miscounted a retained prefix or the reserved growth files");
     sparse_text.replace(sparse_text.find(farming_sparse_model_identity), std::strlen(farming_sparse_model_identity),
         farming_state_model(state));
     require(recovered && recovered->reader_calibration == profile.reader_calibration &&
@@ -7678,6 +7995,33 @@ void controller_wakeups()
     }
 }
 
+void selected_output_roots(fs::path const& root, fs::path const& published, group_grow::Identity const& identity)
+{
+    using namespace grow_controller_test;
+    auto const parent = root / "selected-output-roots";
+    auto const peer = parent / "selected", nested = parent / "archive";
+    fs::create_directories(peer);
+    fs::copy_file(published, peer / "plot.gplot");
+    // Include a different spelling of the same directory and an offline
+    // destination. The minimum scan budget leaves no room for a cache.
+    std::array<fs::path, 2> const roots{parent / "offline", parent / "." / peer.filename()};
+    require(!GroupOutputIndex(parent, 4096, {}, roots).size(), "nested selection needed a directory cache");
+    fs::create_directory(nested);
+    fs::copy_file(published, nested / "moved.gplot");
+    fs::create_directory(nested / "other.external");
+    GroupOutputIndex const outputs(parent, mib, {}, roots, file_io::FileUse::group, true);
+    auto const located = outputs.find(identity);
+    require(outputs.indexed_collections().count() == 1 && outputs.indexed_collections()[identity.header.meta_group],
+        "the farm collection filter excluded a renamed group");
+    require(outputs.size() == 1 && located && located->path == nested / "moved.gplot",
+        "nested public discovery lost an unrelated directory or double-counted another destination");
+    require(!outputs.may_have_auxiliary("plot.gplot") && outputs.may_have_auxiliary("archive/moved.gplot"),
+        "nested scratch changed the inspection of sealed outputs at the root");
+    fs::create_directory(parent / "other.external");
+    require(GroupOutputIndex(parent, mib, {}, roots, file_io::FileUse::group, true).may_have_auxiliary("plot.gplot"),
+        "a possible scratch holder next to a sealed output escaped inspection");
+}
+
 void replot_publication_names(fs::path const& root, Members input)
 {
     using namespace grow_controller_test;
@@ -7711,6 +8055,7 @@ void replot_publication_names(fs::path const& root, Members input)
     require(rejected && contents(published) == before, "wrong migration output nonce was accepted or changed");
     auto const identity = GroupOutputIndex::named_identity(published);
     require(identity.has_value(), "migration publication lost its readable group header");
+    selected_output_roots(root, published, *identity);
     fs::copy_file(published, ordinary); rejected = false;
     try { (void)GroupOutputIndex(directory, args.max_ram).find(*identity); }
     catch (std::runtime_error const& error) { rejected = std::string_view(error.what()).find("multiple public groups") != std::string_view::npos; }
@@ -8129,6 +8474,18 @@ void farming_replica_staging(fs::path const& root)
 void farming_preview_handoff(fs::path const& root)
 {
     using namespace grow_controller_test;
+    {
+        FarmingWriterWorkspace single, plain, striped;
+        auto const ordinary = plain.reserve(256, 0);
+        auto const spread = striped.reserve(256, 256);
+        require(single.reserve(1, 1) == mib && ordinary < spread && spread < 256 * mib &&
+            striped.forecast >= 256 * FarmingWriterWorkspace::scratch_bytes(256, true),
+            "writer memory did not reflect the number of possible scratch devices");
+        auto const prior = plain.topology;
+        auto const extra = plain.observe(2 * mib);
+        require(prior + extra == 16 * mib && !plain.observe(2 * mib) && !plain.observe(0),
+            "large storage topologies lost their working space or were charged twice");
+    }
     auto const directory = root / "saved-preview-handoff";
     auto const a = directory / "disk a", b = directory / "disk b", path = directory / "review.plan";
     fs::create_directories(a); fs::create_directory(b);
@@ -8433,6 +8790,16 @@ void farming_preview_handoff(fs::path const& root)
         require(refusal.find("temporary scratch was not authorized") != std::string::npos,
             "expected the saved-job scratch policy refusal, got: " + refusal);
     }
+#ifdef GROW_TEST_WRAP_PWRITE
+    // Independent work has consumed half the original quota. A review of
+    // the unchanged job must reopen with the same space it saw at export.
+    file_io::Space free_space{};
+    require(!file_io::space_path(a.c_str(), &free_space) && free_space.f_frsize,
+        "cannot inspect saved-job allocation unit");
+    auto& sample = group_farm_progress_test::progress_space;
+    auto const blocks = sum(source_options.headroom, options.capacity / 2) / free_space.f_frsize;
+    sample = {a, blocks, blocks};
+#endif
     auto source_run = farming_run(source_options, nullptr, source_job);
     save_farming_review(source_options, source_job, *source_run);
     Arguments source_inspection; source_inspection.command = "fill";
@@ -8440,6 +8807,10 @@ void farming_preview_handoff(fs::path const& root)
     source_inspection.from_plan = source_options.save_plan; source_inspection.max_ram = options.max_ram;
     auto source_review = farming_arguments(source_inspection);
     auto source_checked = farming_run(source_inspection, nullptr, source_review);
+#ifdef GROW_TEST_WRAP_PWRITE
+    require(sample.observations >= 2, "saved-job review missed the simulated capacity change");
+    sample = {};
+#endif
     require(source_checked->feasible() && source_checked->admission,
         "saved-job preview lost its own allocation allowance or frozen assessment");
     auto const source_bytes = contents(source_options.save_plan);
@@ -8536,6 +8907,13 @@ void farming_capacity_extents(fs::path const& root)
         "unpublished capacity intent replaced the previous exact extent");
     auto const pending = load_farming_state(directory / "grow-farm.plan.next", farm.memory_limit);
     require(valid_farming_extent_revision(admitted, pending), "staged capacity intent is not recoverable");
+    auto moved = pending;
+    moved.directories.front().bind_directory((root / "moved-capacity").string(), assignment.directory_identity, true);
+    require(moved.directories.front().checkpoint_directory == assignment.directory && valid_farming_extent_revision(admitted, moved),
+        "legacy relocation lost its original checkpoint root");
+    auto redirected = pending;
+    redirected.directories.front().checkpoint_directory = moved.directories.front().directory;
+    require(!valid_farming_extent_revision(admitted, redirected), "staged capacity intent introduced an unrelated checkpoint root");
     require(!file_io::unlink_file(directory / "grow-farm.plan.next"), "cannot retire test capacity intent");
     farm.seal_extent(0, 0, 7, "capacity", farm.metadata);
     auto sealed = load_farming_state(manifest, farm.memory_limit);
@@ -9114,9 +9492,15 @@ void farming_extent_admission(fs::path const& root)
     partial.state.directories.push_back(absent);
     partial.state.estimate.destinations.push_back(absent.layout);
     partial.state.fixed_extent = true;
+    // This synthetic job bypasses farming_arguments. Supply the same
+    // identity a read-only review restores before scanning for renamed files.
+    partial.state.farmer = "97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb";
+    partial.state.fingerprint = farming_fingerprint(saved_farming_keys(partial.state));
     FarmingJob job; job.saved = partial.state;
     for (auto const& directory : partial.state.directories) job.directories.push_back(directory.directory);
     Arguments preview; preview.plan_only = true; preview.max_ram = 512 * mib;
+    preview.seed = partial.state.seed; preview.farmer = partial.state.farmer; preview.pool_ph = partial.state.pool;
+    preview.k = partial.state.config.k; preview.strength = partial.state.config.strength;
     auto available = farming_run(preview, nullptr, job);
     require(available->available[0] && available->available[1] && !available->available[2],
         "partial topology compared renumbered resource IDs instead of available resource relationships");
@@ -9412,6 +9796,47 @@ void farming_update_protocol(fs::path const& root, FarmingState state, uint64_t 
             stream_state::atomic_save(farming_metadata_path(file_io::native_path(directory.directory), "grow-farm.plan", false), body);
     };
     save();
+    {
+        auto const left = farming_metadata_path(first, "grow-farm.plan", false);
+        auto const right = farming_metadata_path(second, "grow-farm.plan", false);
+        auto const body = farming_state_text(state);
+        auto const checksum = stream_state::digest(body);
+        auto const left_stamp = stream_state::stamp(left), right_stamp = stream_state::stamp(right);
+        FarmingStateReader replicas;
+        require(replicas.read(left, memory, left_stamp).body == body && replicas.read(right, memory, right_stamp).stamp == right_stamp,
+            "identical farming plans lost their individual stamps");
+        FarmingUpdateMailbox::Poll poll(state);
+        auto observe = [&] {
+            FarmingUpdateMailbox current(state, false, &poll, memory);
+            require(current.complete() && !current.locked(), "plan polling lost a member or became a writer");
+        };
+        observe();
+        observe();
+        auto reject = [&](std::string const& record, std::string_view reason)
+        {
+            stream_state::atomic_save(right, record);
+            auto rejects = [&](auto read)
+            {
+                bool rejected = false;
+                try { read(); }
+                catch (std::runtime_error const& error) { rejected = std::string_view(error.what()).find(reason) != std::string_view::npos; }
+                require(rejected, "a different farming replica escaped validation");
+            };
+            rejects(observe);
+            for (bool writer : {false, true})
+                rejects([&] { FarmingUpdateMailbox mailbox(state, false, writer, memory); });
+        };
+        auto damaged = body;
+        damaged.front() ^= 1;
+        reject(damaged + checksum + '\n', "checksum mismatch");
+        reject(body + stream_state::digest(damaged) + '\n', "checksum mismatch");
+        auto foreign = state;
+        foreign.job_id.front() = foreign.job_id.front() == 'a' ? 'b' : 'a';
+        auto const other = farming_state_text(foreign);
+        reject(other + stream_state::digest(other) + '\n', "belongs to another job");
+        save();
+        observe();
+    }
     auto propose = [&](uint64_t capacity, uint64_t headroom)
     {
         auto update = farming_update_snapshot(state); update.capacity = capacity; update.headroom = headroom;
@@ -9679,7 +10104,7 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
     require(partial->available == std::vector<uint8_t>{1, 0} && partial->directory_path(0) == current &&
         partial->state.directories.front().directory == first.string() && partial->state.revision == state.revision &&
         partial->feasible(), "available native rebound root could not independently recover its saved grant");
-    auto rebound_cfg = cfg; rebound_cfg.path_bindings = partial->construction_bindings(0);
+    auto rebound_cfg = cfg; rebound_cfg.path_bindings = partial->construction_bindings();
     auto const moved = group_path(current, 0);
     { Construction output(moved.string(), rebound_cfg, true, requested, "external"); output.confirm_identity(); output.finish(); }
     auto const reference = root / "native-rebind-reference.gplot";
@@ -9716,6 +10141,16 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
         "internal continuation adopted a foreign locator or forgot its unavailable checked alias");
     auto healthy = farming_run(continuation, &keys, rebound_job);
     require(healthy->available == std::vector<uint8_t>{0, 1} && healthy->feasible(), "foreign former locator blocked the healthy peer's grant");
+    auto monitor = continuation;
+    monitor.harvester_logs = {{current, "first.log"}, {second, "second.log"}};
+    auto const readers = farming_reader_destinations(monitor, rebound_job);
+    std::array<StorageDevice, 2> disks;
+    disks[0].filesystem = "first"; disks[1].filesystem = "second";
+    healthy->select_available();
+    auto routes = farming_reader_scopes(readers, *healthy, {{second, 1}}, disks, monitor);
+    require(routes.size() == 2 && routes[0].devices.empty() && routes[1].devices.size() == 1 &&
+        routes[1].devices.front().filesystem == "second" && monitor.harvester_logs.size() == 1 &&
+        monitor.harvester_logs.front().first == second, "an offline reader took over its healthy peer's I/O");
     healthy.reset();
     auto const foreign_alias_root = root / "native-rebind-foreign-alias"; fs::rename(current, foreign_alias_root);
     auto absent = farming_reload_arguments(continuation, state, prior_paths); auto absent_run = farming_run(continuation, &keys, absent);
@@ -9775,6 +10210,12 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
         "internal resume changed the retained discovery scopes");
     auto live_job = farming_reload_arguments(live_resume, state, all_returned);
     auto live_run = farming_run(live_resume, &keys, live_job);
+    routes = farming_reader_scopes(readers, *live_run, {{returned_second, 1}, {returned_first, 0}}, disks, monitor);
+    require(routes.size() == 2 && routes[0].devices.size() == 1 && routes[1].devices.size() == 1 &&
+        routes[0].devices.front().filesystem == "first" && routes[1].devices.front().filesystem == "second" &&
+        monitor.harvester_logs.size() == 2 && monitor.harvester_logs[0].first == returned_first &&
+        monitor.harvester_logs[1].first == returned_second,
+        "reader pressure or dashboard labels stayed on the old mount points after rediscovery");
     require(live_run->available == std::vector<uint8_t>{1, 1} && live_job.directories == all_returned &&
         live_job.digest == digest && farming_state_text(*live_job.saved) == text &&
         contents(farming_metadata_path(returned_first, "grow-farm.plan", false)) == first_plan &&
@@ -9818,7 +10259,7 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
     live_run.reset();
     auto const copied = root / "native-rebind-copy"; fs::create_directory(copied);
     FarmingJob copy; copy.saved = state; for (auto const& directory : state.directories) copy.directories.push_back(file_io::native_path(directory.directory));
-    std::array<fs::path, 1> candidates{copied}; rebind_farming_directories(copy, candidates);
+    std::array<fs::path, 1> candidates{copied}; rebind_farming_directories(copy, candidates, {});
     require(copy.rebound.empty(), "another directory acquired a saved native identity without explicit relocation");
 }
 
@@ -10021,6 +10462,12 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
     auto progress = after; ++progress.revision; ++progress.directories.front().sealed_files;
     require(!valid_farming_policy_revision(after, progress) && valid_farming_extent_revision(after, progress),
         "ordinary cohort progress was mistaken for authority to revise policy");
+    auto moved = after;
+    moved.directories.front().bind_directory(added.string(), d.directory_identity, true);
+    require(moved.directories.front().checkpoint_directory == d.directory && valid_farming_policy_revision(before, moved),
+        "policy relocation lost its original checkpoint root");
+    progress.directories.front().directory = added.string();
+    require(!valid_farming_extent_revision(moved, progress), "ordinary progress dropped a relocated checkpoint root");
     auto insufficient = after; insufficient.config.max_eligible_families_per_resource = 1;
     require(!farming_assess_state(insufficient, {d.extents}, args.max_ram).feasible,
         "independently feasible cohorts bypassed the joint eligible-group budget");
@@ -10047,6 +10494,12 @@ void farming_evolution(fs::path const& root, Members input, Config cfg)
         contents(prefix_paths[1]) == second_bytes, "read-only policy review changed durable work");
 
     proposed.destinations = {added};
+    {
+        auto expansion = inspect(proposed);
+        require(valid_farming_policy_revision(before, expansion->state), "new destination broke policy lineage");
+        expansion->state.directories.back().checkpoint_directory = d.directory;
+        require(!valid_farming_policy_revision(before, expansion->state), "new destination inherited another member's checkpoint root");
+    }
     auto pending_job = farming_arguments(proposed);
     auto const id = queue_farming_update(proposed, pending_job);
     {

@@ -45,11 +45,13 @@ function(xchplot2_check_adaptivecpp_dependencies llvm_root llvm_version)
         endif()
     endforeach()
 
+    set(requested_level_zero "${WITH_LEVEL_ZERO_BACKEND}")
     if(NOT DEFINED WITH_LEVEL_ZERO_BACKEND)
-        # A loader may come from unrelated software. It is not a request to
-        # build Intel support or to install another GPU's development stack.
+        # A loader may come from unrelated software. Require Level Zero
+        # automatically only for an Intel-only host building for itself.
         if(ACPP_TARGETS MATCHES "(^|;)generic(:|;|$)" AND
-           (level_zero_available OR (X2_HAVE_INTEL AND NOT X2_HAVE_NVIDIA AND NOT X2_HAVE_AMD)))
+           (level_zero_available OR (X2_HAVE_INTEL AND NOT X2_HAVE_NVIDIA AND NOT X2_HAVE_AMD
+                                     AND NOT (_x2_cross_cuda AND XCHPLOT2_BUILD_CUDA))))
             set(WITH_LEVEL_ZERO_BACKEND ON)
         else()
             set(WITH_LEVEL_ZERO_BACKEND OFF)
@@ -64,11 +66,27 @@ function(xchplot2_check_adaptivecpp_dependencies llvm_root llvm_version)
     set(WITH_LEVEL_ZERO_BACKEND "${WITH_LEVEL_ZERO_BACKEND}" PARENT_SCOPE)
     if(missing)
         list(JOIN missing "\n  - " description)
+        set(setup "Install the native build dependencies with:\n  bash \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../scripts/install-deps.sh\"")
+        if(XCHPLOT2_BUILD_CUDA)
+            if(requested_level_zero)
+                string(APPEND setup " --gpu nvidia --level-zero on")
+            elseif(NOT X2_HAVE_NVIDIA)
+                string(APPEND setup " --gpu nvidia")
+            endif()
+        elseif(ACPP_TARGETS MATCHES "(^|;)hip:")
+            string(APPEND setup " --gpu amd")
+            if(requested_level_zero)
+                string(APPEND setup " --level-zero on")
+            endif()
+        elseif(ACPP_TARGETS AND requested_level_zero)
+            string(APPEND setup " --gpu intel")
+        elseif(ACPP_TARGETS AND (ACPP_TARGETS STREQUAL "omp" OR NOT (X2_HAVE_NVIDIA OR X2_HAVE_AMD OR X2_HAVE_INTEL)))
+            set(setup "See Manual dependencies in ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../INSTALL.md.")
+        endif()
         message(FATAL_ERROR
             "xchplot2: build prerequisites missing:\n  - ${description}\n"
             "Compiler diagnostics: ${probe}/*.log\n"
-            "Install the native build dependencies with:\n"
-            "  bash \"${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../scripts/install-deps.sh\"\n"
+            "${setup}\n"
             "Then repeat the original Cargo or CMake command.")
     endif()
 endfunction()

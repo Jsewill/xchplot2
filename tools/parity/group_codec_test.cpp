@@ -51,6 +51,20 @@ std::array<uint8_t, 32> framed_digest(Members members)
 
 void codec_windows()
 {
+    Config compact;
+    compact.window_bytes = 1ull << 20;
+    compact.codec_bytes = 64ull << 20;
+    compact.workers = 8;
+    auto const one = Engine::memory_bytes(28, compact, 1, 0, 1);
+    auto previous = one;
+    for (uint16_t members = 2; members <= 128; ++members)
+    {
+        auto const bytes = Engine::memory_bytes(28, compact, members, 0, members);
+        require(bytes >= previous, "a larger compact batch lowered its admission bound");
+        previous = bytes;
+    }
+    require(previous - one < (8ull << 20), "compact batch reserved regions for unreachable tasks");
+
     uint64_t const base = ChunkCodec::estimate_base();
     uint64_t const work = ChunkCodec::estimate_work(28, 1500, 0);
     uint64_t const budget = 4 * (base + 3 * (work - base));
@@ -406,10 +420,14 @@ void summaries()
         sizes[1] = expected + magnitude + 1; rejects([&] { (void)sizing.bytes(sizes); });
         sizes[1] = UINT64_MAX; rejects([&] { (void)sizing.bytes(sizes); });
         check_gsz_size(expected + magnitude, members);
+        require(sizing.covers(expected, expected + magnitude) && !sizing.covers(expected, expected + magnitude + 1),
+            "upper index bound differs from exact sizing");
         rejects([&] { check_gsz_size(expected + magnitude + 1, members); });
         if (expected > magnitude + 1)
         {
             check_gsz_size(expected - magnitude, members);
+            require(sizing.covers(expected - magnitude, expected) && !sizing.covers(expected - magnitude - 1, expected),
+                "lower index bound differs from exact sizing");
             rejects([&] { check_gsz_size(expected - magnitude - 1, members); });
         }
     }
@@ -1282,6 +1300,17 @@ void adaptive_overlap()
     identity.header.magic = PlotGroupFile::MAGIC;
     identity.header.k = k;
     identity.header.strength = 2;
+    {
+        // Each of two lanes fits four full chunks. A ninth chunk fits
+        // the aggregate budget, but would overflow the first lane.
+        auto rounds = config;
+        auto const base = ChunkCodec::estimate_base();
+        rounds.codec_bytes = 2 * (2 * base + 9 * (work - base));
+        Engine engine(name + "/rounds.gplot", rounds, false, identity);
+        engine.confirm_identity();
+        require(engine.append(first).accepted && engine.stats().overlap_windows == chunks / 8 - 1,
+                "codec dropped complete worker rounds at an uneven budget boundary");
+    }
     for (bool overlap : {true, false})
     {
         config.io_overlap = overlap;

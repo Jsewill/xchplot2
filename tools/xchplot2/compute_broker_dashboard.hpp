@@ -1,11 +1,42 @@
 #pragma once
 #include "host/ComputePool.hpp"
+#include "host/ComputeWorker.hpp"
 #include "host/GroupDashboard.hpp"
 #include <deque>
 #include <set>
 
 namespace pos2gpu
 {
+// A broker can serve owners running different releases. Compare with
+// this plotting client, without changing admission for other owners.
+inline bool matches_generation(std::string_view identity)
+{
+    static auto const local = group_grow::worker_compatibility();
+    return identity == local;
+}
+
+inline bool matches_codec(std::string_view identity)
+{
+    static auto const local = group_grow::worker_compatibility(group_grow::pool::Kind::Pack);
+    return identity == local;
+}
+
+inline std::string_view worker_compatibility_notice(group_grow::pool::BrokerWorkerStatus const& worker)
+{
+    namespace pool = group_grow::pool;
+    auto const generates = worker.capabilities & (pool::capability(pool::Kind::GenerateCpu) | pool::capability(pool::Kind::GenerateGpu));
+    auto const encodes = worker.capabilities & pool::capability(pool::Kind::Pack);
+    if (generates && !matches_generation(worker.compatibility))
+    {
+        if (encodes && matches_codec(worker.codec_compatibility))
+            return "Encoding only for this computer. Use matching builds to generate members.";
+        return "Plot or task formats differ. Use matching builds to work with this computer.";
+    }
+    if (encodes && !matches_codec(worker.codec_compatibility))
+        return "Different codec. Use matching builds to encode chunks for this computer.";
+    return {};
+}
+
 struct BrokerSnapshot
 {
     group_grow::pool::Endpoint endpoint;
@@ -43,7 +74,7 @@ struct BrokerDashboard
     std::deque<Performance> recent;
     std::string epoch;
 
-    void draw(group_grow::DashboardTerminal& terminal, Frame frame, BrokerSnapshot const& sample)
+    Frame render(Frame frame, BrokerSnapshot const& sample)
     {
         namespace pool = group_grow::pool;
         auto const& status = sample.summary;
@@ -97,9 +128,13 @@ struct BrokerDashboard
         deliveries[1] = {"Codec chunks", reports ? std::to_string(reports->chunks) : "Unreported"};
         deliveries[2] = {"Result payload", reports ? group_grow::dashboard_bytes(reports->output_bytes) : "Unreported"};
         deliveries[3] = {"Totals since", reports ? "Broker start" : "Unreported"};
+        auto const setup = frame.job_pools.empty() ? "Ask the pool operator for a private invitation or worker TLS credentials." :
+            status.pairing == false || status.pairing_policy == "invite" ? "New workers need a private invitation. Press a for setup." :
+            "Press a for the command to join this broker.";
         if (!status.workers)
-            frame.add(Frame::overview, "Add a worker", "Run xchplot2 compute join --tui on the machine you want to lend.",
-                Frame::Section::waiting);
+        {
+            if (!frame.job_pools.empty()) frame.add(Frame::overview, "Add a worker", setup, Frame::Section::waiting);
+        }
         else if (status.queued && capacity && capacity->held == status.workers)
             frame.add(Frame::overview, "Work on hold", "All workers are on hold. Open 2 Workers to check their status.",
                 Frame::Section::waiting);
@@ -111,6 +146,10 @@ struct BrokerDashboard
         if (capacity) frame.add(Frame::overview, "Open slots", std::to_string(capacity->open_slots) +
             (capacity->open_slots == 1 ? " free slot" : " free slots") + " on workers accepting tasks. Task requirements still apply.");
         frame.add(Frame::overview, "Broker", pool::endpoint_text(sample.endpoint) + "   " + status.host);
+        // The read-only observer has already bounded each roster by --limit.
+        // Leave room for a notice ahead of partial results.
+        if (!sample.workers_complete)
+            frame.add(Frame::workers, "Partial worker list", "The roster changed or exceeded --limit. Increase --limit to inspect more rows.");
         std::set<std::string> listed;
         for (auto const& worker : sample.workers)
         {
@@ -118,13 +157,17 @@ struct BrokerDashboard
             auto const address = pool::endpoint_text(worker.endpoint);
             std::string detail = worker.admission == pool::WorkerAdmission::Accepting ?
                 (worker.reserved.slots < worker.capacity.slots ? "Ready" : "Slots occupied") : pool::admission_name(worker.admission);
+            if (auto const notice = worker_compatibility_notice(worker); !notice.empty())
+                detail.append("   ").append(notice);
             detail += "   " + std::to_string(worker.reserved.slots) + "/" + std::to_string(worker.capacity.slots) +
                 " slots reserved   " + address + "   " + worker.identity.substr(0, 12);
             if (!worker.gpu_recovery.empty()) detail += "   GPU recovering: " + worker.gpu_recovery;
-            frame.add(Frame::workers, worker.hardware.host.empty() ? address : worker.hardware.host, std::move(detail));
+            frame.add(Frame::workers, worker.hardware.host.empty() ? address : worker.hardware.host, std::move(detail),
+                Frame::Section::general, sample.workers.size() + 1);
         }
-        if (!sample.workers_complete) frame.add(Frame::workers, "Partial worker list", "The roster changed or exceeded --limit. Increase --limit to inspect more rows.");
-        else if (!status.workers) frame.add(Frame::workers, "No workers registered", "Run xchplot2 compute join --tui on the machine you want to lend.");
+        if (sample.workers_complete && !status.workers) frame.add(Frame::workers, "No workers registered", setup);
+        if (!sample.jobs_complete)
+            frame.add(Frame::stages, "Partial task list", "The task table changed or exceeded --limit. The queue totals cover the whole broker.");
         std::set<uint64_t> tasks;
         for (auto const& job : sample.jobs)
         {
@@ -133,21 +176,21 @@ struct BrokerDashboard
             std::string detail;
             if (job.waiting != pool::WaitReason::None)
             {
-                std::string reason = pool::wait_reason_name(job.waiting);
-                std::replace(reason.begin(), reason.end(), '_', ' ');
-                detail = "Waiting: " + reason + "   ";
+                detail = std::string(job.waiting == pool::WaitReason::NoWorkers ? setup : pool::wait_reason_detail(job.waiting)) + "   ";
             }
             if (!job.worker_identity.empty()) detail += "Worker " + job.worker_identity.substr(0, 12) + "   ";
             detail += job.kind == pool::Kind::Pack ? "Codec" : "Generate k" + std::to_string(job.k) + "   " +
                 std::to_string(job.work_units) + (job.work_units == 1 ? " member" : " members");
             detail += "   Owner " + job.owner_id;
-            frame.add(Frame::stages, std::move(label), std::move(detail));
+            frame.add(Frame::stages, std::move(label), std::move(detail), Frame::Section::general, sample.jobs.size() + 1);
         }
-        if (!sample.jobs_complete) frame.add(Frame::stages, "Partial task list", "The task table changed or exceeded --limit. The queue totals cover the whole broker.");
-        else if (tasks.empty() && (status.queued || status.granted || status.running || status.cancelled))
-            frame.add(Frame::stages, "Task list changed", "The tasks listed in the queue summary have since left the active table.");
-        else if (tasks.empty()) frame.add(Frame::stages, "No active tasks", "This broker has no listed pending or executing tasks.");
-        terminal.observe(std::move(frame));
+        if (sample.jobs_complete && tasks.empty())
+        {
+            if (status.queued || status.granted || status.running || status.cancelled)
+                frame.add(Frame::stages, "Task list changed", "The tasks listed in the queue summary have since left the active table.");
+            else frame.add(Frame::stages, "No active tasks", "This broker has no listed pending or executing tasks.");
+        }
+        return frame;
     }
 };
 } // namespace pos2gpu

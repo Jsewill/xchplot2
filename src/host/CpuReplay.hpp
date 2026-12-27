@@ -87,7 +87,7 @@ public:
         : layout_(layout), hashes_(hashes),
           incoming_(std::make_unique<Table<Incoming>>(layout, layout.bound, layout.buckets, Layout::regions)),
           rows_(layout, layout.bound, layout.buckets, Layout::regions),
-          ends_(layout.buckets), right_(layout, layout.buckets, Layout::regions)
+          ends_(layout.buckets), right_(layout, layout.buckets, 2 * Layout::regions)
     {
         if (layout.buckets != region_bins * Layout::regions || layout.block > UINT8_MAX)
             throw std::logic_error("unexpected CPU replay layout");
@@ -198,7 +198,13 @@ public:
         });
     }
 
-    void clear_right(RowPool& pool) { right_.reset(pool); }
+    // When several keys share a rebuilt region, its first half is dead
+    // before the second half is probed. Reuse those slabs for T2 output.
+    void retire_right(RowPool& pool, unsigned region, unsigned key, unsigned keys)
+    {
+        if ((key + 1) * 4 % keys == 0) right_.reset(pool);
+        else if ((key + 1) * 8 % keys == 0) right_.release(pool, 2 * region, 2 * region + 1);
+    }
     template<class F>
     void visit(unsigned bin, F&& f) const { right_.visit(bin, f); }
 };
@@ -209,12 +215,20 @@ class SelectedTable : public DenseSecondTable {
     // The last section needs only 56 metadata bits and 28 X bits. Use
     // the same nine-byte packing as a T1 row with X in the slot field.
     // Its upper 12 bits select the bin, saving two bytes per row.
-    Table<PackedMatch<First>> left_;
+    using Compact = PackedMatch<First>;
+    using Indexed = DenseSecondTable::Block;
+    static constexpr unsigned sections = plot_format::sections;
+    static constexpr unsigned regions_per_section = Layout::regions / sections;
+    static_assert(Layout::regions % sections == 0);
+    Table<Compact> left_;
+    uint32_t bound_, section_shift_, section_bins_;
     unsigned right_ = 0, last_ = 0;
 public:
     SelectedTable(Layout const& layout, ProofCore& proof, MatchRange steps)
-        : DenseSecondTable(layout, (steps.end - steps.first) * (layout.storage_bins / 4)),
-          left_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions)
+        : DenseSecondTable(layout, (steps.end - steps.first) * (layout.storage_bins / sections)),
+          left_(layout.pending_layout(), layout.bound, layout.storage_bins, Layout::regions),
+          bound_(layout.bound), section_shift_(layout.k - plot_format::section_bits),
+          section_bins_(layout.storage_bins / sections)
     {
         unsigned section = 0;
         for (unsigned i = 0; i < steps.end; ++i) {
@@ -228,32 +242,72 @@ public:
 
     void append(RowPool& pool, unsigned lane, Second row)
     {
-        const auto section = row.info >> 26;
+        const auto section = row.info >> section_shift_;
         if (section == last_)
             left_.append(pool, lane, row.xbits >> 16, PackedMatch<First>::pack({row.xbits, row.lo, row.hi}));
         else if (right_ & (1u << section)) DenseSecondTable::append(pool, lane, row);
     }
 
-    // Only after T1 has gone is there room for the ordinary left blocks.
-    // No right probe visits these bins, so the order within the section
-    // and the discarded match slots do not affect the result.
-    void restore_left(RowPool& pool, Work& work)
-    {
-        left_.size();
-        for (unsigned region = 0; region < Layout::regions; ++region) {
-            work.parallel(256, [&](unsigned lane, size_t i) {
-                work.poll();
-                const auto bin = region * 256 + unsigned(i);
-                left_.visit(bin, [&](auto values) {
-                    for (auto const& packed : values) {
-                        const auto row = packed.unpack(packed.match_value(bin << 16));
-                        append_left(pool, lane, {(last_ << 26) | ((bin / 4) << 16), row.lo, row.hi, row.info});
-                    }
-                });
+    // Probe the left-only section in place. The bin supplies its X
+    // prefix. Repacking the entire section as indexed rows would cost
+    // two extra bytes per row and another full read and write each pass.
+    class Block {
+        union {
+            Indexed::pointer indexed_;
+            Compact const* compact_;
+        };
+        uint32_t count_, prefix_;
+    public:
+        explicit Block(Indexed rows)
+            : indexed_(rows.data()), count_(uint32_t(rows.size())), prefix_(UINT32_MAX) {}
+        Block(std::span<const Compact> rows, unsigned bin)
+            : compact_(rows.data()), count_(uint32_t(rows.size())), prefix_(bin << 16) {}
+
+        template<class F>
+        void visit(F&& probe) const
+        {
+            if (prefix_ == UINT32_MAX) {
+                probe(Indexed(indexed_, count_), DenseSecondTable::decode);
+                return;
+            }
+            probe(std::span<const Compact>(compact_, count_), [&](Compact const& packed) {
+                const auto row = packed.unpack(packed.match_value(prefix_));
+                return Second{0, row.lo, row.hi, row.info};
             });
-            left_.release(pool, region, region + 1);
         }
-        size();
+    };
+    static_assert(sizeof(Block) <= 16);
+
+    uint32_t size() const
+    {
+        const auto count = uint64_t(DenseSecondTable::size()) + left_.size();
+        if (count > bound_) throw std::length_error("CPU table exceeds admitted row count");
+        return uint32_t(count);
+    }
+
+    bool compact_left(unsigned section) const { return section == last_; }
+
+    template<class F>
+    void blocks(unsigned bin, F&& f) const
+    {
+        // All 4096 X bins belong to one logical section. Group them in
+        // fours to follow the same retirement boundaries as indexed bins.
+        if (!compact_left(bin / section_bins_)) {
+            DenseSecondTable::blocks(bin, [&](auto rows) { f(Block(rows)); });
+            return;
+        }
+        const auto first = (bin % section_bins_) * sections;
+        for (auto i = first; i < first + sections; ++i)
+            left_.visit(i, [&](auto rows) { f(Block(rows, i)); });
+    }
+
+    void release(RowPool& pool, unsigned first, unsigned end)
+    {
+        DenseSecondTable::release(pool, first, end);
+        const auto offset = last_ * regions_per_section;
+        const auto begin = std::max(first, offset), limit = std::min(end, offset + regions_per_section);
+        if (begin < limit)
+            left_.release(pool, (begin - offset) * sections, (limit - offset) * sections);
     }
 };
 
@@ -326,13 +380,11 @@ FragmentBuckets generate(Layout& layout, PlotProofParams const& params, Work& wo
     const MatchRange passes[] = {{0, 2}, {2, plan.passes == 2 ? 4u : 3u}, {3, 4}};
     std::vector<SortedRun> saved(plan.passes - 1);
     uint64_t retained = 0;
-    std::unique_ptr<Fragments> rows;
+    auto rows = std::make_unique<Fragments>(layout);
+    RowPool pool(layout, plan.table_bytes / layout.slab_bytes);
     for (unsigned pass = 0; pass < plan.passes; ++pass) {
         const auto steps = passes[pass];
-        if (retained >= plan.table_bytes) throw std::length_error("saved CPU fragments exceed the table budget");
-        rows = std::make_unique<Fragments>(layout);
         {
-            RowPool pool(layout, (plan.table_bytes - retained) / layout.slab_bytes);
             auto first = std::make_unique<FirstTable<Width>>(layout, hashes);
             {
                 InitialTable<Width> xs(layout, hashes);
@@ -343,18 +395,25 @@ FragmentBuckets generate(Layout& layout, PlotProofParams const& params, Work& wo
             auto finish = [&](auto&& second, MatchRange range) {
                 match<2>(layout, params, hashes, proof, work, pool, *first, second);
                 first.reset();
-                if constexpr (requires { second.restore_left(pool, work); }) second.restore_left(pool, work);
                 match<3>(layout, params, hashes, proof, work, pool, second, *rows, range);
             };
             if (plan.passes == 1) finish(DenseSecondTable(layout), {});
             else finish(SelectedTable(layout, proof, steps), steps);
             if (pass + 1 == plan.passes) break;
         }
-        // Drop unused matching slabs before allocating the sorted run.
-        const auto source = uint64_t(layout.slabs(rows->size(), layout.buckets, 6, layout.fragment_regions()))
-            * layout.slab_bytes;
-        const auto available = plan.table_bytes - std::min(plan.table_bytes, retained + source);
-        retained += save_fragments(layout, work, *rows, available, saved[pass]);
+        // Retain idle pages for the next pass, leaving room for the sorted
+        // run. Each region rounds up once. Each wide delta consumes at
+        // least UINT32_MAX of the disjoint bins' combined value range.
+        auto const wide = (uint64_t{1} << (2 * layout.k)) / UINT32_MAX;
+        auto const bound = uint64_t(layout.buckets) * sizeof(SortedBin) + uint64_t(rows->size()) * sizeof(uint32_t)
+            + uint64_t(layout.fragment_regions()) * layout.slab_bytes + wide * sizeof(uint64_t);
+        auto const budget = plan.table_bytes - retained;
+        auto const allowance = std::min(bound, pool.available() + budget % layout.slab_bytes);
+        pool.set_limit((budget - allowance) / layout.slab_bytes);
+        retained += save_fragments(layout, work, *rows, allowance, saved[pass]);
+        rows->reset(pool);
+        if (retained >= plan.table_bytes) throw std::length_error("saved CPU fragments exceed the table budget");
+        pool.set_limit((plan.table_bytes - retained) / layout.slab_bytes);
     }
     // Retain only the last pass in slabs. Earlier sorted runs are merged
     // directly into the writer's windows, without rebuilding a full table.
@@ -377,9 +436,10 @@ inline FragmentBuckets generate_buckets(PlotProofParams const& params, unsigned 
     work.poll();
     auto const start = std::chrono::steady_clock::now();
     auto rows = with_hash_width([&]<unsigned Width> { return generate<Width>(layout, params, work, plan); });
+    rows.generation_lanes = work.lanes();
     if (plot_runtime_options().phase_timing)
         std::fprintf(stderr, "[cpu-tables] k=28 strength=%u lanes=%u affinity=inherited table_pages=system tables=replay passes=%u generation_ms=%.3f\n",
-            unsigned(params.get_strength()), layout.lanes, plan.passes,
+            unsigned(params.get_strength()), work.lanes(), plan.passes,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     return rows;
 }

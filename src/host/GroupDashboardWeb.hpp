@@ -3,13 +3,16 @@
 #pragma once
 #include "host/GroupDashboard.hpp"
 #include "host/GroupFile.hpp"
+#include "host/GroupNativeIdentity.hpp"
 #include "host/Random.hpp"
 #include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
+#include <vector>
 
 namespace group_grow
 {
@@ -17,7 +20,6 @@ class DashboardWeb
 {
     using Frame = DashboardFrame;
     std::filesystem::path directory_, page_, pending_;
-    std::chrono::steady_clock::time_point updated_{};
     file_io::Stat root_{}, written_{};
     bool published_ = false;
 
@@ -29,9 +31,26 @@ class DashboardWeb
             if (c == '&') escaped += "&amp;";
             else if (c == '<') escaped += "&lt;";
             else if (c == '>') escaped += "&gt;";
+            else if (c == '"') escaped += "&quot;";
             else escaped += c < 32 || c == 127 ? ' ' : char(c);
         }
         return escaped;
+    }
+    // A returning drive can occupy an offline member's old path. Give
+    // the mounted drive the path fragment even when warnings move first.
+    static std::vector<std::string> drive_ids(Frame const& frame)
+    {
+        std::vector<std::string> ids(frame.ledger.size());
+        std::map<std::string_view, size_t> seen;
+        for (bool offline : {false, true}) for (size_t i = 0; i < frame.ledger.size(); ++i)
+        {
+            auto const& drive = frame.ledger[i];
+            if ((drive.state == "unavailable" || drive.state == "offline") != offline) continue;
+            auto const& path = drive.path;
+            ids[i] = "drive-" + file_io::identity_hex({reinterpret_cast<uint8_t const*>(path.data()), path.size()});
+            if (auto count = ++seen[path]; count > 1) ids[i] += "-" + std::to_string(count);
+        }
+        return ids;
     }
     static bool same(std::filesystem::path const& path, file_io::Stat const& saved)
     {
@@ -81,30 +100,35 @@ class DashboardWeb
     }
     static void lookups(std::ostream& out, Frame const& frame)
     {
-        if (frame.farm_observations.empty()) return;
-        out << "<section id=\"lookups\"><h2>Harvester lookups</h2><p>"
+        if (frame.farm_observations.empty() && !frame.omitted_farm_observations) return;
+        out << "<section id=\"lookups\"><h2>Harvester lookups</h2>";
+        if (auto const count = frame.omitted_farm_observations)
+            out << "<p class=\"warning\">" << count << (count == 1 ? " source" : " sources") << " outside the lookup table.</p>";
+        if (frame.farm_observations.empty()) { out << "</section>"; return; }
+        out << "<p>"
             << text(dashboard_farm_summary(frame.farm_observations)) << "</p>"
             << "<small>Last 30 seconds · p95 is the time 95% of lookups finished within. A dash means unknown.</small>"
-            << "<div class=\"scroll\"><table><thead><tr><th>Source</th><th>Status</th><th>Completed</th>"
+            << "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Harvester lookups\">"
+               "<table><thead><tr><th>Source</th><th>Status</th><th>Completed</th>"
                "<th>p95</th><th>Longest</th><th>Late</th></tr></thead><tbody>";
-        for (bool attention : {true, false}) for (auto const& source : frame.farm_observations)
+        for (auto priority : Frame::FarmObservation::priorities) for (auto const& source : frame.farm_observations)
         {
             auto const& w = source.window;
-            if (dashboard_farm_attention(w) != attention) continue;
-            out << (attention ? "<tr class=\"warning\">" : "<tr>") << "<th scope=\"row\">" << text(source.source)
+            if (source.priority() != priority) continue;
+            out << (priority == Frame::FarmObservation::normal ? "<tr>" : "<tr class=\"warning\">") << "<th scope=\"row\">" << text(source.source)
                 << "<small>" << text(source.scope) << "</small></th><td>" << text(dashboard_farm_status(w));
+            if (w.filtered_plots) out << "<small>" << dashboard_plot_count(w.filtered_plots) << " passed the filter</small>";
             if (w.forecast_plots) out << "<small>" << text(dashboard_filter_forecast(w)) << "</small>";
-            out << "</td><td>" << (w.completions || w.log_observed ? std::to_string(w.completions) : "-")
+            out << "</td><td>" << (dashboard_farm_count_known(w) ? std::to_string(w.completions) : "-")
                 << "</td><td>" << (w.completions ? text(dashboard_farm_time(w.p95_ns)) : "-")
                 << "</td><td>" << (w.completions ? text(dashboard_farm_time(w.max_ns)) : "-")
                 << "</td><td>" << text(dashboard_farm_late(w)) << "</td></tr>";
         }
-        out << "</tbody></table></div>";
-        if (frame.omitted_farm_observations)
-            out << "<small>" << frame.omitted_farm_observations << " more sources outside this snapshot.</small>";
-        out << "</section>";
+        out << "</tbody></table></div></section>";
     }
   public:
+    static constexpr auto refresh_interval = std::chrono::seconds(4);
+
     static std::string render(Frame const& frame)
     {
         std::ostringstream out;
@@ -121,21 +145,18 @@ nav{display:flex;flex-wrap:wrap;gap:.4rem 1rem;margin-bottom:1rem}a{color:#83e4d
 nav.drives{gap:.35rem;margin-top:.75rem}.drives a{background:#101922;border-radius:.35rem;padding:.5rem;font-variant-numeric:tabular-nums}
 tr:target{outline:2px solid #5ed9bf;outline-offset:-2px}
 section:target{border-color:#5ed9bf}figure{margin:1rem 0 0}svg{width:100%;height:auto;display:block;background:#101922;stroke:#5ed9bf}
-.scroll{overflow:auto}table small{display:block}th:not(:first-child),td:not(:nth-child(2)){white-space:nowrap}
+.scroll{overflow:auto}table small{display:block}th[scope=row]{min-width:9rem}td:nth-child(2){min-width:7rem}
+th:not(:first-child),td:not(:nth-child(2)){white-space:nowrap}
 strong{font-size:1.3rem;display:block}dt{font-weight:600;margin-top:.7rem}dd{margin:0}
 table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:.5rem;border-bottom:1px solid #304555}
 th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9bf}
 </style><body><header><small>xchplot2 &nbsp; / &nbsp; Read-only · Refreshes every 5 seconds)";
-        auto const when = std::time(nullptr);
-        std::tm local{};
-#ifdef _WIN32
-        if (!localtime_s(&local, &when))
-#else
-        if (localtime_r(&when, &local))
-#endif
-            out << " · Page updated " << std::put_time(&local, "%Y-%m-%d %H:%M:%S");
+        if (auto updated = local_display_time(std::time(nullptr)); !updated.empty())
+            out << " · Page updated " << updated;
         out << "</small><p class=\"warning\">Testing only. This plot format will not be valid on Chia mainnet.</p>"
-            << "<h1>" << text(frame.state) << "</h1><p>" << text(frame.summary) << "</p><small>" << text(frame.title) << "</small>";
+            << "<h1>" << text(frame.state.empty() ? frame.summary : frame.state) << "</h1>";
+        if (!frame.state.empty()) out << "<p>" << text(frame.summary) << "</p>";
+        out << "<small>" << text(frame.title) << "</small>";
         if (auto const& progress = frame.progress ? frame.progress : frame.member_limit_progress; progress && progress->second)
             out << "<p>" << progress->first << " of " << progress->second
                 << (!frame.progress ? " member limit" : frame.panels[1].heading == Frame::replot_heading ? " members on disk" : " members complete") << "</p>"
@@ -146,20 +167,15 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
             if (!metric.value.empty()) out << "<article><small>" << text(metric.value) << "</small><strong>"
                 << text(metric.detail) << "</strong></article>";
         out << "</div>";
-        if (auto const& replot = frame.panels[1]; replot.heading == Frame::replot_heading)
-        {
-            out << "<section><h2>Replot</h2><dl class=\"grid\">";
-            for (auto const& row : replot.rows)
-                if (!row.value.empty()) out << "<div><dt>" << text(row.value) << "</dt><dd>" << text(row.detail) << "</dd></div>";
-            out << "</dl></section>";
-        }
         out << "<nav aria-label=\"Job sections\">";
-        auto has = [&](Frame::View tab) { return !frame.rows[tab].empty() || frame.omitted[tab]; };
+        auto has = [&](Frame::View tab) {
+            return !frame.rows[tab].empty() || frame.omitted[tab] || (tab == Frame::overview && !frame.latest_output.empty());
+        };
         auto const actions = dashboard_actions(frame);
         if (!actions.empty()) out << "<a class=\"warning\" href=\"#actions\">Actions (" << actions.size() << ")</a>";
         if (has(Frame::overview)) out << "<a href=\"#operations\">Operations</a>";
         if (!frame.ledger.empty()) out << "<a href=\"#drives\">Drives</a>";
-        if (!frame.farm_observations.empty()) out << "<a href=\"#lookups\">Lookups</a>";
+        if (!frame.farm_observations.empty() || frame.omitted_farm_observations) out << "<a href=\"#lookups\">Lookups</a>";
         if (has(Frame::workers)) out << "<a href=\"#workers\">Workers</a>";
         if (has(Frame::stages)) out << "<a href=\"#activity\">Plot activity</a>";
         if (has(Frame::decisions)) out << "<a href=\"#scheduling\">Scheduling</a>";
@@ -173,6 +189,8 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
             out << "<section id=\"" << id << "\"><h2>" << heading << "</h2><dl>";
             for (auto const& row : frame.rows[tab])
                 out << "<dt>" << text(row.value) << "</dt><dd>" << text(row.detail) << "</dd>";
+            if (tab == Frame::overview && !frame.latest_output.empty())
+                out << "<dt>Latest output</dt><dd>" << text(frame.latest_output) << "</dd>";
             out << "</dl>";
             if (frame.omitted[tab]) out << "<small>" << frame.omitted[tab] << " more rows in the job</small>";
             out << "</section>";
@@ -184,11 +202,19 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
                 out << "<dt>" << text(action.value) << "</dt><dd>" << text(action.detail) << "</dd>";
             out << "</dl></section>";
         }
+        for (auto const& panel : frame.panels) if (!panel.heading.empty())
+        {
+            out << "<section><h2>" << text(panel.heading) << "</h2><dl class=\"grid\">";
+            for (auto const& row : panel.rows)
+                if (!row.value.empty()) out << "<div><dt>" << text(row.value) << "</dt><dd>" << text(row.detail) << "</dd></div>";
+            out << "</dl></section>";
+        }
         rows(Frame::overview, "operations", "Operations");
         resources(out, frame);
         lookups(out, frame);
         if (!frame.ledger.empty())
         {
+            auto const ids = drive_ids(frame);
             out << "<section id=\"drives\"><h2>Drives</h2>";
             if (frame.ledger.size() > 1)
             {
@@ -197,21 +223,32 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
                 for (auto const& drive : frame.ledger)
                 {
                     ++index;
-                    out << "<a href=\"#drive-" << index << "\" aria-describedby=\"drive-" << index << "\""
+                    out << "<a href=\"#" << ids[index - 1] << "\" aria-label=\"Drive " << index << ", "
+                        << text(drive.path) << ", " << text(drive.state_label()) << "\""
                         << (drive.needs_attention() ? " class=\"warning\"" : "") << ">" << text(drive.mark()) << " " << index << "</a>";
                 }
                 out << "</nav>";
             }
-            out << "<div class=\"scroll\"><table><thead><tr><th>Destination</th><th>Status</th>"
-                   "<th>Groups</th><th>Members</th></tr></thead><tbody>";
-            auto count = [](auto value) { return value ? std::to_string(*value) : "—"; };
+            out << "<small>Basis shows the source of the counts. A dash means unknown.</small>"
+                   "<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Drive counts\">"
+                   "<table><thead><tr><th>Destination</th><th>Status</th>"
+                   "<th>Basis</th><th>Groups</th><th>Members</th></tr></thead><tbody>";
+            auto counts = [&](auto present, auto missing, auto planned) {
+                out << "<td>" << (present ? std::to_string(*present) : "—");
+                if (missing.value_or(0)) out << "<small class=\"warning\">" << *missing << " missing</small>";
+                if (planned) out << "<small>" << *planned << " planned</small>";
+                out << "</td>";
+            };
             size_t index = 0;
             for (auto const& drive : frame.ledger)
             {
-                out << "<tr id=\"drive-" << ++index << "\"" << (drive.needs_attention() ? " class=\"warning\"" : "")
-                    << "><th scope=\"row\">" << index << " · " << text(drive.path) << "</th><td>" << text(drive.state_label());
-                if (drive.missing_files.value_or(0)) out << " · " << *drive.missing_files << " missing";
-                out << "</td><td>" << count(drive.files) << "</td><td>" << count(drive.members) << "</td></tr>";
+                ++index;
+                out << "<tr id=\"" << ids[index - 1] << "\" tabindex=\"-1\"" << (drive.needs_attention() ? " class=\"warning\"" : "")
+                    << "><th scope=\"row\">" << index << " · " << text(drive.path) << "</th><td>" << text(drive.state_label())
+                    << "</td><td>" << drive.basis() << "</td>";
+                counts(drive.files, drive.missing_files, drive.planned_files);
+                counts(drive.members, drive.missing_members, drive.planned_members);
+                out << "</tr>";
             }
             out << "</tbody></table></div>";
             if (frame.omitted_destinations) out << "<small>" << frame.omitted_destinations << " more destinations. Run status --inspect for details.</small>";
@@ -230,8 +267,7 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
     {
         std::array<uint8_t, 12> bytes{};
         pos2gpu::read_random_bytes(bytes.data(), bytes.size());
-        std::string name = "xchplot2-status-";
-        for (auto b : bytes) { name += "0123456789abcdef"[b >> 4]; name += "0123456789abcdef"[b & 15]; }
+        auto const name = "xchplot2-status-" + file_io::identity_hex(bytes);
         file_io::Stat location{};
         if (!parent.empty() && (file_io::inspect_link(parent, &location, file_io::FileUse::ordinary) ||
             !file_io::is_directory(location.st_mode)))
@@ -255,8 +291,6 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
     }
     void observe(Frame const& frame)
     {
-        auto const now = std::chrono::steady_clock::now();
-        if (published_ && now - updated_ < std::chrono::seconds(4)) return;
         if (!same(directory_, root_) || (published_ && !same(page_, written_)))
             throw std::runtime_error("The private status page moved or was replaced. Restart status --web.");
         auto const html = render(frame);
@@ -282,7 +316,6 @@ th{font-weight:500}.warning{color:#ffd18a}progress{width:100%;accent-color:#5ed9
         if (!published_)
             std::cerr << "[status] Open " << file_io::path_text(page_) << " in a local browser. Ctrl-C stops monitoring and removes the page.\n";
         written_ = next;
-        updated_ = now;
         published_ = true;
     }
 };

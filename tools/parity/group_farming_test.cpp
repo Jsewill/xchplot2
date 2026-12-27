@@ -539,6 +539,102 @@ void test_farming_idle()
     check(reduced.feasible && reduced.destinations.front().files == 16 &&
         !farming_quiet_fraction(reduced.destinations.front(), 16, 4), "narrow filter invented an idle period");
 }
+void test_automatic_sizing_priority()
+{
+    FarmingConfig config;
+    config.objective = FarmingObjective::automatic;
+    config.collection_order = FarmingCollectionOrder::consecutive;
+    auto drive = hdd(); drive.max_total_members = 144;
+    std::vector<FarmingDestination> drives(16, drive);
+    auto const fleet = farming_plan(config, drives);
+    auto const live = farming_assess(config, drives, fleet.destinations, extents(fleet.destinations));
+    check(fleet.feasible && fleet.response_bound_seconds <= config.deadline_seconds / 2 &&
+        live.response_bound_seconds == fleet.response_bound_seconds &&
+        std::all_of(fleet.destinations.begin(), fleet.destinations.end(), [](auto const& layout)
+        { return layout.files == 2 && layout.group_members == 72 && layout.total_members == 144; }),
+        "automatic sizing lost the preferred width within the lookup reserve");
+
+    auto balanced = fleet.destinations.front();
+    balanced.fixed_members = false;
+    auto fixed = balanced;
+    fixed.fixed_members = true;
+    check(farming_detail::same_forecast(fixed, balanced) && farming_detail::same_forecast(balanced, fixed) &&
+        farming_detail::same_forecast(fixed, fixed), "a uniform forecast needs only one farm assessment");
+    ++fixed.schedule;
+    check(!farming_detail::same_forecast(fixed, balanced), "a different collection schedule needs its own assessment");
+    --fixed.schedule;
+    fixed.files = balanced.files = 3;
+    fixed.total_members = balanced.total_members = 214;
+    balanced.opening_members = 70;
+    check(!farming_detail::same_forecast(balanced, fixed), "an opening group changed the forecast");
+    balanced.opening_members = 0;
+    check(!farming_detail::same_forecast(fixed, balanced) && !farming_detail::same_forecast(balanced, fixed),
+        "a partial final group cannot stand in for balanced sizing");
+
+    auto narrow = config; narrow.collection_slots_override = 1; narrow.max_eligible_families_per_resource = 2;
+    auto const fewer = farming_plan(narrow, {drive});
+    check(fewer.feasible && fewer.max_eligible_families_per_resource == 1 && fewer.destinations.front().group_members == 144,
+        "automatic sizing preferred the nominal width over a single lookup");
+
+    // Only two or three files fit every member at the sampled widths.
+    // Put the response reserve between their bounds so the shorter groups win.
+    drive.capacity_bytes = farming_detail::size(drive.max_total_members * farming_detail::member_bytes(config)) +
+        3 * farming_detail::group_overhead(config);
+    auto const nominal = farming_plan(config, {drive}, 64ull << 20, {}, {}, default_k28_member_range);
+    auto const shorter = farming_assess(config, {drive}, nominal.destinations, {{48, 48, 48}});
+    config.deadline_seconds = nominal.response_bound_seconds + shorter.response_bound_seconds;
+    auto const timely = farming_plan(config, {drive}, 64ull << 20, {}, {}, default_k28_member_range);
+    check(nominal.destinations.front().files == 2 && nominal.response_bound_seconds > config.deadline_seconds / 2 &&
+        timely.feasible && timely.response_bound_seconds == shorter.response_bound_seconds &&
+        timely.destinations.front().files == 3 && timely.destinations.front().total_members == 144,
+        "automatic sizing discarded a shorter group needed for the lookup reserve");
+}
+void test_reader_capacity_comparison()
+{
+    FarmingConfig config;
+    config.objective = FarmingObjective::automatic;
+    config.collection_order = FarmingCollectionOrder::consecutive;
+    std::vector<FarmingDestination> drives(64, hdd());
+    for (size_t i = 0; i < drives.size(); ++i) drives[i].resource = i;
+    auto const original = config;
+    auto const baseline = farming_plan(config, drives);
+    auto const compared = plan_farming_lookups(config, drives, true, 64ull << 20, {}, {}, {}, true);
+    check(baseline.feasible && baseline.larger_layout && !baseline.larger_layout->reader &&
+          compared.feasible && compared.larger_layout && compared.larger_layout->reader &&
+          config == original && compared.destinations == baseline.destinations &&
+          compared.response_bound_seconds == baseline.response_bound_seconds &&
+          compared.candidates_evaluated == baseline.candidates_evaluated,
+          "the reader example changed the selected layout or was not available on request");
+    auto const& larger = *compared.larger_layout;
+    auto const& example = *larger.reader;
+    check(larger.members > farming_detail::layout_members(compared.destinations) &&
+          larger.assessment.response_bound_seconds > config.deadline_seconds &&
+          example.response_seconds <= config.deadline_seconds && example.workers > config.lookup_workers,
+          "the comparison did not identify a real deadline constraint on the larger layout");
+    auto alternative = config;
+    alternative.harvester_cores = example.cores;
+    alternative.lookup_workers = example.workers;
+    alternative.memory_bytes = example.memory_bytes;
+    auto const wider = farming_plan(alternative, drives);
+    check(wider.feasible && farming_detail::layout_members(wider.destinations) >= larger.members,
+          "a fresh plan with the suggested reader could not recover the modeled space");
+
+    // Both layouts have one file. A limit on file count does not prevent
+    // widening that file, even if the first candidate was the narrow one.
+    config.future_filter_bits = 0;
+    config.memory_bytes = 90ull << 20;
+    config.lookup_memory_per_member = 40ull << 20;
+    auto capped = hdd();
+    capped.max_total_members = 4;
+    capped.max_file_bytes = farming_detail::size(2 * farming_detail::member_bytes(config) + farming_detail::group_overhead(config));
+    auto const single = plan_farming_lookups(config, {capped}, true, 64ull << 20, {}, {}, {}, true);
+    check(single.feasible && single.destinations.front().total_members == 1 &&
+          single.larger_layout && single.larger_layout->members == 2 && single.larger_layout->reader,
+          "a wider file under the same group count was missing from the comparison");
+    capped.max_total_members = 1;
+    auto const limited = farming_plan(config, {capped});
+    check(limited.feasible && !limited.larger_layout, "a member limit was attributed to the harvester");
+}
 void test_k28_automatic_members()
 {
     FarmingConfig config;
@@ -615,6 +711,18 @@ void test_k28_automatic_members()
     auto const bounded = farming_plan(config, fleet);
     check(bounded.feasible && bounded.all_layout_combinations == false && bounded.additional_members_upper_bound == 0,
           "bounded layout search did not recognize when every modeled member already fits");
+    auto consecutive = config;
+    consecutive.objective = FarmingObjective::automatic;
+    consecutive.collection_order = FarmingCollectionOrder::consecutive;
+    // The sixteenth member would leave no space for the file header.
+    for (size_t i = 0; i < fleet.size(); ++i)
+    {
+        fleet[i] = hdd(farming_detail::size(16 * farming_detail::member_bytes(consecutive)));
+        fleet[i].resource = i;
+    }
+    auto const full = farming_plan(consecutive, fleet);
+    check(full.feasible && full.destinations.front().total_members == 15 && full.additional_members_upper_bound == 0,
+          "the search reported space for members that would displace every plot's header");
     auto responsive = config;
     responsive.objective = FarmingObjective::latency;
     auto const lowest_latency = farming_plan(responsive, {ssd});
@@ -1758,6 +1866,20 @@ void test_cached_search_boundary()
               std::all_of(fleet.destinations.begin(), fleet.destinations.end(), [](auto const& layout)
               { return layout.total_members == 2 && layout.files == 1; }),
           "fixed drives were reassessed or had their layout changed");
+
+    // Two ordinary HDDs once repeated the common-count pass and then
+    // tested the full product, even with a one-lookup layout in reserve.
+    config = {}; config.objective = FarmingObjective::automatic;
+    config.collection_order = FarmingCollectionOrder::consecutive;
+    auto primary = hdd(), peer = hdd(); primary.resource = 0; peer.resource = 1;
+    auto const alone = farming_plan(config, {primary});
+    auto const pair = farming_plan(config, {primary, peer});
+    check(pair.feasible && pair.all_layout_combinations == true &&
+          pair.max_eligible_families_per_resource == 1 &&
+          pair.candidates_evaluated < 2 * alone.candidates_evaluated - 1 &&
+          extents(pair.destinations) == extents({alone.destinations.front(), alone.destinations.front()}) &&
+          pair.destinations[0].schedule != pair.destinations[1].schedule,
+          "equal automatic HDDs repeated a joint pass or lost their independent placement");
 }
 void test_independent_schedule()
 {
@@ -2030,6 +2152,8 @@ int main()
     {
         test_layout_and_limits();
         test_farming_idle();
+        test_automatic_sizing_priority();
+        test_reader_capacity_comparison();
         test_k28_automatic_members();
         test_adversarial_scheduler();
         test_filter_exclusion();

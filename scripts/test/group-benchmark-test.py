@@ -20,6 +20,12 @@ subprocess.run([sys.executable, "-B", script, "--help"], stdout=subprocess.DEVNU
 
 with tempfile.TemporaryDirectory(prefix="xchplot2-benchmark-") as directory:
     root = Path(directory)
+    if sys.platform == "linux":
+        # Exercise argument validation, which --help exits before reaching.
+        command = [sys.executable, "-B", script, "grow", "group", "plotter", "inputs", root / "output"]
+        for extra, message in (([], "missing grow:"), (["--max-host-ram", "0"], "sizes and counts must be positive")):
+            result = subprocess.run([*command, *extra], cwd=root, capture_output=True, text=True, timeout=10)
+            assert result.returncode == 2 and message in result.stderr, result
     # /proc can deny a child's exe, final I/O and fd samples after it exits.
     # Keep allocation measurements and report unavailable counters as absent.
     original_read_text, original_iterdir = Path.read_text, Path.iterdir

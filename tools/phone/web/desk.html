@@ -16,13 +16,13 @@
 </svg>xchplot<b>2</b>
 </div>
 <small>Switchboard &nbsp; / &nbsp; Phones</small>
-<button id="close">End session</button>
+<button id="close" disabled>End session</button>
 </header>
 <main>
-<h1>Connect your phone.</h1>
-<p>Use the same trusted Wi-Fi. Keep the link private.</p>
+<h1 id="heading">Connect your phone.</h1>
+<p id="intro">Use the same trusted Wi-Fi. Keep the link private.</p>
 <p id="notice" role="alert" hidden></p>
-<div class="grid">
+<div class="grid" id="panels">
 <article id="install">
 <small>01 &nbsp; / &nbsp; Connect</small>
 <h2 id="installTitle">Scan with your camera</h2>
@@ -34,7 +34,7 @@
 <article>
 <small>02 &nbsp; / &nbsp; Any phone</small>
 <h2 id="browser">Make a practice plot</h2>
-<p id="practice">Tap <b>Make a practice plot</b> and keep the tab open. This computer will check the file and show the result here.</p>
+<p id="practice">Tap <b>Make a practice plot</b> and keep the tab visible. This computer will check the file and show the result here.</p>
 </article>
 <article>
 <small>Optional &nbsp; / &nbsp; Android worker</small>
@@ -57,7 +57,7 @@
 </article>
 </div>
 </main>
-<footer>
+<footer id="footer">
 <span>Temporary session · No farm keys or plots required</span>
 <span id="total">No deliveries yet</span>
 </footer>

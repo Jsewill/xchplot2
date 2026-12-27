@@ -123,9 +123,20 @@ pub struct Customer<'a> {
     pub store: &'a Store,
     pub record: Record,
     pub ctx: &'a super::ContextHost,
+    // Only a grant verified during this session can open a new invoice.
+    reserved_here: bool,
 }
 
-impl Customer<'_> {
+impl<'a> Customer<'a> {
+    pub fn new(store: &'a Store, ctx: &'a super::ContextHost, record: Record) -> Self {
+        Self {
+            store,
+            record,
+            ctx,
+            reserved_here: false,
+        }
+    }
+
     fn connect(&self, source: Link) -> Result<(Client, Welcome)> {
         ensure!(!(self.ctx.host.cancelled)(), "Cancelled");
         let offer = self.record.order().offer();
@@ -168,9 +179,8 @@ impl Customer<'_> {
         }
         let offer = self.record.order().offer();
         eprintln!("The pool is unavailable. Looking for the same provider on other public pools…");
-        let routes = super::find::live(self.ctx).context(
-            "Unable to reach the provider. Resume the saved order later. Do not pay again.",
-        )?;
+        let routes = super::find::live(self.ctx)
+            .context("Unable to reach the provider. Do not pay again.")?;
         // Give a provider disconnected at the same time a chance to
         // register again. Bound the total wait, including empty pools.
         let start = Instant::now();
@@ -203,7 +213,7 @@ impl Customer<'_> {
                 return Ok(connection);
             }
         }
-        Err(error.context("Could not reconnect to the same provider. Resume the saved order later. Do not pay again."))
+        Err(error.context("Could not reconnect to the same provider. Do not pay again."))
     }
 
     pub fn reconnect(&mut self, source: Link) -> Result<()> {
@@ -228,10 +238,7 @@ impl Customer<'_> {
     fn call(&self, call: Call) -> Result<(Client, Reply)> {
         let can_wait = matches!(
             call,
-            Call::Fetch { coin: Some(_), .. }
-                | Call::Accept(_)
-                | Call::Funded(_)
-                | Call::Stop(Some(_))
+            Call::Fetch { coin: Some(_), .. } | Call::Accept(_) | Call::Funded(_) | Call::Stop(_)
         );
         let end = self.record.order().deliver_by.min(now() + 300);
         let mut waiting = false;
@@ -243,14 +250,19 @@ impl Customer<'_> {
             drop(peer);
             ensure!(can_wait, "Unexpected request to wait for payment");
             if !waiting {
-                println!("Order {} · your node confirmed payment. Waiting for the provider's node. Do not pay again. Ctrl+C pauses.", short(self.record.id()?));
+                let id = short(self.record.id()?);
+                if matches!(call, Call::Stop(_)) {
+                    println!("Order {id} · waiting for the provider's node to confirm the deposit before stopping. Do not pay again. Ctrl+C pauses.");
+                } else {
+                    println!("Order {id} · your node confirmed payment. Waiting for the provider's node. Do not pay again. Ctrl+C pauses.");
+                }
                 waiting = true;
             }
             // Give the other node time to catch up. Release the connection
             // between checks so the provider can also accept cancellation.
             for _ in 0..50 {
                 ensure!(!(self.ctx.host.cancelled)(), "Cancelled");
-                ensure!(now() < end, "The provider's node hasn't confirmed payment. Check both nodes and resume. Do not pay again.");
+                ensure!(now() < end, "The provider's node hasn't confirmed payment. Check both nodes and retry this command. Do not pay again.");
                 thread::sleep(Duration::from_millis(200));
             }
         }
@@ -259,6 +271,13 @@ impl Customer<'_> {
     fn request(&self, call: Call) -> Result<(Client, Reply)> {
         let fetching = matches!(call, Call::Fetch { .. });
         let (mut peer, welcome) = self.order_connection()?;
+        if matches!(
+            call,
+            Call::Reserve(_) | Call::Funded(_) | Call::Fetch { .. }
+        ) {
+            self.record.order().offer().check_format()?;
+            welcome.quote.body.check_format()?;
+        }
         let id = self.record.id()?;
         let request = Request {
             challenge: welcome.challenge,
@@ -279,18 +298,40 @@ impl Customer<'_> {
         Ok((peer, response))
     }
 
+    fn request_reservation(&self) -> Result<Signed<Reservation>> {
+        let (_, Reply::Reserved(grant)) =
+            self.call(Call::Reserve(Box::new(self.record.request.clone())))?
+        else {
+            bail!("Provider did not reserve this order")
+        };
+        self.record.check_grant(&grant)?;
+        Ok(*grant)
+    }
+
     pub fn reserve(&mut self) -> Result<()> {
         if self.record.reservation.is_none() {
-            let (_, Reply::Reserved(grant)) =
-                self.call(Call::Reserve(Box::new(self.record.request.clone())))?
-            else {
-                bail!("Provider did not reserve this order")
-            };
-            self.record.check_grant(&grant)?;
-            self.record.reservation = Some(*grant);
+            self.record.reservation = Some(self.request_reservation()?);
             self.record.save(self.store)?;
+            self.reserved_here = true;
         }
         ensure!(self.record.available(now()),"Reservation expired or closed. Do not fund it. Check market status for a deposit or refund.");
+        Ok(())
+    }
+
+    pub fn needs_reservation_check(&self) -> bool {
+        !self.reserved_here
+    }
+
+    pub fn confirm_reservation(&self) -> Result<()> {
+        // Repeating the original request returns the same signed grant.
+        // Never replace the buyer's terms or extend the payment window.
+        let current = self.request_reservation().context(
+            "Could not confirm the saved reservation. Do not pay. Check the provider and resume later.",
+        )?;
+        ensure!(
+            self.record.reservation.as_ref() == Some(&current),
+            "The provider returned a different reservation. Do not pay. Check market status --chain."
+        );
         Ok(())
     }
 
@@ -406,14 +447,92 @@ impl Customer<'_> {
     pub fn cancel(&mut self) -> Result<()> {
         self.send_receipts()?;
         ensure!(!self.record.finished(), "The order is already complete");
-        let coin = self.record.deposit.map(|d| d.coin_id());
+        // The buyer may have seen a prepaid deposit before the seller's
+        // node. A wallet payment or a CAT allowance alone is not a deposit.
+        let coin = if self.record.order().payment == Payment::Escrow {
+            self.record
+                .deposit
+                .or(self.record.buyer()?.confirming)
+                .map(|d| d.coin_id())
+        } else {
+            None
+        };
+        let id = short(self.record.id()?);
+        let (_, reply) = self.call(Call::Stop(coin)).with_context(|| {
+            let cmd = self.ctx.command();
+            format!("Order {id} · cancellation unconfirmed. Do not pay again. Check {cmd} status {id} --chain for extra or incorrect deposits. Ask the provider to check their node, then retry {cmd} cancel {id}.")
+        })?;
         ensure!(
-            matches!(self.call(Call::Stop(coin))?.1, Reply::Cancelled),
+            matches!(reply, Reply::Cancelled),
             "Provider has not confirmed cancellation"
         );
         self.record.cancelled = true;
         self.record.save(self.store)
     }
+}
+
+impl Observed {
+    fn deposit(&self, ticket: &Ticket<'_>) -> Result<Option<Coin>> {
+        if ticket.fee_note.is_some() {
+            let Some(note) = &self.allowance else {
+                return Ok(None);
+            };
+            if !note.active()? {
+                return Ok(None);
+            }
+        }
+        let Some(deposit) = &self.payment else {
+            return Ok(None);
+        };
+        Ok(deposit.active()?.then_some(deposit.coin))
+    }
+
+    fn outstanding(&self, ticket: &Ticket<'_>, expected: bool) -> bool {
+        // A named deposit may still be missing on this node. A payment
+        // already returned while the buyer was paused needs no settlement.
+        let open = |d: &Option<Deposit>| {
+            d.as_ref()
+                .map_or(expected, |d| !d.spent && d.seconds_left > 0)
+        };
+        open(&self.payment) && (ticket.fee_note.is_none() || open(&self.allowance))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cancellation_waits_for_the_payment_and_the_separate_allowance() -> Result<()> {
+    let (mut order, _, _) = sample_order(Payment::Escrow);
+    order.quote.body.asset = Asset::Cat([6; 32].into());
+    order.fee_allowance = 1;
+    order.deliver_by = now() + CLAIM_WINDOW;
+    let ticket = Ticket::new(&order, 0)?;
+    let mut funds = Chain::Demo.observed(&ticket, None, None)?;
+    assert!(!funds.outstanding(&ticket, false));
+    assert!(funds.outstanding(&ticket, true));
+    let payment = funds.payment.clone().unwrap();
+    funds.allowance = Some(Deposit {
+        coin: Coin::new(
+            [7; 32].into(),
+            ticket.fee_note.as_ref().unwrap().puzzle_hash,
+            order.fee_allowance,
+        ),
+        confirmed: false,
+        ..payment.clone()
+    });
+    assert!(funds.outstanding(&ticket, false));
+    assert!(funds.deposit(&ticket)?.is_none());
+    funds.allowance.as_mut().unwrap().confirmed = true;
+    funds.payment.as_mut().unwrap().undo_until = Some(ticket.undo_blocks);
+    assert!(funds.deposit(&ticket)?.is_none());
+    funds.payment.as_mut().unwrap().undo_until = None;
+    assert_eq!(funds.deposit(&ticket)?, Some(payment.coin));
+    funds.payment.as_mut().unwrap().spent = true;
+    assert!(!funds.outstanding(&ticket, false));
+    assert!(!funds.outstanding(&ticket, true));
+    funds.payment = None;
+    assert!(!funds.outstanding(&ticket, false));
+    assert!(funds.outstanding(&ticket, true));
+    Ok(())
 }
 
 /// Practice is available only to the ephemeral, loopback demo. Both the
@@ -425,19 +544,7 @@ pub enum Chain<'a> {
 }
 impl Chain<'_> {
     pub fn deposit(&self, ticket: &Ticket<'_>, expected: Option<Bytes32>) -> Result<Option<Coin>> {
-        let observed = self.observed(ticket, expected, None)?;
-        if ticket.fee_note.is_some() {
-            let Some(note) = observed.allowance else {
-                return Ok(None);
-            };
-            if !note.active()? {
-                return Ok(None);
-            }
-        }
-        let Some(deposit) = observed.payment else {
-            return Ok(None);
-        };
-        Ok(deposit.active()?.then_some(deposit.coin))
+        self.observed(ticket, expected, None)?.deposit(ticket)
     }
 
     pub fn observed(
@@ -475,6 +582,7 @@ impl Chain<'_> {
 }
 
 pub struct Provider<'a> {
+    pub ctx: &'a super::ContextHost,
     pub store: &'a Store,
     pub chain: Chain<'a>,
     pub engine: &'a Engine,
@@ -484,6 +592,7 @@ pub struct Provider<'a> {
     pub product: Option<Product>,
     pub served: u32,
     pub continuous: bool,
+    pub auto_settle: bool,
 }
 
 impl Provider<'_> {
@@ -542,6 +651,7 @@ impl Provider<'_> {
             ensure!(order.body.id()? == id, "Reservation ID mismatch");
             order.check("order", &order.body.buyer)?;
             if let Some(active) = &self.active {
+                order.body.offer().check_format()?;
                 if active.request != **order || !active.available(now()) {
                     return send(peer, &Reply::Busy);
                 }
@@ -805,34 +915,43 @@ impl Provider<'_> {
                 }
                 if record.finished() && matches!(self.chain, Chain::Local(_)) && !self.continuous {
                     println!(
-                        "Order {} complete. Review payment with xchplot2 market settle {}",
+                        "Order {} complete. Review payment with {} settle {}",
                         short(id),
+                        self.ctx.command(),
                         short(id)
                     );
                 }
                 saved(peer, &me, id, index as u32 + 1)
             }
             Call::Stop(coin) => {
-                // A buyer can stop after funding but before the first fetch.
-                // Confirm that deposit ourselves so settlement can return it.
-                if let Some(id) = coin.filter(|_| record.deposit.is_none()) {
-                    ensure!(
-                        record.order().payment == Payment::Escrow,
-                        "Unexpected prepaid deposit"
-                    );
+                let prepaid = record.order().payment == Payment::Escrow;
+                ensure!(coin.is_none() || prepaid, "Unexpected prepaid deposit");
+                if record.deposit.is_none() && prepaid && self.auto_settle {
+                    // The buyer can stop at the invoice and pay while paused.
+                    // Look for that deposit before releasing an automatic seller.
                     let ticket = Ticket::new(record.order(), 0)?;
-                    let Some(confirmed) = self.chain.deposit(&ticket, Some(id))? else {
-                        return send(peer, &Reply::Confirming);
-                    };
-                    record.deposit = Some(confirmed);
-                    record.awaiting_close = self.continuous;
+                    let funds = match (self.chain, coin) {
+                        (Chain::Local(node), None) => node.payment_for_cancellation(&ticket),
+                        _ => self.chain.observed(&ticket, coin, None),
+                    }
+                    .with_context(|| {
+                        format!("Order {} · cancellation pending. Could not check for a deposit. The order remains open for the buyer to retry. Ctrl+C pauses.", short(id))
+                    })?;
+                    if funds.outstanding(&ticket, coin.is_some()) {
+                        let Some(confirmed) = funds.deposit(&ticket)? else {
+                            return send(peer, &Reply::Confirming);
+                        };
+                        record.deposit = Some(confirmed);
+                        record.awaiting_close = self.continuous;
+                    }
                 }
                 record.cancelled = true;
                 record.save(self.store)?;
                 self.product = None;
                 println!(
-                    "Order {} stopped. Review payment with xchplot2 market settle {}",
+                    "Order {} stopped. Review payment with {} settle {}",
                     short(id),
+                    self.ctx.command(),
                     short(id)
                 );
                 send(peer, &Reply::Cancelled)

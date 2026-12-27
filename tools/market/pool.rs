@@ -475,6 +475,7 @@ pub fn check(link: Link, network: Network, cancelled: crate::desktop::Cancelled)
     let provider = key.public_key();
     let offer = Offer {
         network,
+        plot_format: PLOT_FORMAT.into(),
         provider,
         pool: link.pool_id()?,
         endpoint: Endpoint {

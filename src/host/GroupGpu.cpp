@@ -297,7 +297,7 @@ struct GpuProducer::Impl
         if (options.device_id < 0 || options.device_id >= pos2gpu::gpu_device_count())
             throw std::invalid_argument("GPU device index is outside the available GPU inventory");
         pos2gpu::bind_current_device(options.device_id);
-        capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
+        capacity = pos2gpu::match_phase_capacity(k);
         for (auto* buffer : {&output, &meta, &t2_meta}) buffer->get_deleter().bytes = capacity * sizeof(uint64_t);
         transfer.get_deleter().bytes = transfer_capacity() * sizeof(uint64_t);
         for (auto* buffer : {&keys, &xbits}) buffer->get_deleter().bytes = capacity * sizeof(uint32_t);
@@ -725,7 +725,7 @@ std::vector<GpuProducerPreflight> GpuProducer::preflight_profiles(int k, int str
         room = pos2gpu::query_device_memory().free_bytes;
         if (options.max_vram_bytes) room = std::min(room, options.max_vram_bytes);
     }
-    auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    auto const capacity = pos2gpu::match_phase_capacity(k);
     return group_profiles({k, strength, options, room, pos2gpu::vram_safety_margin(), adapter_host_bytes,
         capacity, transfer_window_bytes, current, pos2gpu::gpu_physical_identity(device)});
 }
@@ -745,7 +745,7 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
 
 unsigned GpuProducer::worker_budget_class(int k, int, GpuProducerPreflight const& profile, uint64_t room)
 {
-    auto const capacity = pos2gpu::match_phase_capacity(k, k < 28 ? 2 : k - 26);
+    auto const capacity = pos2gpu::match_phase_capacity(k);
     if (profile.replay) return 0;
     return device_modes(k, capacity, profile.tier, profile.match_bytes, profile.staged_match_bytes,
                         profile.device_bytes, room, true, true, true);

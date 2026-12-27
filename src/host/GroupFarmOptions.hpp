@@ -1,5 +1,6 @@
 // Apply explicit farm options and compare them with a saved configuration before resuming.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupPlotterLimits.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 
@@ -18,17 +19,41 @@ inline void restore_farming_collection(Arguments& args, FarmingConfig const& con
     else args.collection = config.collection_override;
 }
 
+// Keep the fields protected by a live update in step with those carried
+// into a saved plan's start command. Zero is a valid explicit setting.
+inline void visit_farming_overrides(Arguments const& args, auto&& emit)
+{
+    auto number = [&](char const* name, std::optional<uint64_t> const& value)
+    { if (value) emit(name, std::to_string(*value)); };
+    if (args.farming_reader) emit("farming-reader", *args.farming_reader);
+    if (args.farming_objective) emit("farming-objective", *args.farming_objective);
+    number("farming-cores", args.farming_cores);
+    number("farming-lookup-workers", args.farming_lookup_workers);
+    number("farming-memory-bytes", args.farming_memory);
+    number("farming-index-cache-bytes", args.farming_index_cache);
+    number("farming-filter-bits", args.farming_filter_bits);
+    number("farming-future-filter-bits", args.farming_future_filter_bits);
+    number("farming-deadline-ms", args.farming_deadline_ms);
+    number("farming-chain-us-per-member", args.farming_chain_us);
+    number("farming-standby-seconds", args.farming_standby_seconds);
+    number("farming-wake-ms", args.farming_wake_ms);
+    number("farming-index-ns-per-entry", args.farming_index_ns);
+    number("farming-cpu-work-weight", args.farming_cpu_work_weight);
+    number("farming-io-work-weight", args.farming_io_work_weight);
+    number("farming-max-eligible-groups", args.farming_max_eligible_groups);
+}
+
 inline FarmingConfig farming_configuration(Arguments const& args)
 {
     FarmingConfig config = args.farming_profile ? args.farming_profile->config : FarmingConfig{};
-    config.k = uint8_t(args.k.value_or(28)); config.strength = uint8_t(args.strength.value_or(2));
+    config.k = uint8_t(args.k.value_or(pos2gpu::plot_format::farming_k)); config.strength = uint8_t(args.strength.value_or(2));
     config.group_members_override = uint16_t(args.group_members);
     using Order = FarmingCollectionOrder;
     config.collection_order = !args.collection ? Order::automatic : args.fixed_collection ? Order::fixed : Order::consecutive;
     config.collection_override = uint8_t(args.collection.value_or(0));
     if (args.farming_reader) config.reader = farming_reader(*args.farming_reader).value();
     if (args.farming_objective) config.objective = farming_objective(*args.farming_objective).value();
-    else if (config.k == 28 && (!args.farming_profile || args.farming_profile->observation_only) &&
+    else if (pos2gpu::plot_format::k28_layout(config.k) && (!args.farming_profile || args.farming_profile->observation_only) &&
         (args.command == "plan" || args.command == "fill"))
         config.objective = FarmingObjective::automatic;
     if (args.farming_standby_seconds) config.standby_seconds = uint32_t(*args.farming_standby_seconds);

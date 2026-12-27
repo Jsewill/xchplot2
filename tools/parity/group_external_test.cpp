@@ -1,4 +1,5 @@
 #include "host/GroupExternal.hpp"
+#include "host/GroupScratch.hpp"
 #include "host/GroupStaging.hpp"
 #include <iostream>
 #include <thread>
@@ -137,6 +138,27 @@ struct TargetPipelineBarrier
     std::string stage_checkpoint_prefix;
     dev_t target_device = 0;
     ino_t target_inode = 0;
+
+    void hold(std::unique_lock<std::mutex>& lock)
+    {
+        if (!ready.wait_for(lock, std::chrono::seconds(30), [&] { return released; }))
+        { timed_out = true; ready.notify_all(); }
+    }
+
+    // A busy drive can take several seconds to sync all the scratch segments.
+    // Detect a stall between writes. The blocked codec and writer still put
+    // an absolute deadline on the entire operation.
+    bool wait_for_stage(std::unique_lock<std::mutex>& lock)
+    {
+        while (stage_bytes < stage_expected_bytes)
+        {
+            auto const before = stage_bytes;
+            if (!ready.wait_for(lock, std::chrono::seconds(5),
+                [&] { return stage_bytes != before || timed_out || stage_checkpoint; }) ||
+                timed_out || stage_checkpoint) return false;
+        }
+        return stage_bytes == stage_expected_bytes;
+    }
 } target_pipeline_barrier;
 struct SharedStorageBarrier
 {
@@ -165,7 +187,7 @@ extern "C" size_t __wrap_POS2_FSE_compress_usingCTable(void* dst, size_t capacit
         if (state.armed && state.enabled && state.calls++ == 2)
         {
             state.codec_blocked = true; state.ready.notify_all();
-            if (!state.ready.wait_for(lock, std::chrono::seconds(10), [&] { return state.released; })) state.timed_out = true;
+            state.hold(lock);
         }
     }
     {
@@ -310,7 +332,7 @@ extern "C" ssize_t __wrap_pwrite(int fd, void const* bytes, size_t count, off_t 
             file.st_dev == state.target_device && file.st_ino == state.target_inode)
         {
             state.write_blocked = true; state.ready.notify_all();
-            if (!state.ready.wait_for(lock, std::chrono::seconds(10), [&] { return state.released; })) state.timed_out = true;
+            state.hold(lock);
             if (state.fail_write) { errno = EIO; return -1; }
         }
     }
@@ -636,13 +658,49 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
             !summary_segments(path, ext, 3).empty(), "durable manifest did not replace and reclaim its prior summary generation");
     }
     auto const parts = summary_segments(path, ext, 3); require(!parts.empty(), "bulk summary generation is missing");
+    {
+        // Both checkpoints own files before either writer starts. An audit
+        // opens and closes one at a time, then the first can grow alone.
+        auto const peer = root / "bulk-queued";
+        {
+            ExternalEngine writer(peer.string(), config(), ext, false, initial_identity()); writer.confirm_identity();
+            require(writer.append(input.subspan(0, 1)).accepted, "queued checkpoint fixture rejected");
+        }
+        uint64_t constexpr allowance = 4ull << 30;
+        auto cfg = config(); cfg.scratch_writes = std::make_shared<ScratchWriteBudget>(allowance);
+        auto first = ExternalEngine::inspect(path.string()), queued = ExternalEngine::inspect(peer.string());
+        std::vector<ScratchRoot> roots;
+        for (auto const& grant : ext.scratch) roots.push_back(ScratchRoot::inspect(grant.directory));
+        ScratchPool pool(std::move(roots), 0);
+        pool.restore_writer(0, first, cfg.scratch_writes);
+        pool.restore_writer(1, queued, cfg.scratch_writes);
+        uint64_t held = 0;
+        for (auto const* saved : {&first, &queued}) for (auto bytes : saved->reserved_bytes) held += bytes;
+        { ExternalEngine audit(path.string(), cfg, first.external, true); }
+        { ExternalEngine audit(peer.string(), cfg, queued.external, true); }
+        require(held && cfg.scratch_writes->peak_reserved_bytes() == held && cfg.scratch_writes->remaining() == allowance,
+            "serial audits lost or duplicated simultaneous recovery reservations");
+        require(pool.admit_writes(1, allowance, false) && !pool.admit_writes(0, allowance, false),
+            "two resumed groups were offered the same write credit");
+        ExternalEngine writer(peer.string(), cfg, queued.external, true); writer.confirm_identity();
+        auto extra = writer.prepare_input(1, input[0].size());
+        require(extra && cfg.scratch_writes->peak_reserved_bytes() == held + extra->reserved_bytes(),
+            "a closed checkpoint was absent from the active writer's scratch peak");
+        extra.reset();
+        auto const left = cfg.scratch_writes->remaining();
+        writer.start_packing();
+        require(pool.admit_writes(0, left, false) && cfg.scratch_writes->remaining() == left,
+            "packing held future scratch traffic or refunded writes");
+        writer.finish(); require(writer.release_completed(), "queued checkpoint retained scratch files");
+    }
+    auto recovery = config(); recovery.scratch_writes = std::make_shared<ScratchWriteBudget>(UINT64_MAX);
 #ifdef GROW_TEST_WRAP_PWRITE
     {
         auto const partial = fs::path(path.string() + ".external") / "checkpoint.partial.foreign";
         { std::ofstream out(partial, std::ios::binary); out << "foreign oversized partial"; }
         auto const bytes = ExternalEngine::metadata_bytes(18, ext) / 2 - chunks * sizeof(uint64_t) + 1;
         fs::resize_file(partial, bytes); oversized_partial_reads = 0; observe_oversized_partial = true;
-        { ExternalEngine recovered(path.string(), config(), ext, true); }
+        { ExternalEngine recovered(path.string(), recovery, ext, true); }
         observe_oversized_partial = false;
         require(!oversized_partial_reads && fs::file_size(partial) == bytes,
             "orphan partial inspection allocated beyond the manifest bound or changed a foreign file");
@@ -650,7 +708,12 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
     }
 #endif
     {
-        ExternalEngine engine(path.string(), config(), ext, true); engine.confirm_identity(); engine.start_packing();
+        ExternalEngine engine(path.string(), recovery, ext, true);
+        uint64_t reserved = 0;
+        for (auto bytes : engine.scratch_reserved_bytes()) reserved += bytes;
+        require(reserved && recovery.scratch_writes->peak_reserved_bytes() == reserved &&
+            recovery.scratch_writes->remaining() == UINT64_MAX, "reopening a checkpoint lost or double-counted its scratch");
+        engine.confirm_identity(); engine.start_packing();
         require(std::ranges::none_of(parts, [](fs::path const& part) { return fs::exists(part); }),
             "packing retained its durable staging summary");
         engine.finish(); require(engine.release_completed(), "completed bulk summary retained scratch files");
@@ -666,8 +729,9 @@ void bulk_checkpoints(fs::path const& root, Members input, ExternalConfig ext)
         for (size_t i = 0; i < tight.scratch.size(); ++i) tight.scratch[i].capacity_bytes = prefix_reservation[i];
         auto const tight_path = root / "bulk-pair-tight", expected = root / "bulk-pair-reference";
         ExternalEngine engine(tight_path.string(), config(), tight, false, initial_identity()); engine.confirm_identity();
-        require(engine.append(input.subspan(0, 1)).accepted && engine.stats().sized_chunks && engine.stats().reclaimed_bytes,
-            "summary-pair admission omitted exact-size retry after reclaiming its conservative reservation");
+        require(engine.append(input.subspan(0, 1)).accepted && engine.stats().sized_chunks &&
+            !engine.stats().reclaimed_bytes && engine.scratch_reserved_bytes() == prefix_reservation,
+            "summary-pair admission should retry exact sizing without writing an oversized provisional run");
         require(!engine.append(input.subspan(1, 1)).accepted && engine.committed_member_count() == 1,
             "summary-pair capacity exhaustion acknowledged an unreserved generation");
         engine.finish(); require(engine.release_completed(), "summary-pair capacity rejection retained provisional files");
@@ -1161,9 +1225,8 @@ void summary_planning(fs::path const& root, Members input, Members compact, Exte
     auto const oversized = directory / "oversized";
     {
         ExternalEngine engine(oversized.string(), cfg, ext, false, initial_identity()); engine.confirm_identity();
-        auto const before = contents(oversized); rejected = false;
-        try { rejected = !engine.append(many).accepted; } catch (UnencodableChunkSize const&) { rejected = true; }
-        require(rejected && !engine.committed_member_count() && contents(oversized) == before,
+        auto const before = contents(oversized);
+        require(!engine.append(many).accepted && !engine.committed_member_count() && contents(oversized) == before,
             "oversized external summary descriptors bypassed bounded admission");
         require(engine.append(compact).accepted, "oversized external summary prevented a valid retry"); engine.finish();
     }
@@ -1475,6 +1538,21 @@ void pipeline_admission(fs::path const& root, Members input, ExternalConfig cons
     { Engine engine((root / "sparse-reference").string(), config(), false, initial_identity()); engine.confirm_identity();
       require(engine.append(sparse).accepted, "sparse ordinary reference did not fit"); }
     auto const sparse_reference = contents(root / "sparse-reference");
+    // The 17-member contribution exceeds its index limit, even though
+    // packing it directly into the 24-member group is valid.
+    {
+        auto cfg = config();
+        cfg.memory_limit_bytes = ExternalEngine::memory_bytes(18, cfg, ext, uint16_t(sparse.size()));
+        auto const path = root / "sparse-batch";
+        ExternalEngine engine(path.string(), cfg, ext, false, initial_identity()); engine.confirm_identity();
+        require(engine.append(sparse.subspan(0, 7)).accepted, "external sparse prefix did not fit");
+        auto const writes = engine.stats().write_calls;
+        auto const rejected = engine.append(sparse.subspan(7, 17));
+        require(!rejected.accepted && rejected.unencodable_members == 17 && engine.committed_member_count() == 7 &&
+                engine.stats().write_calls == writes, "unencodable contribution reached the external writer");
+        require(engine.append_and_finish(sparse.subspan(7, 17)).accepted && contents(path) == sparse_reference,
+                "terminal batch must size the whole group without a separate contribution");
+    }
     for (bool const overlap : {false, true})
     {
         auto cfg = config(); cfg.window_bytes = 511; cfg.workers = 1; cfg.io_overlap = overlap;
@@ -1507,9 +1585,15 @@ void pipeline_admission(fs::path const& root, Members input, ExternalConfig cons
             symbols += regions[member].size();
         }
         auto const detail = ChunkCodec::fresh_summary(18, chunk, regions);
+        require(ChunkCodec::fresh_size_bound(18, chunk, uint16_t(input.size()), symbols, detail.last) ==
+            ChunkCodec::fresh_bound(18, chunk, regions), "summary changed the multi-member contribution bound");
         required = std::max({required, ChunkCodec::estimate_work(18, 0, symbols),
             ChunkCodec::estimate_work(18, ChunkCodec::size_bounds(detail).second, 0)});
     }
+    bool overflow = false;
+    try { (void)ChunkCodec::fresh_size_bound(18, 0, 1, UINT64_MAX, 0); }
+    catch (std::runtime_error const&) { overflow = true; }
+    require(overflow, "oversized contribution bound wrapped");
     auto cfg = config(); cfg.codec_bytes = required; cfg.io_overlap = true;
     cfg.memory_limit_bytes = ExternalEngine::memory_bytes(18, cfg, ext, uint16_t(input.size()));
     auto const fallback = root / "codec-fallback";
@@ -1608,7 +1692,7 @@ void packing_io_barriers(fs::path const& root, ExternalConfig const& ext, Member
         auto contribution = std::async(std::launch::async, [&] { return stage->append(input).accepted; });
         {
             std::unique_lock lock(target_pipeline_barrier.mutex); auto& state = target_pipeline_barrier;
-            staged = state.ready.wait_for(lock, std::chrono::seconds(5), [&] { return state.stage_bytes == state.stage_expected_bytes; });
+            staged = state.wait_for_stage(lock);
             checkpoint_blocked = !state.ready.wait_for(lock, std::chrono::seconds(1), [&] { return state.stage_checkpoint; }) &&
                 contribution.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
             state.released = true; state.ready.notify_all();
@@ -1619,8 +1703,10 @@ void packing_io_barriers(fs::path const& root, ExternalConfig const& ext, Member
             std::lock_guard lock(target_pipeline_barrier.mutex); auto& state = target_pipeline_barrier;
             timed_out = state.timed_out; checkpoint_emitted = state.stage_checkpoint; state.armed = false;
         }
-        require(observed && outstanding && staged && checkpoint_blocked && checkpoint_emitted && accepted && !timed_out && rejected == bool(failure),
-            "independent read/encode/write pipeline did not retain its windows and serialize target metadata");
+        require(observed && outstanding && !timed_out, "packing read, codec and target write did not overlap within the deadline");
+        require(staged, "scratch staging stalled or wrote the wrong number of bytes while the target was busy");
+        require(checkpoint_blocked && checkpoint_emitted, "staging checkpoint did not wait for the target writer");
+        require(accepted && rejected == bool(failure), "independent packing and staging returned the wrong I/O results");
         complete(path, input, shared, true, cfg);
         require(contents(path) == expected, "independent I/O recovery changed canonical bytes");
         stage->finish(); stage.reset();
@@ -2081,9 +2167,11 @@ void shared_storage_cpu(fs::path const& root, Members input)
 #endif
 }
 
-void prepared_inputs(fs::path const& root, std::vector<std::vector<uint64_t>> const& raw,
+void prepared_inputs(fs::path const& root, std::vector<std::vector<uint64_t>> raw,
                      ExternalConfig const& ext, std::vector<uint8_t> const& reference)
 {
+    // Give the first payload a partial final word without changing the output.
+    raw.front().push_back(raw.front().back());
     auto feed = [&](ExternalEngine::PreparedInput& input, bool packed)
     {
         for (size_t member = 0; member < raw.size(); ++member)
@@ -2133,18 +2221,33 @@ void prepared_inputs(fs::path const& root, std::vector<std::vector<uint64_t>> co
         feed(*input, packed); require(input->sealed(), "prepared input did not seal");
         require(engine.append(*input).accepted && engine.batch_resources().packets == 1,
             "prepared input lost grouped contribution batching");
-        require(input->read_bytes() >= input->written_bytes(), "prepared input read accounting omits a source scan");
+        require(input->read_bytes() == 2 * input->written_bytes(), "prepared planning and encoding did not read each member exactly twice");
         input.reset(); // Committed contribution/summary ownership belongs to the engine.
         engine.finish(); require(contents(path) == reference, "prepared input output differs");
     }
     {
         auto const path = root / "prepared-discard";
-        auto engine = std::make_unique<ExternalEngine>(path.string(), config(), ext, false, initial_identity()); engine->confirm_identity();
+        auto cfg = config(); cfg.scratch_writes = std::make_shared<ScratchWriteBudget>(UINT64_MAX);
+        auto engine = std::make_unique<ExternalEngine>(path.string(), cfg, ext, false, initial_identity()); engine->confirm_identity();
         auto const before = engine->scratch_reserved_bytes();
         auto input = engine->prepare_input(uint16_t(raw.size()), raw.front().size()); require(bool(input), "discard reservation rejected");
+        auto const peak = input->reserved_bytes();
+        require(peak && cfg.scratch_writes->peak_reserved_bytes() == peak, "prepared input omitted a scratch reservation");
+        auto tight = ext; tight.scratch.resize(1); tight.scratch.front().capacity_bytes = peak - 1;
+        ExternalEngine limited((root / "prepared-rounding").string(), cfg, tight, false, initial_identity());
+        limited.confirm_identity();
+        auto const allowance = cfg.scratch_writes->remaining();
+        require(!limited.prepare_input(uint16_t(raw.size()), raw.front().size()) &&
+            cfg.scratch_writes->remaining() == allowance && cfg.scratch_writes->peak_reserved_bytes() == peak,
+            "prepared input reserved files before allowing for segment headers and alignment");
         input->begin_member(0, raw.front().size()); input->append_raw(std::span(raw.front()).first(13)); input.reset();
         require(engine->scratch_reserved_bytes() == before, "discarded partial input retains scratch");
         input = engine->prepare_input(uint16_t(raw.size()), raw.front().size()); require(bool(input), "detached reservation rejected");
+        require(cfg.scratch_writes->peak_reserved_bytes() == peak, "sequential reservations inflated the scratch peak");
+        ExternalEngine peer((root / "prepared-peer").string(), cfg, ext, false, initial_identity()); peer.confirm_identity();
+        auto other = peer.prepare_contributions(1, raw.front().size());
+        require(other && cfg.scratch_writes->peak_reserved_bytes() == input->reserved_bytes() + other->reserved_bytes(),
+            "the scratch peak omitted an overlapping writer");
         engine.reset(); input.reset(); // Teardown detaches the provisional owner safely.
     }
     {
@@ -2166,6 +2269,7 @@ void prepared_inputs(fs::path const& root, std::vector<std::vector<uint64_t>> co
         ExternalEngine engine(path.string(), cfg, ext, false, initial_identity()); engine.confirm_identity();
         auto input = engine.prepare_input(uint16_t(raw.size()), raw.front().size()); require(bool(input), "exact input reservation rejected");
         feed(*input, false); require(engine.append(*input).accepted, "prepared exact output capacity rejected");
+        require(input->read_bytes() == 3 * input->written_bytes(), "prepared exact sizing did not add one source scan");
         engine.finish(); require(contents(path) == reference, "prepared exact output differs");
     }
     {
@@ -2178,7 +2282,11 @@ void prepared_inputs(fs::path const& root, std::vector<std::vector<uint64_t>> co
         ExternalEngine engine(path.string(), cfg, ext, false, initial_identity()); engine.confirm_identity();
         auto input = engine.prepare_input(uint16_t(raw.size()), raw.front().size()); require(bool(input), "prefix input reservation rejected");
         feed(*input, false); require(!engine.append(*input).accepted, "oversized prepared batch accepted");
+        auto const before = input->read_bytes();
+        auto const first_bytes = (PlotGroupFile::getChunkCountForK(18) + 1) * sizeof(uint32_t) +
+            (raw.front().size() * 24 + 63) / 64 * sizeof(uint64_t);
         require(engine.append(*input, 1).accepted, "prepared fitting prefix rejected");
+        require(input->read_bytes() - before == 3 * first_bytes, "prepared prefix read beyond its member");
         engine.finish(); require(contents(path) == prefix, "prepared prefix output differs");
     }
 #ifdef GROW_TEST_WRAP_PWRITE
@@ -2697,6 +2805,52 @@ void contribution_inputs(fs::path const& root, std::vector<std::vector<uint64_t>
             "contribution preflight consumed unreserved scratch");
     }
     {
+        // A single run fits, but reserving it before rejecting the batch
+        // would consume actual writes, including zero-fill on some volumes.
+        auto tight = ext;
+        for (auto& grant : tight.scratch) grant.capacity_bytes = 1024 * 1024;
+        auto cfg = config(); cfg.scratch_writes = std::make_shared<ScratchWriteBudget>(UINT64_MAX);
+        ExternalEngine engine((root / "contribution-too-wide").string(), cfg, tight, false, initial_identity());
+        engine.confirm_identity();
+        auto const writes = engine.stats().write_calls, syncs = engine.stats().syncs;
+        auto const allowance = cfg.scratch_writes->remaining();
+        require(!engine.prepare_contributions(8, 1u << 18) &&
+            engine.stats().write_calls == writes && engine.stats().syncs == syncs &&
+            cfg.scratch_writes->remaining() == allowance && !cfg.scratch_writes->peak_reserved_bytes(),
+            "oversized contribution batch consumed scratch before declining the grant");
+        auto input = engine.prepare_contributions(1, 1u << 18);
+        require(input && cfg.scratch_writes->peak_reserved_bytes() == input->reserved_bytes(),
+            "oversized batch blocked a fitting single contribution");
+        // Measure the actual allocation on this filesystem. One byte less
+        // still fits the logical payload but cannot hold the rounded summary.
+        tight.scratch.resize(1); tight.scratch.front().capacity_bytes = input->reserved_bytes() - 1;
+        ExternalEngine limited((root / "contribution-rounding").string(), cfg, tight, false, initial_identity());
+        limited.confirm_identity();
+        auto const before = limited.stats();
+        auto const remaining = cfg.scratch_writes->remaining();
+        require(!limited.prepare_contributions(1, 1u << 18) &&
+            limited.stats().write_calls == before.write_calls && limited.stats().syncs == before.syncs &&
+            cfg.scratch_writes->remaining() == remaining,
+            "contribution input spent scratch writes before admitting its rounded summary");
+    }
+    {
+        // A wide request would normally combine the two committed runs
+        // to free a slot. The payload cannot fit even after that rewrite.
+        auto tight = ext; tight.fan_in = 4;
+        for (auto& grant : tight.scratch) grant.capacity_bytes = 2 * 1024 * 1024;
+        auto cfg = config(); cfg.scratch_writes = std::make_shared<ScratchWriteBudget>(16u << 20);
+        ExternalEngine engine((root / "contribution-compaction").string(), cfg, tight, false, initial_identity());
+        engine.confirm_identity();
+        for (size_t i = 0; i < 2; ++i)
+            require(engine.append(Members(raw).subspan(i, 1)).accepted, "could not stage the two committed runs");
+        auto const before = engine.stats();
+        auto const remaining = cfg.scratch_writes->remaining();
+        require(!engine.prepare_contributions(ExternalEngine::max_runs - 1, 1u << 18) &&
+            engine.stats().merge_passes == before.merge_passes && engine.stats().write_calls == before.write_calls &&
+            cfg.scratch_writes->remaining() == remaining, "impossible contribution batch rewrote the committed prefix");
+        require(bool(engine.prepare_contributions(1, 1u << 18)), "oversized request blocked a smaller retry");
+    }
+    {
         auto cfg = config();
         cfg.memory_limit_bytes = ExternalEngine::memory_bytes(18, cfg, ext, 1) +
             ExternalEngine::contribution_input_memory_bytes(cfg, 1) - 1;
@@ -3204,6 +3358,19 @@ try
             extent_error = 0;
         }
         require(contents(root / "portable-reserve") == reference, "reservation fallback changed committed group bytes");
+        {
+            ExternalEngine engine((root / "portable-external").string(), config(), ext, false, initial_identity());
+            engine.confirm_identity();
+            require(engine.append(input.subspan(0, 1)).accepted, "external reservation fallback rejected a fresh group");
+            engine.finish();
+            auto const scratch = engine.scratch_service(), destination = engine.destination_service();
+            auto const& stats = engine.stats();
+            require(stats.written_bytes == scratch.written_bytes + destination.written_bytes &&
+                    stats.write_calls == scratch.write_calls + destination.write_calls &&
+                    stats.write_ns == scratch.write_ns + destination.write_ns,
+                "external reservation writes disagreed with scratch and destination service totals");
+            require(engine.release_completed(), "external reservation fallback retained scratch");
+        }
         extent_error = EINVAL; low_copy_space = true; queried_existing_extents = true;
         auto check_rejection = [&](auto& engine, fs::path const& path) {
             engine.confirm_identity();
@@ -3243,18 +3410,23 @@ try
         ScratchWriteBudget allowance(8192);
         auto* device = allowance.counter(1, "storage");
         require(allowance.counter(1, "alias") == device && allowance.counter(2, "other") != device, "scratch filesystem accounting");
-        external_detail::IOContext limited{"segment", nullptr, nullptr, nullptr, nullptr, &allowance, device};
-        external_detail::write(file.fd, 0, header, nullptr, limited);
-        require(allowance.remaining() == 8192 - header.size(), "a scratch header escaped the allowance");
-        external_detail::reserve_file(file.fd, 8192, limited);
+        ScratchWriteBudget::Forecast forecast{8192};
+        external_detail::IOContext limited{"segment", nullptr, nullptr, nullptr, nullptr, &allowance, device, &forecast.written};
+        Stats stats;
+        external_detail::write(file.fd, 0, header, &stats, limited);
+        require(allowance.remaining() == 8192 - header.size() && forecast.remaining() == allowance.remaining(),
+            "a scratch header escaped the allowance or forecast");
+        external_detail::reserve_file(file.fd, 8192, &stats, limited);
         require(!allowance.remaining(), "a portable reservation escaped the scratch allowance");
         failed = false;
-        try { external_detail::write(file.fd, 8192, header, nullptr, limited); }
+        try { external_detail::write(file.fd, 8192, header, &stats, limited); }
         catch (std::runtime_error const& error) { failed = std::string(error.what()).find("--scratch-write-limit") != std::string::npos; }
         require(failed, "a scratch writer silently exceeded the allowance");
         auto const writes = allowance.writes();
         require(writes.size() == 1 && writes[0].first == "storage" && writes[0].second == 8192,
             "filesystem totals lost a reservation or counted a rejected write");
+        require(stats.written_bytes == writes[0].second && forecast.written.load() == stats.written_bytes && !forecast.remaining(),
+            "external write statistics lost a reservation or counted a rejected write");
         ScratchWriteBudget concurrent(4097);
         std::atomic<unsigned> written{};
         {
@@ -3316,7 +3488,7 @@ try
             "external reservation fallback lost the segment header or extent");
         auto cancelled = config(); cancelled.cancelled = [] { return true; };
         bool interrupted = false;
-        try { external_detail::reserve_file(file.fd, 16384, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
+        try { external_detail::reserve_file(file.fd, 16384, &stats, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
         catch (ConstructionInterrupted const&) { interrupted = true; }
         require(interrupted && contents(segment) == data, "cancelled reservation changed its segment or lost its interruption");
         // Interrupt after the first extension write. A libc-emulated
@@ -3324,18 +3496,24 @@ try
         cancelled.cancelled = [&] { return fs::file_size(segment) > data.size(); };
         interrupted = false;
         auto const requested = data.size() + (2u << 20);
-        try { external_detail::reserve_file(file.fd, requested, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
+        try { external_detail::reserve_file(file.fd, requested, &stats, {"segment", nullptr, nullptr, nullptr, &cancelled}); }
         catch (ConstructionInterrupted const&) { interrupted = true; }
         auto const partial = contents(segment);
         require(interrupted && partial.size() > data.size() && partial.size() < requested &&
                 std::equal(data.begin(), data.end(), partial.begin()),
             "interruption between reservation writes lost the prefix or consumed the full allowance");
-        external_detail::reserve_file(file.fd, requested);
+        require(stats.written_bytes == partial.size(), "interrupted reservation miscounted completed writes");
+        external_detail::reserve_file(file.fd, requested, &stats);
         auto const complete = contents(segment);
         require(complete.size() == requested && std::equal(data.begin(), data.end(), complete.begin()) &&
                 std::all_of(complete.begin() + data.size(), complete.end(), [](auto byte) { return byte == 0; }),
             "retry did not preserve existing bytes and complete the zero-filled extension");
+        require(stats.written_bytes == requested, "reservation retry counted the existing prefix twice");
         reject_native_reservation = false;
+        auto const before = stats;
+        external_detail::reserve_file(file.fd, requested, &stats);
+        require(stats.written_bytes == before.written_bytes && stats.write_calls == before.write_calls &&
+                stats.write_ns == before.write_ns, "reserving an allocated extent reported an extra write");
     }
     if (reservation_only)
     { fs::remove_all(root); std::cout << "filesystem reservation fallback tests passed\n"; return 0; }

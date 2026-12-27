@@ -130,9 +130,9 @@ PipelineDeviceAssignment select_pipeline_devices(std::vector<int> const& device_
 
 namespace {
 
-// Each slot stays with one plot until the final stage copies its output.
+// T3 accumulates separately while it reads T2. Its final sort reuses the
+// retired metadata, which stays with this plot until the output is copied.
 struct BoundaryBuffers {
-    uint64_t* output = nullptr;
     uint64_t* meta = nullptr;
     uint32_t* keys = nullptr;
     uint32_t* xbits = nullptr;
@@ -142,7 +142,6 @@ struct BoundaryBuffers {
 
 void free_boundary(BoundaryBuffers& slot)
 {
-    if (slot.output)     (void)cudaFreeHost(slot.output);
     if (slot.meta)       (void)cudaFreeHost(slot.meta);
     if (slot.keys)       (void)cudaFreeHost(slot.keys);
     if (slot.xbits)      (void)cudaFreeHost(slot.xbits);
@@ -200,7 +199,7 @@ PipelineDeviceAssignment select_pipeline_devices(
         [&](auto tier) { return tier == tiers.front(); })))
         return select_pipeline_devices(device_ids); // all stages have the same admission requirements
 
-    int const section_bits = k < 28 ? 2 : k - 26;
+    constexpr int section_bits = plot_format::section_bits;
     auto const peer = peer_copy ? peer_boundary_bytes(match_phase_capacity(k, section_bits), depth) : 0;
     struct Budget { uint64_t free, tiny, minimal; };
     std::map<int, Budget> budgets;
@@ -250,7 +249,7 @@ public:
     {
         std::lock_guard<std::mutex> lk(m_);
         closed_ = true;
-        if (discard) q_ = {};
+        if (discard) while (!q_.empty()) q_.pop();
         cv_.notify_all();
     }
     // Returns -1 when channel is closed and empty.
@@ -283,9 +282,11 @@ std::vector<PipelineParallelSplitResult> run_pipeline_parallel_batch(
     PipelineReadyCallback                 on_ready,
     std::vector<PipelineStageStats>*      stage_stats,
     std::function<void(int, std::exception const&)> on_plot_error,
-    std::function<bool()>                 stop_claiming)
+    std::function<bool()>                 stop_claiming,
+    std::function<void()>                 on_plot_start)
 try
 {
+    if (stage_stats) stage_stats->clear();
     if (cfgs.empty()) return {};
     if (depth < 1) depth = 1;
     if (depth > static_cast<int>(cfgs.size())) {
@@ -322,7 +323,7 @@ try
         max_strength = std::max(max_strength, c.strength);
     }
 
-    int const num_section_bits = (k0 < 28) ? 2 : (k0 - 26);
+    constexpr int num_section_bits = plot_format::section_bits;
     auto const cap = match_phase_capacity(k0, num_section_bits);
 
     // Per-stage role (which streaming-pipeline phase boundary to use).
@@ -361,7 +362,7 @@ try
         }
     }
 
-    // Host columns and output use portable pinned memory. For a direct
+    // Host columns use portable pinned memory. For a direct
     // two-stage T2 handoff the receiver owns two additional device columns.
     bool const peer_copy = plot_runtime_options().pipeline_peer_copy && N == 2;
     CudaPeerAccess peers(peer_copy);
@@ -401,7 +402,6 @@ try
         ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(storage);
     };
     for (auto& buf : bufs) {
-        allocate(buf.output, cap, false, "stage pinned output");
         allocate(buf.meta, cap, false, "stage pinned metadata");
         allocate(buf.xbits, cap, false, "stage pinned xbits");
         allocate(buf.keys, cap, false, "stage pinned keys");
@@ -443,6 +443,9 @@ try
     std::atomic<int> ready_count{0};
 
     using clock = std::chrono::steady_clock;
+    // Every successful receive follows the initial slot sends, which
+    // publish this timestamp to the other stage threads.
+    clock::time_point ready_at;
     auto since = [](clock::time_point t0) {
         return std::chrono::duration<double>(clock::now() - t0).count();
     };
@@ -469,8 +472,10 @@ try
                 // Device binding and admission are complete on this stage. When the last stage gets
                 // here the rig is warm; tell the caller so it can stamp its
                 // measurement epoch after setup rather than before it.
+                st.tier = roles[s].tier;
                 if (ready_count.fetch_add(1, std::memory_order_acq_rel) == N - 1) {
                     if (on_ready) on_ready();
+                    ready_at = clock::now();
                     // No row may start until every stage admits the shape.
                     for (int i = 0; i < depth; ++i) channels[0]->send(i);
                 }
@@ -480,23 +485,21 @@ try
                 std::size_t plot_idx = 0;
 
                 for (;;) {
-                    // Starved: nothing upstream has handed us. On the first
-                    // stage this is the free-slot channel, so it means the
-                    // pipeline is full — which is backpressure, not starvation.
-                    // Reported as starved either way; the first stage's number
-                    // is read as "how long I waited for a slot to free up".
                     auto const t_recv = clock::now();
                     int const slot = channels[s]->recv();
-                    st.starved_seconds += since(t_recv);
                     if (slot < 0) break;
 
                     int cfg_idx;
                     if (is_first) {
                         if (plot_idx >= cfgs.size() || (stop_claiming && stop_claiming())) break;
                         cfg_idx = static_cast<int>(plot_idx++);
+                        if (on_plot_start) on_plot_start();
                     } else {
                         cfg_idx = slot_state[slot].cfg_idx;
                     }
+                    // Ignore setup and the final receive that only observes
+                    // shutdown. A successful slot always has a ready time.
+                    st.wait_seconds += since(std::max(ready_at, t_recv));
 
                     StreamingPinnedScratch sc{};
                     sc.tiny_mode          = (roles[s].tier == PipelineStageTier::Tiny);
@@ -524,12 +527,10 @@ try
                         sc.t1_count_in = sc.t2_count_in = 0;
                     }
 
-                    // Busy: this stage's own GPU work. The bottleneck stage is
-                    // the one whose busy time approaches the whole run's wall.
                     auto const t_busy = clock::now();
                     GpuPipelineResult r;
                     try {
-                        r = run_gpu_pipeline_streaming(cfgs[cfg_idx], bufs[slot].output, cap, sc);
+                        r = run_gpu_pipeline_streaming(cfgs[cfg_idx], sc.shared_output(), cap, sc);
                     } catch (std::exception const& e) {
                         if (!on_plot_error) throw;
                         if (auto const* error = dynamic_cast<CudaError const*>(&e)) {
@@ -537,6 +538,7 @@ try
                             (void)cudaGetLastError();
                         }
                         check_cuda(cudaStreamSynchronize(nullptr), "drain failed pipeline stage");
+                        st.busy_seconds += since(t_busy);
                         on_plot_error(cfg_idx, e);
                         channels[0]->send(slot);
                         continue;
@@ -553,32 +555,19 @@ try
                         // (start_at_*) and writes new counts otherwise.
                         slot_state[slot].t1_count = r.t1_count;
                         slot_state[slot].t2_count = r.t2_count;
-                        // Blocked: downstream has no free slot, so it is slower
-                        // than we are and we are waiting on it. A large number
-                        // here means the bottleneck is BELOW this stage.
-                        auto const t_send = clock::now();
                         channels[s + 1]->send(slot);
-                        st.blocked_seconds += since(t_send);
                     } else {
                         // Final stage: capture fragments + recycle slot.
+                        auto const t_handoff = clock::now();
                         auto frags = r.fragments();
                         results[cfg_idx].fragments_storage.assign(
                             frags.begin(), frags.end());
                         results[cfg_idx].t1_count = r.t1_count;
                         results[cfg_idx].t2_count = r.t2_count;
                         results[cfg_idx].t3_count = r.t3_count;
-                        // Phase 2.1f: signal completion so the caller's
-                        // writer thread (if any) can overlap FSE+disk
-                        // with subsequent plots' GPU work. Move the
-                        // result into the callback to avoid a ~240 MB
-                        // fragments copy at k=28 — the orchestrator's
-                        // returned results[cfg_idx] is left hollow,
-                        // which is documented contract for callers
-                        // that wire a callback.
-                        if (on_plot_complete) {
-                            on_plot_complete(cfg_idx,
-                                             std::move(results[cfg_idx]));
-                        }
+                        if (on_plot_complete)
+                            on_plot_complete(cfg_idx, std::move(results[cfg_idx]));
+                        st.handoff_seconds += since(t_handoff);
                         channels[0]->send(slot);
                     }
                 }

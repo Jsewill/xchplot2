@@ -14,6 +14,7 @@
 #include "gpu/MatchCandidates.cuh"
 #include "gpu/MatchIndex.cuh"
 #include "gpu/T2Kernel.cuh"
+#include "host/PlotParameters.hpp"
 
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -25,10 +26,11 @@ template __global__ void index_targets(uint32_t const*, uint64_t, uint64_t const
 
 T2MatchParams make_t2_params(int k, int strength)
 {
+    validate_plot_parameters(k, strength);
     T2MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
-    p.num_section_bits      = (k < 28) ? 2 : (k - 26);
+    p.num_section_bits      = plot_format::section_bits;
     p.num_match_key_bits    = strength; // T2 uses strength match_key bits
     p.num_match_target_bits = k - p.num_section_bits - p.num_match_key_bits;
     if (supported_plot_parameters(k, strength))

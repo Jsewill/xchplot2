@@ -4,7 +4,10 @@
 #pragma once
 #include "host/GroupEngine.hpp"
 #include "host/GroupFarmInventory.hpp"
+#include <bitset>
 #include <charconv>
+#include <cstddef>
+#include <cstring>
 #include <map>
 #include <tuple>
 
@@ -26,9 +29,10 @@ public:
         uint16_t members = 0;
         file_io::Stat file{}; // Ordinary ReFS readers retain the full native file ID.
         bool move_pending = false;
+        bool needs_external_checkpoint = false;
     };
 private:
-    enum class Entry { published, staged, legacy_partial, external, reserved };
+    enum class Entry { published, staged, legacy_partial, external, reserved, unrecognized };
     struct Candidate
     {
         Observation observed;
@@ -39,8 +43,9 @@ private:
         std::optional<uint64_t> internal_ordinal;
     };
     std::multimap<Key, Candidate> candidates_, pending_;
+    std::bitset<256> collections_;
     uint64_t memory_ = 0;
-    bool moves_ = false;
+    bool moves_ = false, root_auxiliary_ = false, nested_auxiliary_ = false;
     Path unreadable_;
     static bool read(int fd, std::span<uint8_t> data, size_t offset)
     {
@@ -54,6 +59,36 @@ private:
         }
         return true;
     }
+    // A damaged signature can hide an otherwise identifiable publication.
+    // The remaining fields can exclude an assignment, never confirm it.
+    static bool possible_group(Header const& header, uint64_t bytes, Entry location)
+    {
+        return header.magic == PlotGroupFile::MAGIC ||
+            (location == Entry::published && header.version == PlotGroupFile::FORMAT_VERSION &&
+                pos2gpu::supported_plot_parameters(header.k, header.strength) && header.group_size &&
+                header.chunk_index_offset >= sizeof(Header) + header.memo_length && header.chunk_index_offset < bytes);
+    }
+    // Raw assembly inputs share the group fields through meta_group. Their
+    // member index can look like a group size. Check both ends of the raw
+    // index on the held file before ruling out a damaged group signature.
+    static bool raw_member(int fd, Header const& header, uint64_t bytes)
+    {
+        if (std::memcmp(&header.magic, PlotFile::MAGIC, sizeof(header.magic)) ||
+            header.version != PlotFile::FORMAT_VERSION) return false;
+        constexpr auto memo = offsetof(Header, chunk_index_offset);
+        auto const index = memo + 1 + reinterpret_cast<uint8_t const*>(&header)[memo];
+        std::array<uint64_t, 2> prefix{};
+        if (!read(fd, {reinterpret_cast<uint8_t*>(prefix.data()), sizeof(prefix)}, index)) return false;
+        auto const [count, first] = prefix;
+        if (!count || count > (uint64_t{1} << (header.k - PlotFile::CHUNK_SPAN_RANGE_BITS)) ||
+            first != index + sizeof(uint64_t) * (count + 1) || first > bytes ||
+            bytes - first < count * sizeof(uint64_t)) return false;
+        uint64_t last = 0, length = 0;
+        return read(fd, {reinterpret_cast<uint8_t*>(&last), sizeof(last)}, first - sizeof(last)) &&
+            last >= first && last <= bytes - sizeof(length) &&
+            read(fd, {reinterpret_cast<uint8_t*>(&length), sizeof(length)}, last) &&
+            length == bytes - last - sizeof(length);
+    }
 #ifdef _WIN32
     using GroupFields = std::tuple<std::array<uint8_t, 32>, uint8_t, uint8_t, uint8_t>;
     std::map<GroupFields, Path> unpinned_groups_;
@@ -61,20 +96,28 @@ private:
     // A log or another active plot can share reads while declining the inventory
     // pin. Read the fixed identity fields twice, allowing unrelated payload writes.
     // A shared handle can exclude an assignment but cannot establish a match.
-    static std::optional<Header> shared_header(Path const& path, file_io::Stat const& named)
+    static bool shared_header(Path const& path, file_io::Stat const& named, Entry location, std::optional<GroupFields>& group)
     {
         auto const use = file_io::FileUse::ordinary;
         int const fd = file_io::open_file(path, file_io::read_only | file_io::no_follow | file_io::close_on_exec, 0600, use);
-        if (fd < 0) return {};
+        if (fd < 0) return false;
         farm::inventory_detail::Handle file(fd);
         file_io::Stat opened{}, current{};
         Header first{}, last{};
         auto const observed = [&](Header& h) { return file_io::read_at(fd, &h, sizeof(h), 0) == file_io::Count(sizeof(h)); };
-        if (!observed(first) || file_io::inspect_fd(fd, &opened, use) || !file_io::same_file(opened, named) ||
-            !observed(last) || first.magic != last.magic ||
-            (first.magic == PlotGroupFile::MAGIC && group_fields(first) != group_fields(last)) ||
-            file_io::inspect_link(path, &current, use) || !file_io::same_file(opened, current)) return {};
-        return first;
+        if (!observed(first) || file_io::inspect_fd(fd, &opened, use) || !file_io::same_file(opened, named)) return false;
+        bool const possible = possible_group(first, opened.st_size, location);
+        try
+        {
+            if (possible && (first.magic == PlotGroupFile::MAGIC || !raw_member(fd, first, opened.st_size)))
+                group = group_fields(first);
+        }
+        catch (std::system_error const&) { return false; }
+        if (!observed(last) || first.magic != last.magic ||
+            file_io::inspect_link(path, &current, use) || !file_io::same_file(opened, current) ||
+            possible != possible_group(last, current.st_size, location)) return false;
+        if (first.magic == PlotGroupFile::MAGIC) return group_fields(first) == group_fields(last);
+        return !possible || (opened.st_size == current.st_size && !std::memcmp(&first, &last, sizeof(first)));
     }
 #endif
 public:
@@ -109,19 +152,63 @@ public:
         return value && value->header.group_id == h.group_id && value->header.k == h.k &&
             value->header.strength == h.strength && value->header.meta_group == h.meta_group && value->memo == expected.memo;
     }
+    static std::string ambiguous_partial(Path const& target)
+    {
+        auto const name = file_io::path_text(target);
+        return "Cannot distinguish the sealed group at " + name + ".partial from an older private checkpoint. "
+            "If you renamed a finished plot, move it to an unused .gplot name and retry. "
+            "If its writer was interrupted, resume the original writer at " + name;
+    }
     explicit GroupOutputIndex(Path const& directory, uint64_t memory_limit,
         std::function<bool()> const& cancelled = {}, std::span<Path const> other_roots = {},
         file_io::FileUse use = file_io::FileUse::group, bool include_work = false)
+        : root_auxiliary_(!include_work), nested_auxiliary_(!include_work)
     {
         Root root(directory, use);
         auto const root_info = farm::inventory_detail::stat(root.handle, use);
 #ifdef __linux__
         auto const mount = farming_mount_id(root.handle.fd);
 #endif
+        // A negative hint saves two filesystem calls per other destination
+        // for each ordinary subdirectory. Confirm every hit with a fresh
+        // check, including exact spellings and previously unavailable roots.
+        std::unique_ptr<file_io::Stat[]> root_info_cache;
+        auto cache_roots = [&] {
+#ifdef __linux__
+            // FUSE may assign a new inode after forgetting a lookup.
+            struct statfs filesystem{};
+            if (::fstatfs(root.handle.fd, &filesystem) || uint32_t(filesystem.f_type) == file_io::fuse_magic) return;
+#endif
+            try { root_info_cache = std::make_unique<file_io::Stat[]>(other_roots.size()); }
+            catch (std::bad_alloc const&) { return; }
+            for (size_t i = 0; i < other_roots.size(); ++i)
+            {
+                if (cancelled && cancelled()) throw ConstructionInterrupted{};
+                if (file_io::inspect_link(other_roots[i], &root_info_cache[i])) root_info_cache[i] = {};
+            }
+        };
+        bool probed = false;
+        auto selected = [&](Path const& path, file_io::Stat const& named, uint64_t room) {
+            if (!probed && !other_roots.empty() && other_roots.size() <= room / sizeof(file_io::Stat))
+            {
+                probed = true;
+                cache_roots();
+            }
+            for (size_t i = 0; i < other_roots.size(); ++i)
+            {
+                if (other_roots[i] == path) return true;
+                if (root_info_cache && root_info_cache[i].st_mode && !file_io::same_file(root_info_cache[i], named)) continue;
+                if (publication::same_entry(other_roots[i], path)) return true;
+            }
+            return false;
+        };
+        auto remaining = [&](size_t depth) {
+            return memory_limit - std::min(memory_limit, memory_ + (depth + 1) * 4096);
+        };
         auto charge = [&](uint64_t bytes, size_t depth) {
-            require(bytes <= memory_limit - std::min(memory_limit, memory_ + (depth + 1) * 4096),
-                "public plot identity index exceeds --max-host-ram");
+            require(bytes <= remaining(depth), "public plot identity index exceeds --max-host-ram");
             memory_ += bytes;
+            if (root_info_cache && other_roots.size() > remaining(depth) / sizeof(file_io::Stat)) root_info_cache.reset();
         };
         auto observe = [&](Root const& parent, Path const& name, file_io::Stat const& before,
             Path const& logical, Entry location, size_t depth)
@@ -133,13 +220,14 @@ public:
             catch (std::runtime_error const&)
             {
 #ifdef _WIN32
-                if (auto const h = shared_header(path, named))
+                std::optional<GroupFields> group;
+                if (shared_header(path, named, location, group))
                 {
-                    if (h->magic == PlotGroupFile::MAGIC && !unpinned_groups_.contains(group_fields(*h)))
+                    if (group && !unpinned_groups_.contains(*group))
                     {
                         charge(sizeof(decltype(unpinned_groups_)::value_type) + 256 +
                             2 * path.native().size() * sizeof(Path::value_type), depth);
-                        unpinned_groups_.emplace(group_fields(*h), path);
+                        unpinned_groups_.emplace(*group, path);
                     }
                     return;
                 }
@@ -162,7 +250,12 @@ public:
             try
             {
                 if (!read(source.handle.fd, {reinterpret_cast<uint8_t*>(&header), sizeof(header)}, 0) ||
-                    header.magic != PlotGroupFile::MAGIC) return;
+                    !possible_group(header, stamp.bytes, location)) return;
+                if (header.magic != PlotGroupFile::MAGIC)
+                {
+                    if (raw_member(source.handle.fd, header, stamp.bytes)) return;
+                    location = Entry::unrecognized;
+                }
                 // An interrupted installation can leave its zero-member bootstrap
                 // under a random temporary name. It contains no completed work.
                 if (location == Entry::reserved && !header.group_size && bootstrap_version(header.version) &&
@@ -199,6 +292,15 @@ public:
                     }
                 if (internal || observed.move_pending || header.version != PlotGroupFile::FORMAT_VERSION || !header.group_size)
                     location = Entry::staged;
+                else if (include_work && parent.path == root.path && publication::plot_suffix(logical))
+                {
+                    // An interrupted external writer can leave a sealed
+                    // payload without an ordinal binding. Only its own
+                    // checkpoint can prove this is private work. Defer
+                    // inspection until the saved identity matches.
+                    observed.needs_external_checkpoint = true;
+                    location = Entry::staged;
+                }
                 else observed.path = path;
             }
             if (location == Entry::staged && !include_work) return;
@@ -210,6 +312,7 @@ public:
                 2 * observed.path.native().size() * sizeof(Path::value_type), depth);
             (location == Entry::staged ? pending_ : candidates_).emplace(Key{header.group_id.data(), header.meta_group},
                 Candidate{std::move(observed), header.k, header.strength, std::move(memo), complete_memo, location, internal});
+            collections_.set(header.meta_group);
         };
         auto external_work = [&](Root const& directory, std::string const& filename)
         {
@@ -254,6 +357,7 @@ public:
         {
             require(depth <= 256 && (depth + 1) * 4096 <= memory_limit - std::min(memory_, memory_limit),
                 "public plot directory depth exceeds its inspection budget");
+            if (root_info_cache && other_roots.size() > remaining(depth) / sizeof(file_io::Stat)) root_info_cache.reset();
             auto visit = [&](Path const& name)
             {
                 if (cancelled && cancelled()) throw ConstructionInterrupted{};
@@ -264,13 +368,19 @@ public:
 #else
                 auto const result = ::fstatat(parent.handle.fd, name.c_str(), &named, AT_SYMLINK_NOFOLLOW);
 #endif
+                auto& possible_auxiliary = depth ? nested_auxiliary_ : root_auxiliary_;
+                if (result || named.st_dev != root_info.st_dev) possible_auxiliary = true;
                 if (result && errno == ENOENT) return;
                 if (result) { if (unreadable_.empty()) unreadable_ = path; return; }
                 if (named.st_dev != root_info.st_dev) return;
                 auto const filename = writer_filename(name);
+                // Match all names that output_auxiliary might open, including
+                // malformed or empty holders. This is only a negative filter.
+                auto const kind = farm_metadata_detail::group_work_kind(path, true);
+                if (kind == farm_metadata_detail::GroupWork::index || filename.ends_with(".external") ||
+                    filename.find(publication::retired_suffix) != filename.npos) possible_auxiliary = true;
                 if (file_io::is_directory(named.st_mode))
                 {
-                    auto const kind = farm_metadata_detail::group_work_kind(path, true);
                     if (include_work && !external && kind == farm_metadata_detail::GroupWork::index)
                     {
                         publication::for_each_entry(parent.path, [](Path const&) { return true; },
@@ -290,9 +400,7 @@ public:
                             });
                     }
                     if (kind != farm_metadata_detail::GroupWork::none ||
-                        farming_metadata_namespace(path, true) ||
-                        std::any_of(other_roots.begin(), other_roots.end(), [&](Path const& entry)
-                        { return publication::same_entry(entry, path); })) return;
+                        farming_metadata_namespace(path, true) || selected(path, named, remaining(depth))) return;
                     std::optional<Root> child;
                     try { child.emplace(path, use); }
                     catch (std::runtime_error const&)
@@ -377,8 +485,23 @@ public:
     }
     size_t size() const { return candidates_.size(); }
     size_t pending_size() const { return pending_.size(); }
+    // A negative filter for find() and find_pending(). Unreadable entries
+    // still require their regular inventory checks before admitting work.
+    std::bitset<256> const& indexed_collections() const { return collections_; }
+    bool may_have_auxiliary(Path const& relative) const
+    {
+        // Ordinary sealed outputs only look for scratch beside the file.
+        return (relative.has_parent_path() ? nested_auxiliary_ : root_auxiliary_) ||
+            moves_ || !pending_.empty() || !unreadable().empty();
+    }
     bool contains_collection(std::array<uint8_t, 32> const& group, uint8_t collection) const
     {
+#ifdef _WIN32
+        // A collection is occupied regardless of the writer's k or strength.
+        auto const active = unpinned_groups_.lower_bound({group, collection, 0, 0});
+        if (active != unpinned_groups_.end() && std::get<0>(active->first) == group && std::get<1>(active->first) == collection)
+            return true;
+#endif
         Key const key{group, collection};
         return candidates_.contains(key) || pending_.contains(key);
     }
@@ -429,16 +552,16 @@ private:
             require(candidate.complete_memo, "truncated group memo at a possible saved plot location " +
                 file_io::path_text(plot.path) + ". Preserve this file and restore the original from backup");
             if (expected.memo != candidate.memo) continue;
+            require(candidate.location != Entry::unrecognized, "A file with the expected group identity has an unrecognized header at " +
+                file_io::path_text(plot.path) + ". Preserve it outside the destination, then restore a verified backup or resume the saved job.");
             require(!candidate.internal_ordinal || candidate.internal_ordinal == ordinal,
                 "The sealed partial at " + file_io::path_text(plot.path) + ".partial has a different ordinal from its saved assignment. "
                 "If you renamed a finished group, move it to an unused .gplot name and retry. Otherwise resume its original writer");
             require(candidate.location != Entry::external, "Found the saved group inside an external checkpoint directory at " +
                 file_io::path_text(plot.path) + ". If you moved a finished plot there, return it to a public path in its saved "
                 "destination and retry. Leave the checkpoint with its original writer");
-            require(candidate.location != Entry::legacy_partial, "Cannot distinguish the sealed group at " + file_io::path_text(plot.path) +
-                " from an older private checkpoint. If you renamed a finished plot, move it to an unused .gplot name and retry. "
-                "If its writer was interrupted, resume the original writer at " +
-                file_io::path_text(plot.path.parent_path() / plot.path.stem()));
+            if (candidate.location == Entry::legacy_partial)
+                throw std::runtime_error(ambiguous_partial(plot.path.parent_path() / plot.path.stem()));
             require(moves || !plot.move_pending, "an interrupted group move at " + file_io::path_text(plot.path) +
                 " needs its original writer. Resume the saved job to finish publishing it");
             require(plot.links == 1 || (moves && plot.move_pending && plot.links == 2),

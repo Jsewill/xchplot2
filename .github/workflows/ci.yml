@@ -2,21 +2,24 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore: &ignored-paths
-      - '.github/workflows/lint.yml'
-      - '.github/workflows/pages.yml'
-      - 'site/**'
-      - '.github/workflows/release.yml'
-      - 'ci/release/**'
-      - '.github/actionlint.*'
-      - '.github/dependabot.yml'
-      - '**/*.md'
-      - '.markdownlint*'
-      - '_typos.toml'
-      - 'scripts/test/docs.py'
+    paths: &checked-paths
+      - '**'
+      - '!.github/workflows/lint.yml'
+      - '!.github/workflows/pages.yml'
+      - '!site/**'
+      - 'site/market.json'
+      - '!.github/workflows/release.yml'
+      - '!ci/release/**'
+      - 'ci/release/qualification-tools.py'
+      - '!.github/actionlint.*'
+      - '!.github/dependabot.yml'
+      - '!**/*.md'
+      - '!.markdownlint*'
+      - '!_typos.toml'
+      - '!scripts/test/docs.py'
   push:
     branches: [main]
-    paths-ignore: *ignored-paths
+    paths: *checked-paths
   workflow_dispatch:
 
 permissions:
@@ -70,51 +73,59 @@ jobs:
               - '.github/workflows/ci.yml'
               - 'CMakeLists.txt'
               - 'cmake/{BuildVersion,HostTests,Pos2CpuInstructions,RegisterTests}.cmake'
+              - 'backends/cuda/src/gpu/CudaDeviceList.hpp'
               - 'backends/cuda/src/host/**'
               - 'backends/cuda/tools/parity/**'
               - 'scripts/test/host-tests.sh'
-              - 'src/host/{Batch*,BenchStats,BoundedProofSampling,Cancel,ConfigFile,GpuBufferPool,GpuCleanup,GpuDrainPolicy,GpuDrainTrial,GpuPipeline,GpuPlotter}.hpp'
-              - 'src/host/{ComputeIdentity,ComputeNetwork,ComputePool,ComputeSession,ComputeWorker}.hpp'
-              - 'src/host/{CpuPlotMemory,HostCgroup,HostMemory}.hpp'
-              - 'src/host/{GroupCalibrationProcess,GroupComputeSettings,GroupDashboard*,GroupFarmComputeResources,GroupFarmFile,GroupFarmMetadata,GroupFarmResources,GroupFillForecast,GroupScratchBudget}.hpp'
-              - 'src/host/{GroupFarming,GroupFile,GroupGpu,GroupHarvesterProfile,GroupNativeIdentity,GroupOptions,GroupPacked,GroupPlotter,GroupPublication}.hpp'
-              - 'src/host/{HostGuard,HostPinnedPool,HostRamPolicy,Json,MultiGpuPipelineParallel,MultiGpuShardBufferPool,NumaTopology,PlotFileWriterParallel,PlotOutputTemp,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,Spill*,TempFile,Utf8,VerifyCandidateSearch,Vram*,WindowsFile}.hpp'
+              - 'src/host/{BandedMatch,BandTransfer,Batch*,BenchStats,BoundedProofSampling,Cancel,ConfigFile}.hpp'
+              - 'src/host/{ComputeAddress,ComputeGenerationWindow,ComputeIdentity,ComputeNetwork,ComputePool,ComputePoolChoice,ComputeSession,ComputeWorker}.hpp'
+              - 'src/host/{CpuPlotMemory,CpuPlotTuning,CpuTableStorage,CpuWorkerPlan,DashboardAppearance,DashboardPreferences,FileReservation,FragmentMerge}.hpp'
+              - 'src/host/{GpuBufferPool,GpuCleanup,GpuDrainPolicy,GpuDrainTiming,GpuDrainTrial,GpuPipeline,GpuPlotter,GpuReplay}.hpp'
+              - 'src/host/{GroupCalibrationProcess,GroupComputeSettings,GroupDashboard*,GroupFarmComputeResources,GroupFarmFile,GroupFarmMetadata,GroupFarmPace,GroupFarmResources,GroupFarmService,GroupFillForecast,GroupScratchBudget}.hpp'
+              - 'src/host/{GroupFarming,GroupFile,GroupGpu,GroupGpuReplay,GroupHarvesterProfile,GroupMergerfsFile,GroupMounts,GroupNativeIdentity,GroupOptions,GroupPacked,GroupPlotter,GroupPublication}.hpp'
+              - 'src/host/{HostCgroup,HostGuard,HostMemory,HostPinnedPool,HostRamPolicy,Json,MatchSizing,MultiGpuPipelineParallel,MultiGpuShardBufferPool,NumaTopology}.hpp'
+              - 'src/host/{PlotFileWriterParallel,PlotNames,PlotOutputTemp,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,ReplayBand,ReplayColumns,ReplayLayout,ResidentMatch,ResidentSizing}.hpp'
+              - 'src/host/{ShellArgument,Spill*,TempFile,Utf8,VerifyCandidateSearch,Vram*,WindowsFile}.hpp'
               - 'src/host/{BatchManifest,Cancel,ConfigFile,HostPinnedPool,HostRamPolicy,MultiGpuPipelineParallel,NumaTopology,TempFile}.cpp'
-              - 'src/gpu/{AsyncErrorLog,CudaHalfShim,DeviceIds,GpuSolverFilter,MatchDispatch,OpenClMemory,SpillTileReader,SyclAllocation,SyclDeviceList,TwoPhaseScratch}.hpp'
+              - 'src/gpu/{AsyncErrorLog,CudaHalfShim,DeviceIds,GpuDeviceList,GpuPci,GpuSolverFilter,MatchDispatch,OpenClMemory,PortableAttrs,SpillTileReader,SyclAllocation,SyclDeviceList,TwoPhaseScratch}.hpp'
               - 'keygen-rs/include/**'
               - 'tools/xchplot2/{cli,group_commands,group_options}.cpp'
-              - 'tools/xchplot2/{config_options,device_options,doctor,firewall_options,group_commands,plot_directory,runtime_options,size_options,verify_directory}.hpp'
+              - 'tools/xchplot2/{config_options,device_options,doctor,firewall_options,group_commands,pace_options,plot_directory,runtime_options,size_options,verify_directory}.hpp'
               - 'tools/parity/{bench_stats,bounded_proof_sampling,cli_host,group_calibration_process,group_compute_resources,group_farm_metadata,group_farm_resources,group_file,group_harvester_profile,host_guard,host_spill_policy,numa_topology,pipeline_control,spill_coverage,spill_engine,temp_file,verify_candidate_search,vram_budget,vram_probe}_test.cpp'
               - 'tools/parity/pipeline_control_test/**'
+              - 'tools/parity/resident_match_checks.hpp'
             python:
               - '.github/workflows/ci.yml'
               - '{CMakeLists.txt,Cargo.toml,Cargo.lock,build.rs,src/main.rs}'
-              - 'cmake/{TargetSelection,CudaArchitectures,AdaptiveCppDependencies,Install}.cmake'
-              - 'backends/cuda/{Cargo.toml,CudaArchitectures.cmake,build.rs,src/main.rs}'
+              - 'cmake/{TargetSelection,CudaArchitectures,CudaHostCompiler,AdaptiveCppDependencies,Install}.cmake'
+              - 'backends/cuda/{Cargo.toml,Build.cmake,build.rs,src/main.rs}'
               - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/build-container.sh'
               - 'scripts/install-deps.sh'
               - 'scripts/test/vram-tiers.sh'
               - 'scripts/test/{release,vram-tiers}.py'
-              - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,group-benchmark-test,compute-network,compute-network-test}.py'
+              - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,group-benchmark,group-benchmark-test,compute-network,compute-network-test}.py'
+              - 'ci/release/qualification-tools.py'
               - 'contrib/pos2-reference/group-benchmark.py'
             gpu-harness:
               - '.github/workflows/ci.yml'
               - 'cmake/{BuildVersion,Packaging,RecordCandidate}.cmake'
               - 'scripts/test/{gpu-ci,gpu-ci-test,release,vram-tiers}.py'
+              - 'ci/release/qualification-tools.py'
             group:
               - '.github/workflows/ci.yml'
-              - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,PatchedHeaders,RegisterTests}.cmake'
-              - 'contrib/pos2-reference/{CMakeLists.txt,*.cpp,plot-index-base.patch}'
+              - 'cmake/{GroupPlotter,GroupTests,ComputePool,ComputeWorker,PatchedHeaders,Pos2CpuInstructions,RegisterTests}.cmake'
+              - 'contrib/pos2-reference/{CMakeLists.txt,*.cpp,*.hpp,plot-index-base.patch}'
               - 'contrib/pos2-{inline-aes,plotter-output-move,solver-*,sparse-index,inclusive-range,worker-thread-limit}.patch'
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
               - 'tools/market/handoff.rs'
-              - 'src/host/{Group*,Compute*,BatchPlotter,BenchStats,CpuPlotMemory,CpuTables,GpuBufferPool,GpuCleanup,GpuPipeline,GpuPlotter,Json,MultiGpuPipelineParallel,NumaTopology,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,StreamingHostSort,Utf8,VramBudget,WindowsFile,WorkerGpuProcess}.hpp'
+              - 'src/host/{BatchGpuSelection,BatchOutputSlots,BatchPlotter,BenchStats,Compute*,ConfigFile,CpuPlot*,CpuReplay,CpuTable*,Dashboard*,FileReservation,FragmentMerge}.hpp'
+              - 'src/host/{GpuBufferPool,GpuCleanup,GpuPipeline,GpuPlotter,GpuReplay,Group*,HostCgroup,HostMatchOffsets,HostMemory,JoiningThread,Json,MatchSizing,MultiGpuPipelineParallel,NumaTopology}.hpp'
+              - 'src/host/{PlotFileWriterParallel,PlotNames,PlotOutputTemp,PlotParameters,PlotRuntimeOptions,PoolSizing,Random,ResidentSizing,SharedSnapshot,ShellArgument,SortedBin,StreamingHostSort,Utf8,VramBudget,WindowsFile,WorkerGpuProcess}.hpp'
               - 'src/host/{Compute*,GroupPlotter,NumaTopology}.cpp'
-              - 'src/host/{HostCgroup,HostMemory}.hpp'
-              - 'src/gpu/{AsyncErrorLog,DeviceIds,SyclDeviceList}.hpp'
+              - 'src/gpu/{AsyncErrorLog,DeviceIds,GpuDeviceList,GpuPci,MatchDispatch,SyclDeviceList,XsCandidateGpu}.hpp'
               - 'tools/xchplot2/{compute_broker,compute_worker,group_options,group_commands,group_reference}.cpp'
-              - 'tools/xchplot2/{compute_output,device_options,group_commands,runtime_options,size_options}.hpp'
+              - 'tools/xchplot2/{compute_broker_dashboard,compute_output,compute_worker_dashboard,device_options,group_commands,pace_options,runtime_options,size_options}.hpp'
               - 'tools/parity/compute_*'
               - 'tools/parity/group_{checkpoint_compatibility,codec,external,farming,gpu_output,inventory,merge,replot_resources,retirement,scratch,staging}_test.cpp'
               - 'tools/parity/group_farm_{control,membership,progress}_test.hpp'
@@ -270,8 +281,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: docker compose config --quiet
-        run: docker compose -f compose.yaml config --quiet
+      - name: Validate Compose and CPU and Intel toolkit selection
+        run: |
+          docker compose -f compose.yaml config --format json |
+            jq -e '[.services.cpu, .services.intel] | all(.build.args.XCHPLOT2_BUILD_CUDA == "OFF" and .build.args.INSTALL_CUDA_HEADERS == "0")'
 
   install-container-deps-dryrun:
     name: install-container-deps.sh — dry-run fixtures

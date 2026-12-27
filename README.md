@@ -21,6 +21,13 @@ the experimental **Metal** download supports single-member CPU and GPU plotting.
 
 ## Quick start
 
+To try xchplot2 without keys, [make a small practice plot](guides/first-plot.md)
+or [preview a farm layout](guides/first-plan.md).
+
+The farm commands below run on Linux and Windows. Both binary archives use
+`xchplot2`. If you installed native CUDA with [Cargo](INSTALL.md#cargo-install)
+or [CMake](INSTALL.md#build-native-cuda), use `xchplot2-cuda` in these examples.
+
 **Use a v2 Plot NFT for every PoS2 plot.** To farm on your own, choose
 self-pooling on that NFT. PoS2 has no equivalent to PoS1 original (OG) plots.
 
@@ -37,16 +44,19 @@ Keep your private keys and recovery phrase out of these commands.
 | `FARMER_KEY` | Farmer public key | `chia keys show` |
 | `POOL_ADDRESS` | **Pool contract address** for the chosen v2 Plot NFT | `chia plotnft show` |
 
+For ordinary `plot` and `fill` jobs, you can copy these two public values to
+a machine without Chia installed. [Replotting](#replot-a-full-pos1-farm) also
+needs access to your farming services.
+
 To start small, [make one file](guides/plot.md#create-and-resume-a-plot)
 or [limit a fill to one member](guides/fill.md#start-with-one-member).
 
 ### Fill drives with one remote worker
 
 **On the machine with the drives**, replace `/mnt/farm` with the parent of
-your mounted drives. A new `fill` selects eligible drives beneath it and
-keeps existing plots. **If there are no child mounts, it uses the parent
-itself.** Use `--discover-drives /mnt/farm` in place of the path to require
-mounted drives.
+your mounted drives. A new `fill` selects eligible drives beneath it.
+**If there are no child mounts, it uses the parent itself.** To require
+mounted drives, use `--discover-drives /mnt/farm` in place of the path.
 
 On a fresh setup with enough RAM, `fill` plots locally and advertises a
 compute pool on the LAN. This shares work independently of your Chia pool.
@@ -54,20 +64,29 @@ Reachable machines can join by default. On a shared network,
 [require approval](guides/compute.md#set-enrollment-policy) first.
 For local plotting only, add `--compute off`.
 
+`--no-replot` keeps existing plots and prevents a saved replot from
+resuming. To check the selected drives first, replace
+`--tui` with `--plan-only`. [Check configured destinations](guides/configuration.md#choose-a-different-destination)
+if you use the 0.17.0 archive.
+
 ```bash
-xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
+xchplot2 fill /mnt/farm --no-replot -f FARMER_KEY -c POOL_ADDRESS --tui
 ```
 
 **On the second machine**, run this while the fill is active. The worker
-needs only xchplot2 and network access to the plotting machine.
+needs xchplot2 and network access to the plotting machine. It needs no
+plotting keys.
 
 ```bash
 xchplot2 compute join
 ```
 
-Choose the intended pool if prompted. Leave the worker running. Press **3**
-on the plotting machine to see deliveries in **Workers**. Press **Ctrl-C**
-on the worker to stop lending. [Select a pool or check connectivity](guides/compute.md#start-the-pool-and-join-a-worker)
+Choose a pool if prompted. The worker remembers its pool. To choose another,
+run `xchplot2 compute join --tui`. Leave the command running while you lend.
+
+Press **3** on the plotting machine to see deliveries in **Workers**. Press
+**a** there for setup instructions. Press **Ctrl-C** on the worker to stop
+lending. [Select a pool or check connectivity](guides/compute.md#start-the-pool-and-join-a-worker)
 
 `--tui` is optional. Press **Enter** on an empty line during an interactive
 fill to open the dashboard and **q** to hide it. **Operations** counts
@@ -107,8 +126,12 @@ You can also [set a rate or finish date](guides/fill.md#pace-a-fill).
 
 **`plan` is optional.** `fill` plans automatically. These previews need
 no keys. Check the selected drives, estimated member counts and, for a
-replot, the early-deletion allowance. Use the same limits in the preview
-and the fill.
+replot, the early-deletion allowance.
+
+To preview a specific `fill`, add `--plan-only` to that command. The
+`plan` examples below use the `[plan]` section of your
+[configuration](guides/configuration.md#choose-a-configuration-file).
+Its destinations and limits can differ from those in `[fill]`.
 
 | Preview | Command |
 |---|---|

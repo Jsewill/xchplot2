@@ -26,7 +26,7 @@ static_assert(sizeof(T3PairingGpu) == 8, "must match pos2-chip T3Pairing layout"
 struct T3MatchParams {
     int k;
     int strength;
-    int num_section_bits;     // = (k < 28) ? 2 : (k - 26)
+    int num_section_bits;     // plot_format::section_bits
     int num_match_key_bits;   // = strength
     int num_match_target_bits;// = k - section_bits - match_key_bits
     int fine_bits = 8;        // Number of high target bits indexed within each match bucket.

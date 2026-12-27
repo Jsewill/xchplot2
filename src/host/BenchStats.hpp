@@ -38,10 +38,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <compare>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -55,6 +58,12 @@ struct PlotStageTimes {
     double seconds_per_plot(bool sequential) const {
         return sequential ? generation + writer() : std::max(generation, writer());
     }
+};
+
+// Placement and thread limits can reduce either team after admission.
+struct CpuLaneCounts {
+    unsigned generation = 0, sort = 0;
+    auto operator<=>(CpuLaneCounts const&) const = default;
 };
 
 // One worker's timeline. Offsets are seconds from the RUN's epoch, shared by
@@ -80,6 +89,20 @@ struct WorkerTimeline {
     // bench's --compute-only A/B is exactly that shape.
     std::string pipeline;
     std::vector<PlotStageTimes> stages = {};  // Same order as completion_seconds when requested.
+    // A cooperative team publishes one timeline. Keep device_id as its
+    // scheduling key and list the GPUs that actually shared the work.
+    // The strategy alone does not identify a repeatable streaming tier.
+    std::vector<int> team_devices = {};
+    std::string team_strategy = {};
+    // Keep the public "cpu" pipeline even when a change in the CPU
+    // grant changes the table layout or number of generation passes.
+    struct CpuGrant {
+        unsigned lanes = 0;
+        std::uint64_t bytes = 0;
+        CpuLaneCounts used{lanes, lanes};
+        auto operator<=>(CpuGrant const&) const = default;
+    };
+    CpuGrant cpu_grant{};  // Empty for an unknown or varying grant.
 
     bool replays() const
     {
@@ -109,14 +132,15 @@ inline bool matching_bench_pipelines(std::vector<WorkerTimeline> const& first,
 {
     if (first.empty() || first.size() != second.size()) return false;
     auto pipelines = [](std::vector<WorkerTimeline> const& workers) {
-        std::vector<std::pair<int, std::string_view>> result;
+        std::vector<std::tuple<int, std::string_view, WorkerTimeline::CpuGrant>> result;
         for (auto const& worker : workers)
-            result.emplace_back(worker.device_id, worker.pipeline);
+            result.emplace_back(worker.device_id, worker.pipeline, worker.cpu_grant);
         std::sort(result.begin(), result.end());
         return result;
     };
-    return std::none_of(first.begin(), first.end(), [](auto const& w) { return w.pipeline.empty(); }) &&
-           pipelines(first) == pipelines(second);
+    return std::none_of(first.begin(), first.end(), [](auto const& w) {
+        return w.pipeline.empty() || (w.pipeline == "cpu" && !w.cpu_grant.lanes);
+    }) && pipelines(first) == pipelines(second);
 }
 
 // Which question the rates answer. The two differ only in where a worker's
@@ -170,6 +194,20 @@ struct WorkerStats {
     // printers used to hardcode "too few plots", which is the wrong reason for
     // every worker excluded by the window.
     Unmeasured why = Unmeasured::No;
+
+    // Estimate a longer run from this worker's share of the queue. Allow
+    // for its warmup and the same number of completions during the drain.
+    // Without a share, or beyond the CLI queue limit, give no numeric advice.
+    static constexpr std::size_t minimum_samples = 3;
+    std::size_t suggested_num(std::size_t warmup, std::size_t queue_len, std::size_t workers) const
+    {
+        if (!plots_total || !workers || why == Unmeasured::Degenerate) return 0;
+        auto const current = queue_len / workers;
+        auto const want = warmup + minimum_samples + past_window;
+        double const needed = std::ceil(double(current) * double(want) / double(plots_total));
+        if (needed <= double(current) || needed > double(std::numeric_limits<int>::max() / workers)) return 0;
+        return static_cast<std::size_t>(needed) - warmup;
+    }
 };
 
 // Across the full work queue, in seconds per plot. The alternatives
@@ -183,12 +221,13 @@ struct BenchStats {
     std::vector<WorkerStats> workers;
     double s_per_plot = 0.0;  // aggregate: 1 / sum of per-worker rates
     double plots_per_second = 0.0;
-    // The all-workers-busy, all-workers-warm window the rates were taken over.
+    // Latest measured worker epoch and the cutoff for keeping completions.
+    // Each worker's rate starts at its own epoch.
     double window_begin = 0.0;
     double window_end = 0.0;
     std::size_t plots_measured = 0;
-    // > 0 → at least one worker finished too few plots to measure, so it
-    // contributed nothing and s_per_plot is a LOWER BOUND on the rig.
+    // Only measured workers contribute to the rate. Adding another positive
+    // rate would raise plots_per_second and lower s_per_plot.
     std::size_t workers_unmeasured = 0;
     bool valid = false;
     BenchStageModel model{};
@@ -378,6 +417,7 @@ struct WorkerLive {
     double      last_done  = 0.0;  // run-epoch seconds of its latest completion
     std::size_t in_flight  = 0;    // pulled off the queue, not yet retired
     double      busy_since = 0.0;  // when an idle worker claimed its first outstanding plot
+    bool        available  = true; // can still claim queued plots
 
     double available_at(double now) const
     {
@@ -389,22 +429,23 @@ struct WorkerLive {
     // Only whole, previously unclaimed plots completed by the deadline count.
     std::size_t queued_by(double now, double deadline, std::size_t limit) const
     {
-        if (!(s_per_plot > 0.0) || !limit) return 0;
+        if (!available || !(s_per_plot > 0.0) || !limit) return 0;
         double const count = std::floor((deadline - available_at(now)) / s_per_plot);
         if (count <= 0.0) return 0;
         return count >= static_cast<double>(limit) ? limit : static_cast<std::size_t>(count);
     }
 };
 
+inline constexpr double eta_resolution = 1e-6;
+
 struct EtaEstimate {
     double seconds = 0.0;
-    // A worker holding a plot but with no completed plot yet has no rate, so it
-    // cannot be priced — and inventing one for it (the batch mean, say) is how
-    // you get a 63 s/plot CPU billed at the GPU's 7 s. It is dropped from the
-    // model instead, which makes `seconds` a floor: the batch cannot finish
-    // before that worker's plot does, and that plot could take any amount of
-    // time. Callers must present the number as "at least", not "about".
+    // An unrated worker holds a plot. Once the remaining work is assigned,
+    // the measured workers' commitments give a floor for the drain.
     bool lower_bound = false;
+    // A resume can retire existing files before any worker has a rate.
+    // Once every file is accounted for, zero is a valid time remaining.
+    bool valid = false;
 };
 
 // Time from `now` (run-epoch seconds) until the last worker retires the last
@@ -417,21 +458,27 @@ inline EtaEstimate estimate_eta_seconds(std::vector<WorkerLive> const& live,
 
     double finish = now;
     double hi = std::numeric_limits<double>::max();
+    bool unrated_available = false;
     for (auto const& l : live) {
         if (!(l.s_per_plot > 0.0)) {
-            // Unmodellable. If it is holding work, whatever we return is a floor.
             if (l.in_flight > 0) out.lower_bound = true;
+            unrated_available |= l.available;
             continue;
         }
         double const available = l.available_at(now);
         finish = std::max(finish, available);
-        hi = std::min(hi, available + static_cast<double>(unclaimed) * l.s_per_plot);
+        if (l.available)
+            hi = std::min(hi, available + static_cast<double>(unclaimed) * l.s_per_plot);
     }
-    if (hi == std::numeric_limits<double>::max()) return out;
     if (unclaimed == 0) {
         out.seconds = std::max(0.0, finish - now);
+        out.valid = !out.lower_bound || out.seconds > 0.0;
         return out;
     }
+    // A first plot can delay the drain, but its worker might also finish
+    // soon and help clear the queue. Wait for a rate before claiming a floor.
+    if (out.lower_bound && unrated_available) return {};
+    if (hi == std::numeric_limits<double>::max()) return out;
 
     // Queued work: handing each entry to the earliest-free worker means the LAST
     // queued entry lands at the `unclaimed`-th smallest free slot across all
@@ -451,12 +498,13 @@ inline EtaEstimate estimate_eta_seconds(std::vector<WorkerLive> const& live,
     // Upper bound: whichever single worker could absorb every queued entry
     // soonest on its own necessarily has them all done by then.
     double lo = now;
-    for (int it = 0; it < 100 && (hi - lo) > 1e-6; ++it) {
+    for (int it = 0; it < 100 && (hi - lo) > eta_resolution; ++it) {
         double const mid = lo + 0.5 * (hi - lo);
         if (free_slots_by(mid) >= unclaimed) hi = mid;
         else                                 lo = mid;
     }
     out.seconds = std::max(0.0, std::max(finish, hi) - now);
+    out.valid = true;
     return out;
 }
 

@@ -6,9 +6,12 @@
 > This format works on testnet11. These plots will not be valid on Chia
 > mainnet. Replotting can permanently delete existing plots.
 
-This is a lookup guide to common **xchplot2 0.17.0** commands and defaults.
-Run `xchplot2 COMMAND --help` for syntax. Where offered, `--help-all` lists
-the full option set. In usage lines, `[ ]` marks optional arguments, `|`
+This guide describes the current [source build](INSTALL.md#build-from-source).
+If you use a release archive, [select its tag](https://github.com/Jsewill/xchplot2/tags)
+on GitHub to read the matching reference.
+Run `xchplot2 --help` for the command list or `xchplot2 COMMAND --help`
+for syntax. Where offered, `COMMAND --help-all` lists the full option set.
+In usage lines, `[ ]` marks optional arguments, `|`
 separates alternatives and `...` means the argument can repeat. Replace `DIR`
 with a directory, `FILE` with a file path and `ID` with the identifier
 shown by xchplot2.
@@ -204,6 +207,7 @@ job** unless you select destinations with `--destination DIR`.
 | `fill DIR --repair-only` | Rebuild missing groups from a saved ordinary fill, then stop. Preview with `plan DIR --repair-only`. |
 | `fill DIR --repair-damaged FILE` | [Preserve one identified file](guides/manage-a-fill.md#rebuild-a-damaged-group) and rebuild it along with missing groups. Preview with `plan DIR --repair-damaged FILE`. |
 | `fill --no-resume DIR` | Start a new job with plotting keys. Stop if the directory already belongs to a job. |
+| `fill --no-replot DIR` | Use free space only. Ignore configured replotting and stop if an unfinished migration would resume. |
 | `pause DIR` | Stop at a safe checkpoint. |
 | `drain DIR` | Finish started files and avoid starting more. |
 | `resume DIR` | Allow paused or drained work to continue. Starts the job if idle. |
@@ -590,7 +594,10 @@ Use `test` to generate a raw plot from a known group ID and memo. [Generate a si
 
 `xchplot2 doctor [OPTIONS] [DIR...]` reports on this host and the drives
 `fill` would select from the supplied paths. It reports skipped drives and
-access warnings. It returns 2 for a failed check. Warnings alone return 0.
+access warnings. Use `doctor --json` to identify the build (`gpu_build`,
+either `sycl` or `cuda`) and the current plot format (`plot_format`).
+The build identifies the software, even when no GPU is available.
+It returns 2 for a failed check. Warnings alone return 0.
 [Check this machine](guides/troubleshooting.md#check-this-machine)
 
 | Option | Default | Effect |
@@ -611,12 +618,17 @@ Use `xchplot2 verify [OPTIONS] [--] FILE` to check one plot or
 [`xchplot2 verify DIR --recursive`](guides/check-a-plot.md#check-a-directory)
 to scan a directory. Neither requires farming keys.
 
+**0.17.0 archive users** should use a current source build for per-member
+coverage and progress reporting. The archive can report `OK` even if the
+sample misses a member. See [Check a finished plot](guides/check-a-plot.md).
+
 | Option | Default | Effect |
 |---|---|---|
 | `-n N`, `--trials N` | `100` | Sample this many random challenges. N must be a positive integer. |
 | `--recursive` | Off | Check the `.gplot` files under the supplied directory. Report overlapping members and continue after individual failures. |
 | `--incremental DIR` | Off | With `--recursive`, store successful checks and the last complete inventory in an existing private directory. Report missing members on later scans of the same root. `--no-incremental` skips the cache and inventory. |
 | `--idle-only` | Off | With `--recursive`, [wait for idle hardware](guides/check-a-plot.md#check-plots-while-the-machine-is-idle) before checking each file. Uses the CPU unless you select GPUs. `--no-idle-only` removes the wait. |
+| `--progress`, `--no-progress` | Automatic on a terminal unless quiet | Show or hide periodic trial and member counts on standard error. |
 | `--json` | Off | Print results as JSON. Diagnostics still go to standard error. |
 | `--full` | Off | Reconstruct and validate a proof for every quality chain found. With the default, only quality chains are sampled. |
 | `-d SPEC`, `--devices SPEC` | Eligible GPUs with CPU fallback for `--full` | Choose devices for the proof candidate search. `cpu` runs the entire check on the CPU. `gpu` or a specific GPU requires GPU search. `all` or a list including `cpu` permits CPU fallback. GPU selectors require `--full`. |
@@ -626,9 +638,34 @@ to scan a directory. Neither requires farming keys.
 
 For a specific GPU, use its xchplot2 index (for example `gpu0`) or PCI address (for example `pci:0000:01:00.0`). Separate multiple selectors with commas. `xchplot2 devices -v` lists them. GPU-accelerated full verification is available from 0.15.1. The CPU completes and validates each sampled proof.
 
+In JSON, compare `members_sampled` with `member_count` for the file or
+each completed scan result. A member counts once even if it produced
+many chains. A required GPU failure reports `device-unavailable`.
+Recursive scans set `device_error: true` and stop, including when GPU
+discovery fails before the first file. If the cache is missing at startup,
+the scan stops with `history_error: true` and `inventory_status: "unavailable"`.
+Use `--no-incremental` to proceed without it.
+
+A `cache-write-failed` row means a completed check could not be saved for
+reuse. The scan continues. If you interrupt a recursive check, the
+`interrupted` row identifies the active file and reports completed
+`trials` and `requested_trials`. The next scan checks that file again.
+
+Each `duplicate` result pairs the current `path` with another file in
+`detail`. The `duplicates` count includes each reported pair. A group
+can appear in several pairs.
+
+A file with a recognized signature and an unsupported header version
+reports `unsupported-format`. The scan counts it as inconclusive,
+keeps the last complete inventory and continues.
+
+If a CPU check still lacks memory or threads after a single-threaded
+retry, the result is `resource-unavailable`. The scan stops, counts that
+file as inconclusive and preserves the previous complete inventory.
+
 | Exit status | Meaning |
 |---:|---|
-| 0 | The requested sample passed and at least one quality chain was found. |
+| 0 | The requested sample passed with at least one quality chain from every member. |
 | 1 | An option is invalid, or the specified config file could not be read or parsed. |
 | 2 | A check failed, a required GPU was unavailable, or a scan detected duplicate or missing members. |
 | 4 | A sample was inconclusive, there were no plots to check, the requested history or idle readings were unavailable, or verification was interrupted. |

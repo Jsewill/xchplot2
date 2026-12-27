@@ -24,7 +24,8 @@ inline void group_replay_profiles(std::vector<GpuProducerPreflight>& profiles,
     int k, int strength, GpuProducerOptions const& options, bool current,
     uint64_t room, uint64_t margin, uint64_t runtime, std::string const& identity, ReplayTransfer transfer)
 {
-    if (k != 28 || transfer == ReplayTransfer::unsupported ||
+    if (!pos2gpu::plot_format::k28_layout(k) || !pos2gpu::supported_plot_strength(k, strength) ||
+        transfer == ReplayTransfer::unsupported ||
         (options.tier != "auto" && options.tier != "tiny")) return;
 
     namespace layout = pos2gpu::resident::replay;
@@ -132,7 +133,7 @@ struct GroupProfiles
                 append("pool", sizing.device_bytes(), runtime + sizing.pinned_bytes, runtime, false);
             };
             offer(room);
-            if (!current && k == 28) offer(0);
+            if (!current && pos2gpu::plot_format::k28_layout(k)) offer(0);
             if (current && !result.empty()) return result;
         }
         bool eligible = start.empty();
@@ -154,7 +155,7 @@ struct GroupProfiles
                 });
             if (current && !result.empty()) break;
         }
-        if (k == 28 && (options.tier == "auto" || options.tier == "tiny") &&
+        if (pos2gpu::plot_format::k28_layout(k) && (options.tier == "auto" || options.tier == "tiny") &&
             (!current || result.empty() || (options.host_workspace_budget &&
              group_host_peak(result.front(), options) > options.host_workspace_budget)))
         {

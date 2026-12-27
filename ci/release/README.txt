@@ -31,19 +31,25 @@ permits. Chia's configured directories are the default. A replot needs a
 synced full node with active PoS2, a connected farmer, a compatible
 harvester and a running solver.
 
-  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
+To preview the replot first, add --plan-only to the command. You can
+omit the plotting keys for the preview.
 
-For an optional preview before you run that fill, use ./bin/xchplot2 plan --replot.
-The preview needs no plotting keys.
+  ./bin/xchplot2 fill --replot -f FARMER_KEY -c POOL_ADDRESS
 
 Fill free space with one remote worker
 
-On the machine with the drives, give the directory containing your mounted
-plot drives. This keeps existing plots and starts a LAN pool when RAM permits.
-Reachable workers can join by default. To approve workers yourself, run
+On the machine with the drives, replace /mnt/farm with the parent of your
+mounted drives. With no child mounts, a new fill uses the parent itself.
+To require mounted drives, use --discover-drives /mnt/farm in place of the path.
+
+A fresh fill starts a LAN pool when RAM permits. Reachable workers can
+join by default. To approve workers yourself, run
 ./bin/xchplot2 compute create --no-start --broker-policy approve before the fill.
 
-  ./bin/xchplot2 fill /mnt/farm -f FARMER_KEY -c POOL_ADDRESS --tui
+Use --no-replot to keep existing plots and refuse to resume a replot.
+To check the selected drives first, replace --tui with --plan-only.
+
+  ./bin/xchplot2 fill /mnt/farm --no-replot -f FARMER_KEY -c POOL_ADDRESS --tui
 
 On the worker, leave this running. The worker needs no plotting keys.
 

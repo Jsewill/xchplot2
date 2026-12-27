@@ -11,6 +11,10 @@
 #include "host/CpuTableStorage.hpp"
 #include "host/CpuWorkerPlan.hpp"
 #include "host/BatchWorkerRates.hpp"
+#include "host/BatchCpuMemory.hpp"
+#include "host/BatchGpuSelection.hpp"
+#include "host/BatchOutputSlots.hpp"
+#include "host/MatchSizing.hpp"
 
 #include <cstdio>
 #include <future>
@@ -35,6 +39,25 @@ int main()
 {
     using pos2gpu::parse_cpu_list;
     bool all_ok = true;
+    auto const unavailable_ram = [] { return std::nullopt; };
+
+    {
+        pos2gpu::BatchProgressDisplay display;
+        auto first = display.begin_paint(1);
+        display.painted_lines = 3;
+        std::promise<void> waiting;
+        auto final = std::async(std::launch::async, [&] {
+            waiting.set_value();
+            auto paint = display.begin_paint(3);
+            return paint && display.painted_lines == 3;
+        });
+        waiting.get_future().wait();
+        all_ok = check(first && final.wait_for(std::chrono::milliseconds(10)) == std::future_status::timeout,
+                       "a new progress ticket waits for the current paint to finish") && all_ok;
+        first = {};
+        all_ok = check(final.get() && !display.begin_paint(2) && !display.begin_paint(3),
+                       "a late or duplicate progress ticket cannot overwrite the final block") && all_ok;
+    }
 
     {
         std::vector<pos2gpu::LiveWorker> workers(4);
@@ -61,6 +84,33 @@ int main()
         if (parked.wait_for(std::chrono::seconds(3)) != std::future_status::ready) cancelled = true;
         all_ok = check(parked.get() && workers[3].available && !workers[1].available,
                        "the last GPU setup failure releases the adaptive CPU workers") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu;
+        constexpr uint64_t gib = uint64_t{1} << 30;
+        auto const host = gpu_worker_host_peak_bytes(28);
+        GpuHostReservations gpus;
+        gpus.host_reserve = gib / 2;
+        gpus.admit(0, 3 * gib, 28, 2 * gib);
+        gpus.admit(1, host + gib, 28);
+        all_ok = check(gpus.physical == 2 * host + 3 * gib && gpus.minimum == host + 4 * gib,
+                       "a shared device charges device RAM once and a discrete GPU respects its tier floor") && all_ok;
+        auto const available = gpus.host_reserve + gpus.physical + 5 * gib;
+        all_ok = check(cpu_budget_bytes(available, UINT64_MAX, gpus) == 4 * gib &&
+                       !cpu_budget_bytes(available - 4 * gib, UINT64_MAX, gpus),
+                       "CPU workers respect GPU memory plus both host reserves") && all_ok;
+        BatchOptions opts;
+        opts.has_max_host_ram = true;
+        opts.max_host_ram = gpus.minimum + 3 * gib;
+        auto const ceiling = cpu_budget_ceiling(opts, 28, 2, gpus);
+        all_ok = check(ceiling == 3 * gib && cpu_budget_bytes(available, ceiling, gpus) == ceiling &&
+                       cpu_budget_bytes(std::nullopt, ceiling, gpus) == ceiling,
+                       "the explicit host limit applies with or without a memory reading") && all_ok;
+        opts.max_host_ram = 0;
+        all_ok = check(!cpu_budget_ceiling(opts, 28, 2, gpus) &&
+                       cpu_budget_ceiling(opts, 28, 2, {}) == cpu::minimum_streaming_bytes(28, 2),
+                       "the minimum setting funds a single producer") && all_ok;
     }
 
     {
@@ -91,6 +141,15 @@ int main()
         all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.workers[0].lanes == 4 &&
                        plan_batch_workers(28, 2, nodes, limits, 4, 2, floor - 1).workers.empty(),
                        "a streaming k28 worker fits at the exact minimum") && all_ok;
+        team = plan_batch_workers(28, 2, nodes, limits, 4, 2, 2 * floor);
+        all_ok = check(batch_replay_note(28, 2, team) == " (low-memory CPU on 2 of 2 workers, 3 passes)",
+                       "report the passes for simultaneous low-memory teams") && all_ok;
+        all_ok = check(team.workers.size() == 2 && team.bytes == 2 * floor && team.lanes == 4 &&
+                       team.workers[0].bytes == floor && team.workers[1].bytes == floor,
+                       "explicit workers can share a pair of low-memory grants") && all_ok;
+        auto single = plan_batch_workers(28, 2, nodes, limits, 4, 2, 2 * floor, true);
+        all_ok = check(single.workers.size() == 1 && single.bytes == worker_peak(28, 4) && single.lanes == 4,
+                       "auto avoids repeating the same generation work on one socket") && all_ok;
         nodes.push_back({5, {9}});
         limits.push_back(2);
         team = plan_batch_workers(28, 3, nodes, limits, 4, 10, UINT64_MAX);
@@ -99,11 +158,475 @@ int main()
                        team.workers[0].lanes == 2 && team.workers[1].lanes == 1 && team.workers[2].lanes == 1 &&
                        team.bytes == worker_peak(28, 2, 3) + 2 * worker_peak(28, 1, 3),
                        "unequal sockets share the process CPU quota in round-robin order") && all_ok;
+        std::swap(nodes[0], nodes[1]);
+        team = plan_batch_workers(28, 2, nodes, limits, 4, 1, UINT64_MAX, true);
+        all_ok = check(team.workers.size() == 1 && team.workers.front().node == 3 && team.lanes == 4,
+                       "automatic placement keeps the widest CPU mask when one member remains") && all_ok;
+        team = plan_batch_workers(28, 2, nodes, limits, 4, 10, 2 * floor, true);
+        all_ok = check(team.workers.size() == 1 && team.workers.front().node == 3 && team.lanes == 4,
+                       "a RAM-limited retry selects the wider socket") && all_ok;
+        team = plan_batch_workers(28, 2, nodes, limits, 4, 1, UINT64_MAX);
+        all_ok = check(team.workers.size() == 1 && team.workers.front().node == 5 && team.lanes == 1,
+                       "an explicit count preserves the selected node order") && all_ok;
         nodes = {{0, {}}};
         limits = {4};
         team = plan_batch_workers(28, 2, nodes, limits, 3, 20, UINT64_MAX);
         all_ok = check(team.workers.size() == 3 && team.bytes == 3 * worker_peak(28, 1, 2) && team.workers[0].cpus.empty(),
                        "a host without NUMA masks still respects the thread limit") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        std::array<pos2gpu::NumaNode, 1> nodes{{{0, {}}}};
+        auto bench = [&](unsigned threads, size_t per_worker, size_t gpus, size_t expected) {
+            std::array limits{automatic_workers(18, threads, gpus != 0, true)};
+            auto plan = [&](size_t jobs) {
+                return plan_benchmark_workers(18, 2, nodes, limits, threads, jobs, UINT64_MAX, per_worker, gpus);
+            };
+            auto const preview = plan(SIZE_MAX);
+            auto const run = plan((preview.workers.size() + gpus) * per_worker);
+            return preview.workers.size() == expected && run.workers.size() == expected &&
+                   preview.lanes == threads && run.lanes == threads && preview.bytes == run.bytes;
+        };
+        all_ok = check(bench(5, 1, 0, 1) && bench(5, 5, 0, 2),
+                       "bench sizes the actual queue including warmup before splitting uneven CPU teams") && all_ok;
+        all_ok = check(bench(4, 1, 1, 1) && bench(4, 2, 1, 2),
+                       "bench includes GPU workers when pricing the shared queue") && all_ok;
+        // Four workers favor three for their queue, but three workers'
+        // shorter queue would let a fourth join again.
+        all_ok = check(bench(9, 3, 0, 3) &&
+                       plan_batch_workers(18, 2, nodes, std::array{4u}, 9, 9, UINT64_MAX, true).workers.size() == 4,
+                       "bench keeps its previewed worker limit without capping ordinary batches") && all_ok;
+        auto const floor = minimum_streaming_bytes(28, 2);
+        for (size_t jobs : {SIZE_MAX, size_t{11}, size_t{2}}) {
+            auto const team = plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, jobs, floor, 11, 0);
+            all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.lanes == 8,
+                           "a RAM-limited benchmark retains one worker even for a short CPU retry") && all_ok;
+        }
+        all_ok = check(plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, 2, floor, 11, 1).workers.empty() &&
+                       plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, 2, floor - 1, 11, 0).workers.empty(),
+                       "a short retry still respects the GPU slot and the CPU memory minimum") && all_ok;
+        auto explicit_team = [&](size_t jobs, uint64_t budget, size_t gpus = 0) {
+            return plan_batch_workers(28, 2, nodes, std::array{2u}, 8, jobs, budget, false,
+                                      benchmark_cpu_limit(jobs, 2, gpus));
+        };
+        auto const preview = explicit_team(SIZE_MAX, floor);
+        auto const run = explicit_team(preview.workers.size() * 2, UINT64_MAX);
+        all_ok = check(preview.workers.size() == 1 && run.workers.size() == 1 && run.lanes == 8 &&
+                       run.bytes == worker_peak(28, 8),
+                       "returning RAM upgrades the worker without spending the measured plot on a second warmup") && all_ok;
+        all_ok = check(explicit_team(4, 2 * floor).workers.size() == 2 &&
+                       explicit_team(4, UINT64_MAX, 1).workers.size() == 1 &&
+                       explicit_team(1, UINT64_MAX, 1).workers.empty() &&
+                       explicit_team(1, UINT64_MAX).workers.size() == 1,
+                       "explicit and max counts keep the available benchmark slots including CPU-only retries") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        std::array<pos2gpu::NumaNode, 2> sockets{{{1, {0, 1, 2, 3}}, {2, {4, 5, 6, 7}}}};
+        // An equal split just fits two two-pass teams. Skipping a pass
+        // on both is less productive than removing two passes on one.
+        auto const boundary = 2 * replay::two_pass.bytes();
+        for (auto cap : {boundary - 1, boundary, boundary + 1}) {
+            auto const short_queue = plan_batch_workers(28, 2, sockets, std::array{1u, 1u}, 8, 2, cap, true);
+            all_ok = check(short_queue.workers.size() == 1 && short_queue.lanes == 4 &&
+                           short_queue.bytes == worker_peak(28, 4, 2),
+                           "the slow worker would delay the last member of a short queue") && all_ok;
+            auto split = plan_batch_workers(28, 2, sockets, std::array{1u, 1u}, 8, 4, cap, true);
+            all_ok = check(split.bytes <= cap && split.workers.size() == 2 && split.lanes == 8 &&
+                           generation_passes(28, 2, 4, split.workers[0].bytes) == 1 &&
+                           generation_passes(28, 2, 4, split.workers[1].bytes) == 3,
+                           "a longer queue benefits from a one-pass and a three-pass team") && all_ok;
+            if (split.workers.size() != 2) continue;
+            std::vector<pos2gpu::LiveWorker> workers(3);
+            workers[0].cpu_worker = split.workers[0];
+            workers[1].cpu_worker = split.workers[1];
+            std::array<double, 3> prior{};
+            pos2gpu::seed_worker_rates(workers, prior, 28, 2, true);
+            all_ok = check(prior == std::array{40.0, 120.0, 3.0},
+                           "the tail guard accounts for different pass counts before the first sample") && all_ok;
+            pos2gpu::seed_worker_rates(workers, prior, 28, 2, false);
+            all_ok = check(prior == std::array{40.0, 40.0, 3.0},
+                           "explicit worker counts preserve the usual per-worker priors") && all_ok;
+        }
+        auto const budget = uint64_t{8} << 30;
+        auto team = plan_batch_workers(28, 2, sockets, std::array{1u, 1u}, 8, 3, budget, true);
+        all_ok = check(team.workers.size() == 2 && team.bytes <= budget && team.lanes == 8 &&
+                       team.workers.front().bytes == worker_grant(28, 2, 4, budget / 2).second,
+                       "one dense worker per socket keeps both sockets busy under a shared cap") && all_ok;
+        for (auto const& first : team.workers) {
+            auto const& other = team.workers[first.node == 1 ? 1 : 0];
+            pos2gpu::CpuMemoryGate gate(28, 2, budget, budget, team.bytes, {}, [&] { return team.lanes; }, 0, unavailable_ram);
+            auto const a = gate.acquire(first, "", true, [] { return false; });
+            pos2gpu::CpuMemoryLease hold(&gate, first, a);
+            auto const b = gate.acquire(other, "", true, [] { return false; });
+            pos2gpu::CpuMemoryLease both(&gate, other, b);
+            all_ok = check(a.first == 4 && b.first == 4 && a.second + b.second == team.bytes,
+                           "the first starter cannot consume the other socket's grant") && all_ok;
+            auto const low = minimum_streaming_bytes(28, 2);
+            all_ok = check(batch_worker_allowance(first, team.bytes, low, 0) == low &&
+                           !batch_worker_allowance(other, team.bytes, low, low) &&
+                           batch_worker_allowance(first, team.bytes, team.bytes + 123, 0) == first.bytes + 123,
+                           "the gate shrinks under pressure and reuses new headroom") && all_ok;
+        }
+        // An increase can fund one upgrade. Charging that same surplus
+        // twice would strand the third worker. Repeat after all leases end.
+        auto const low = minimum_streaming_bytes(28, 2);
+        auto const higher = replay::two_pass.bytes();
+        auto const live = higher + 2 * low;
+        pos2gpu::CpuMemoryGate gate(28, 2, live, live, 3 * low, {}, [] { return 12u; }, 0, unavailable_ram);
+        for (int pass = 0; pass < 2; ++pass) {
+            auto const worker = BatchWorker{0, 4, {}, low};
+            auto acquire = [&] { return gate.acquire(worker, "", true, [] { return false; }); };
+            auto const a = acquire();
+            pos2gpu::CpuMemoryLease first(&gate, worker, a);
+            auto const b = acquire();
+            pos2gpu::CpuMemoryLease second(&gate, worker, b);
+            auto const c = acquire();
+            pos2gpu::CpuMemoryLease third(&gate, worker, c);
+            all_ok = check(a.second == higher && b.second == low && c.second == low,
+                           "new CPU headroom was spent more than once") && all_ok;
+        }
+        auto const remaining = BatchWorker{0, 4, {}, low};
+        gate.retire(BatchWorker{1, 4, {}, low});
+        auto const upgraded = gate.acquire(remaining, "", true, [] { return false; });
+        pos2gpu::CpuMemoryLease upgraded_lease(&gate, remaining, upgraded);
+        all_ok = check(upgraded.second == worker_peak(28, 4, 2),
+                       "a retired worker releases its reservation for faster single-pass generation") && all_ok;
+        for (unsigned k = 18; k <= 28; k += 2) {
+            all_ok = check(member_bound(k) == pos2gpu::match_phase_capacity(k, 2),
+                           "CPU and GPU allocate for the same maximum table") && all_ok;
+        }
+    }
+
+    {
+        using pos2gpu::batch_retry;
+        pos2gpu::BatchOptions opts;
+        opts.cpu_opt_in = true;
+        pos2gpu::BatchResult result;
+        auto const refused = std::make_exception_ptr(std::runtime_error("GPU setup failed"));
+        std::array<std::exception_ptr, 3> failures{refused, {}, {}};
+        auto retry = [&](size_t next, bool cancelled = false) {
+            return batch_retry(opts, result, next, 4, cancelled, failures, 1).count;
+        };
+        all_ok = check(!retry(0),
+                       "a surviving GPU keeps the original queue") && all_ok;
+        result.workers.resize(2);
+        auto const after_drain = batch_retry(opts, result, 2, 4, false, failures, 1);
+        all_ok = check(after_drain.cpu_only && after_drain.count == 2 && !retry(2, true) &&
+                       !batch_retry(opts, result, 2, 4, false, std::span(failures).last(1), 1).count,
+                       "a drained mixed team hands its remaining rows to the CPU only once") && all_ok;
+        result.plots_failed = 1;
+        all_ok = check(!retry(2), "stop on error preserves the unclaimed suffix") && all_ok;
+        result = {};
+        pos2gpu::BatchGpuSelection selection{result.lost_gpu_devices};
+        opts.device_ids = {pos2gpu::kCpuDeviceId};
+        bool rejected = false;
+        try { (void)pos2gpu::batch_gpu_candidates(opts, selection, [] { return std::vector<int>{}; }); }
+        catch (std::invalid_argument const&) { rejected = true; }
+        all_ok = check(rejected, "CPU IDs cannot enter the GPU queue without CPU placement") && all_ok;
+        opts.device_ids.clear();
+        failures[1] = refused;
+        all_ok = check(retry(0) == 4 && retry(3) == 1,
+                       "late GPU refusals after CPU retirement retry only unclaimed rows") && all_ok;
+        all_ok = check(!retry(4) && !retry(5) && !retry(0, true) && !batch_retry(opts, result, 0, 4, false).count,
+                       "drained, stopped and cancelled queues do not restart") && all_ok;
+        failures[2] = refused;
+        auto const setup = batch_retry(opts, result, 0, 4, false, failures);
+        all_ok = check(setup.count == 4 && setup.cpu_only,
+                       "selected CPUs omitted by GPU preflight can still take the whole queue") && all_ok;
+
+        result.plots_written = 2;
+        auto const prefix = batch_retry(opts, result, 2, 4, false, failures);
+        opts.cpu_opt_in = false;
+        auto const smaller = batch_retry(opts, result, 2, 4, false, failures);
+        all_ok = check(prefix.cpu_only && prefix.count == 2 && !smaller.cpu_only && smaller.count == 2 &&
+                       !batch_retry(opts, {}, 0, 2, false, failures).count && !retry(4),
+                       "failed readmission keeps published rows and a fully drained peer needs no retry") && all_ok;
+        opts.cpu_opt_in = true;
+        result.plots_written = 0;
+        opts.use_all_devices = true;
+        auto const candidates = pos2gpu::batch_gpu_candidates(opts, selection, [] { return std::vector<int>{1, 2}; });
+        all_ok = check(candidates == std::vector<int>{1, 2}, "two automatic GPUs passed discovery") && all_ok;
+        // The host limit admitted only the first worker. The standby has
+        // no timeline and cannot be recovered from the previous results.
+        result.lost_gpu_devices.insert(1);
+        opts.cpu_opt_in = false;
+        auto const before_claim = batch_retry(opts, result, 0, 4, false);
+        all_ok = check(before_claim.count == 4 && !before_claim.cpu_only &&
+                       !batch_retry(opts, result, 0, 4, true).count,
+                       "device loss before the first claim leaves the full queue for a standby GPU") && all_ok;
+        opts.cpu_opt_in = true;
+        result.workers.resize(1);
+        result.workers[0].device_id = 1;
+        result.plots_failed = 1;
+        failures = {refused, {}, {}};
+        all_ok = check(!retry(1) && !batch_retry(opts, result, 1, 4, false).count,
+                       "a lost GPU stops the queue unless continuation was requested") && all_ok;
+        opts.continue_on_error = true;
+        auto const loss = batch_retry(opts, result, 1, 4, false);
+        all_ok = check(loss.count == 3 && !loss.cpu_only && retry(3) == 1 &&
+                       !retry(4) && !retry(1, true),
+                       "after device loss only unclaimed rows move to surviving workers") && all_ok;
+        auto const survivors = pos2gpu::batch_gpu_candidates(opts, selection, []() -> std::vector<int> {
+            throw std::runtime_error("re-probed a lost GPU");
+        });
+        all_ok = check(survivors == std::vector<int>{2} &&
+                       batch_retry(opts, {}, 0, loss.count, false, std::span(failures).first(1)).cpu_only,
+                       "a surviving GPU remains eligible until it refuses setup") && all_ok;
+        // A failed transfer has already retired its own row. A resume
+        // can leave gaps between the manifest indices of later claims.
+        struct Output { size_t index; };
+        struct ClosedChannel {
+            std::span<Output const> queued;
+            bool pop(Output& out) {
+                if (queued.empty()) return false;
+                out = queued.front();
+                queued = queued.subspan(1);
+                return true;
+            }
+        };
+        auto abandoned = [](std::span<Output const> queued, std::optional<size_t> producer, bool cancelled,
+                            bool continue_on_error = true) {
+            ClosedChannel channel{queued};
+            std::vector<size_t> failed;
+            pos2gpu::fail_abandoned_batch_outputs<Output>(channel, producer, continue_on_error, cancelled,
+                [&](size_t index) { failed.push_back(index); });
+            return failed;
+        };
+        std::array const queued{Output{5}, Output{9}};
+        auto const failed = abandoned(std::span(queued).first(1), 9, false);
+        all_ok = check(failed == std::vector<size_t>{5, 9} && result.plots_failed + failed.size() + retry(3) == 4,
+                       "queued and blocked claims fail once before the CPU takes the unclaimed suffix") && all_ok;
+        all_ok = check(abandoned(queued, {}, false) == failed && abandoned({}, 0, false) == std::vector<size_t>{0} &&
+                       abandoned({}, {}, false).empty() && abandoned(queued, 12, true).empty() &&
+                       abandoned(queued, 12, false, false).empty(),
+                       "cancel and stop-on-first-error leave later publications unfinished") && all_ok;
+        opts.cpu_opt_in = false;
+        all_ok = check(retry(1) == 3 && !retry(1, true),
+                       "after a GPU exits, offer the unclaimed suffix to surviving GPUs") && all_ok;
+        result.lost_gpu_devices.clear();
+        all_ok = check(!retry(1) && !batch_retry(opts, result, 1, 4, false).count,
+                       "a GPU-only queue never retries a setup refusal on the CPU") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        auto const low = minimum_streaming_bytes(28, 2), higher = replay::two_pass.bytes();
+        BatchWorker const first{0, 1, {}, low}, second{1, 1, {}, low};
+        auto const budget = higher + low;
+        pos2gpu::CpuMemoryGate gate(28, 2, budget, budget, 2 * low, {}, [] { return 2u; }, 2,
+                                    [] { return uint64_t{16} << 30; });
+        gate.retire_gpu();
+        auto const a = gate.acquire(first, "", true, [] { return false; });
+        gate.retire_gpu();
+        {
+            auto const b = gate.acquire(second, "", true, [] { return false; });
+            pos2gpu::CpuMemoryLease both(&gate, second, b);
+            all_ok = check(a.second == low && b.second == low,
+                           "the mixed CPU limit holds until all GPUs and outstanding CPU leases finish") && all_ok;
+            gate.release(a, first.bytes);
+            auto const blocked = gate.acquire(first, "", true, [] { return false; });
+            pos2gpu::CpuMemoryLease renewal(&gate, first, blocked);
+            all_ok = check(!blocked.second, "overlapping CPU renewals cannot postpone the GPU budget refresh") && all_ok;
+        }
+        auto const upgraded = gate.acquire(first, "", true, [] { return false; });
+        pos2gpu::CpuMemoryLease hold(&gate, first, upgraded);
+        auto const other = gate.acquire(second, "", true, [] { return false; });
+        pos2gpu::CpuMemoryLease both(&gate, second, other);
+        all_ok = check(upgraded.second == higher && other.second == low,
+                       "after the outstanding CPU plots finish, the released GPU share funds one upgrade") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu;
+        auto const low = cpu::minimum_streaming_bytes(28, 2), higher = cpu::replay::two_pass.bytes();
+        cpu::BatchWorker const worker{0, 1, {}, higher};
+        std::optional<uint64_t> available;
+        CpuMemoryGate gate(28, 2, INT64_MAX, higher, higher, {}, [] { return 1u; }, 0, [&] { return available; });
+        auto acquire = [&] {
+            auto const grant = gate.acquire(worker, "", true, [] { return false; });
+            CpuMemoryLease hold(&gate, worker, grant);
+            return grant.second;
+        };
+        all_ok = check(acquire() == higher, "an unavailable startup probe preserves the CPU cap") && all_ok;
+        available = 0;
+        all_ok = check(!acquire(), "an observed zero blocks admission even without an initial RAM reading") && all_ok;
+        available = low;
+        all_ok = check(!acquire(), "the first CPU-only reading still leaves physical headroom") && all_ok;
+        available = uint64_t{16} << 30;
+        all_ok = check(acquire() == higher, "a recovered RAM probe restores the CPU grant within its cap") && all_ok;
+        available = low;
+        all_ok = check(!acquire(), "the recovered CPU baseline tracks subsequent memory pressure") && all_ok;
+        available = uint64_t{16} << 30;
+        all_ok = check(acquire() == higher, "returned memory funds a new plot after the probe recovered") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu;
+        auto const low = cpu::minimum_streaming_bytes(18, 2);
+        auto& reserve = plot_runtime_options().reserve_ram;
+        auto const previous = std::exchange(reserve, 3 * low);
+        cpu::BatchTeam team{{{0, 1, {}, low}}, low, 1};
+        std::array devices{cpu_device_id(0)};
+        std::vector<LiveWorker> workers(devices.size());
+        std::optional<uint64_t> available = 0;
+        auto gate = bind_cpu_workers({}, 18, 2, {}, team, devices, workers, [&] { return available; });
+        auto acquire = [&] {
+            auto const& worker = workers.front().cpu_worker;
+            auto const grant = gate->acquire(worker, "", true, [] { return false; });
+            CpuMemoryLease hold(gate.get(), worker, grant);
+            return grant.second;
+        };
+        available = 2 * low;
+        all_ok = check(!acquire(), "a partial recovery from zero cannot spend --reserve-ram") && all_ok;
+        available = reserve + low;
+        all_ok = check(!acquire(), "a recovered CPU budget must also leave allocation headroom") && all_ok;
+        available = reserve + 2 * low;
+        all_ok = check(acquire() == low, "a CPU can start once both reserves and its tables fit") && all_ok;
+        reserve = previous;
+    }
+
+    for (bool observed : {false, true}) {
+        using namespace pos2gpu;
+        auto const low = cpu::minimum_streaming_bytes(28, 2);
+        GpuHostReservations gpus;
+        gpus.host_reserve = low;
+        gpus.admit(0, low, 28);
+        cpu::BatchTeam team{{{0, 1, {}, low}}, low, 1};
+        std::array devices{0, cpu_device_id(0)};
+        std::vector<LiveWorker> workers(devices.size());
+        std::optional<uint64_t> available;
+        // A measured shortfall at binding must retain the GPU reservation
+        // just as a missing startup reading does.
+        if (observed) available = gpus.host_reserve;
+        auto gate = bind_cpu_workers({}, 28, 2, gpus, team, devices, workers, [&] { return available; });
+        auto acquire = [&] {
+            auto const& worker = workers[1].cpu_worker;
+            auto const grant = gate->acquire(worker, "", true, [] { return false; });
+            CpuMemoryLease hold(gate.get(), worker, grant);
+            return grant.second;
+        };
+        available = gpus.host_reserve + gpus.physical + low;
+        all_ok = check(!acquire(), "a recovered RAM probe keeps GPU allocations and host headroom during setup") && all_ok;
+        *available += low;
+        all_ok = check(acquire() == low, "a recovered probe admits a CPU within its mixed-team share") && all_ok;
+        *available -= low;
+        gate->retire_gpu();
+        all_ok = check(acquire() > low, "the same memory funds a larger CPU grant after the last GPU exits") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu;
+        auto const low = cpu::minimum_streaming_bytes(28, 2), higher = cpu::replay::two_pass.bytes();
+        BatchOptions opts;
+        opts.has_max_host_ram = true;
+        opts.max_host_ram = higher + low;
+        GpuHostReservations gpus;
+        gpus.admit(0, higher - low, 28);
+        cpu::BatchTeam team{{{0, 1, {}, low}, {1, 1, {}, low}}, 2 * low, 2};
+        std::array devices{0, cpu_device_id(0), cpu_device_id(1)};
+        std::vector<LiveWorker> workers(devices.size());
+        std::optional<uint64_t> available = uint64_t{16} << 30;
+        auto gate = bind_cpu_workers(opts, 28, 2, gpus, team, devices, workers, [&] { return available; });
+        auto const& worker = workers[1].cpu_worker;
+        auto acquire = [&] { return gate->acquire(worker, "", true, [] { return false; }); };
+        gate->retire_gpu();
+        available.reset();
+        {
+            auto const grant = acquire();
+            CpuMemoryLease hold(gate.get(), worker, grant);
+            all_ok = check(grant.second == low, "an unavailable RAM reading cannot release the GPU reservation") && all_ok;
+        }
+        available = 0;
+        all_ok = check(!acquire().second, "GPU retirement cannot override host memory pressure") && all_ok;
+        available = uint64_t{16} << 30;
+        auto const grant = acquire();
+        CpuMemoryLease hold(gate.get(), worker, grant);
+        all_ok = check(grant.second == higher,
+                       "released GPU RAM funds fewer passes within the cap and preserves the waiting CPU's share") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        auto const bytes = worker_peak(18, 1);
+        BatchWorker const worker{0, 1, {}, bytes};
+        // The GPU reservation consumed the sampled headroom before
+        // either GPU failed setup. Keep it until both have unwound.
+        pos2gpu::CpuMemoryGate gate(18, 2, 0, bytes, bytes, {}, [] { return 1u; }, 2, [=] { return 2 * bytes; });
+        gate.retire_gpu();
+        auto const blocked = gate.acquire(worker, "", true, [] { return false; });
+        all_ok = check(gate.gpu_active() && !blocked.second,
+                       "a GPU still starting retains the shared host reservation") && all_ok;
+        std::promise<void> waiting;
+        std::atomic<bool> cancelled{false};
+        auto parked = std::async(std::launch::async, [&] {
+            bool first = true;
+            return gate.acquire(worker, "", true, [&] {
+                if (first) { waiting.set_value(); first = false; }
+                return !cancelled.load();
+            });
+        });
+        auto const ready = waiting.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        gate.retire_gpu();
+        if (parked.wait_for(std::chrono::seconds(3)) != std::future_status::ready) cancelled = true;
+        auto const grant = parked.get();
+        pos2gpu::CpuMemoryLease hold(&gate, worker, grant);
+        all_ok = check(ready && !gate.gpu_active() && grant.first == 1 && grant.second == bytes,
+                       "the last GPU setup failure lets a waiting CPU take the remaining work") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        auto const bytes = worker_peak(18, 1);
+        BatchWorker const worker{0, 1, {}, bytes};
+        pos2gpu::CpuMemoryGate gate(18, 2, 2 * bytes, 2 * bytes, 2 * bytes, {}, [] { return 1u; }, 0, unavailable_ram);
+        auto const grant = gate.acquire(worker, "", true, {});
+        std::promise<void> waiting;
+        std::atomic<bool> cancelled{false};
+        auto parked = std::async(std::launch::async, [&] {
+            bool first = true;
+            return gate.acquire(worker, "", true, [&] {
+                if (first) { waiting.set_value(); first = false; return true; }
+                return !cancelled.load();
+            });
+        });
+        auto const ready = waiting.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        cancelled = true;
+        gate.release(grant, worker.bytes);
+        auto const stopped = parked.get();
+        all_ok = check(ready && !stopped.first && !stopped.second,
+                       "a cancelled CPU waiter does not take a lane released during shutdown") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu::cpu;
+        auto const bytes = worker_peak(22, 4, 2);
+        BatchWorker const first{0, 4, {}, bytes}, second{1, 4, {}, bytes};
+        unsigned quota = first.lanes + second.lanes;
+        pos2gpu::CpuMemoryGate gate(22, 2, 2 * bytes, 2 * bytes, 2 * bytes, {}, [&] { return quota; }, 0, unavailable_ram);
+        auto acquire = [&](BatchWorker const& worker) { return gate.acquire(worker, "", true, [] { return false; }); };
+        {
+            auto const a = acquire(first);
+            pos2gpu::CpuMemoryLease hold(&gate, first, a);
+            quota = 1;
+            auto const blocked = acquire(second);
+            all_ok = check(a.first == first.lanes && !blocked.first && !blocked.second,
+                           "a reduced CPU quota blocks a new plot until active lanes return or the queue drains") && all_ok;
+            quota = first.lanes + 1;
+            auto const b = acquire(second);
+            pos2gpu::CpuMemoryLease partial(&gate, second, b);
+            all_ok = check(b.first == 1 && b.second == worker_peak(22, 1, 2),
+                           "a partial CPU grant sizes the new plot for the remaining lane") && all_ok;
+        }
+        quota = first.lanes + second.lanes;
+        auto const a = acquire(second);
+        pos2gpu::CpuMemoryLease hold(&gate, second, a);
+        auto const b = acquire(first);
+        pos2gpu::CpuMemoryLease both(&gate, first, b);
+        all_ok = check(a.first + b.first == quota && a.second + b.second == 2 * bytes,
+                       "a restored quota can fund the whole team after a partial grant") && all_ok;
     }
 
     // The two forms this dev box emits — verified against its real sysfs.
@@ -166,6 +689,26 @@ int main()
         pool.release(std::move(slabs.back()));
         all_ok = check(pool.available() == layout.slab_bytes && pool.take() && !pool.available(),
                        "tables: reuse returned storage at the limit") && all_ok;
+
+        detail::RowPool replay(layout, 3);
+        auto held = replay.take(), idle = replay.take(), surplus = replay.take();
+        auto const address = idle.get();
+        replay.release(std::move(idle));
+        replay.release(std::move(surplus));
+        replay.set_limit(2);
+        auto reused = replay.take();
+        all_ok = check(!replay.available() && reused.get() == address && held.get() != address,
+                       "tables: the writer reclaims only surplus idle slabs") && all_ok;
+        rejected = false;
+        try { replay.set_limit(1); } catch (std::length_error const&) { rejected = true; }
+        all_ok = check(rejected && !replay.available(), "tables: cannot retire a live slab") && all_ok;
+        replay.release(std::move(held));
+        replay.release(std::move(reused));
+        replay.set_limit(0);
+        all_ok = check(!replay.available(), "tables: return the last idle slab") && all_ok;
+        replay.set_limit(3);
+        all_ok = check(replay.available() == 3 * layout.slab_bytes && replay.take(),
+                       "tables: the next pass can use the balance of the original grant") && all_ok;
     }
 
     {
@@ -215,20 +758,48 @@ int main()
                        streaming_grant(28, 2, 32, high) == std::pair{replay::wide_two_pass.lanes, high} &&
                        streaming_grant(28, 2, 32, small) == full,
                        "workers: choose a fitting replay width and keep a full dense team") && all_ok;
+        bool workspace_fits = true, monotone = true;
         for (unsigned strength = 2; strength <= 17; ++strength) {
             const auto ordinary = minimum_worker_bytes(28, strength);
             const auto single = replay::single_pass.bytes();
-            all_ok = check(single < ordinary &&
-                           streaming_grant(28, strength, 16, single - 1).second == middle &&
-                           streaming_grant(28, strength, 24, single - 1).second == high &&
+            const auto narrow = replay::narrow_single_pass.bytes();
+            all_ok = check(high < narrow && narrow < single && single < ordinary &&
+                           minimum_single_pass_bytes(28, strength) == narrow &&
+                           generation_passes(28, strength, 1, low) == 3 &&
+                           generation_passes(28, strength, 8, middle) == 2 &&
+                           generation_passes(28, strength, 16, single) == 1 &&
+                           generation_passes(28, strength, 1, ordinary) == 1 &&
+                           streaming_grant(28, strength, 16, narrow - 1).second == middle &&
+                           streaming_grant(28, strength, 24, narrow - 1).second == high &&
+                           streaming_grant(28, strength, 16, narrow) == std::pair{12u, narrow} &&
+                           streaming_grant(28, strength, 24, single - 1) == std::pair{12u, narrow} &&
                            streaming_grant(28, strength, 16, single) == std::pair{16u, single} &&
                            streaming_grant(28, strength, 16, ordinary) == std::pair{16u, single} &&
                            streaming_grant(28, strength, 1, ordinary).second == ordinary,
                            "workers: prefer a wider single pass at the dense threshold") && all_ok;
+            for (unsigned threads = 1; threads <= Layout::dense_lanes; ++threads) {
+                unsigned previous = 0;
+                for (auto grant : {low, middle, high, narrow, single}) {
+                    const auto width = streaming_grant(28, strength, threads, grant).first;
+                    const auto rate = width * 6 / generation_passes(28, strength, threads, grant);
+                    monotone &= rate >= previous;
+                    previous = rate;
+                }
+            }
+            for (auto plan : {replay::three_pass, replay::two_pass, replay::wide_two_pass,
+                              replay::narrow_single_pass, replay::single_pass}) {
+                for (unsigned lanes = 1; lanes <= plan.lanes; ++lanes) {
+                    const auto layout = Layout::low_memory(lanes);
+                    workspace_fits &= layout.peak_bytes(strength) <= plan.workspace + layout.slab_limit() * layout.slab_bytes;
+                }
+            }
         }
+        all_ok = check(workspace_fits, "replay grants cover dense directories and packing scratch") && all_ok;
+        all_ok = check(monotone, "more RAM never reduces the planned replay rate") && all_ok;
         all_ok = check(streaming_grant(28, 2, 1, low).first == 1 &&
                        streaming_grant(28, 2, 4, high).first == 4 &&
                        minimum_streaming_bytes(22, 2) == minimum_worker_bytes(22, 2) &&
+                       minimum_single_pass_bytes(22, 2) == minimum_worker_bytes(22, 2) &&
                        worker_grant(28, 2, 4, high).second > high,
                        "workers: respect CPU limits and keep raw and small-k admission unchanged") && all_ok;
         Layout normal(28, 12);

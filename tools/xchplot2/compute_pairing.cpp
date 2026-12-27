@@ -7,6 +7,7 @@
 #include "host/ComputeSession.hpp"
 #include "host/GroupDashboard.hpp"
 #include "host/Json.hpp"
+#include "host/ShellArgument.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
@@ -65,8 +66,8 @@ std::vector<pool::PoolChoice> matching_pools(pool::AdvertisedPools const& advert
     std::erase_if(rows, [&](auto const& row) { return !row.id.starts_with(selector); });
     return rows;
 }
-Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selector, std::span<pool::PoolIdentity const> saved, bool tui, pool::PoolPicker mode,
-    group_grow::DashboardAppearanceOptions& appearance)
+Candidate choose(std::filesystem::path const& directory, pool::ComputeDefaults const& defaults, std::string const& selector,
+    std::span<pool::PoolIdentity const> saved, bool tui, pool::PoolPicker mode, group_grow::DashboardAppearanceOptions& appearance)
 {
     if (!tui && !selector.empty())
     {
@@ -100,7 +101,18 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
     pool::AdvertisedPools advertised; pool::PoolChoice selected;
     if (tui)
     {
-        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector, mode, appearance);
+        std::string options;
+        if (directory != pool::pool_directory()) options += " --directory " + shell_path(group_grow::file_io::absolute_path(directory));
+        pool::ComputeDefaults const initial;
+        auto const& previous = saved.empty() ? initial : saved.front().defaults;
+        if (defaults.interfaces != previous.interfaces)
+        {
+            if (defaults.interfaces.empty()) options += " --interface auto";
+            for (auto const& name : defaults.interfaces) options += " --interface " + shell_argument(name);
+        }
+        if (defaults.discovery != previous.discovery) options += defaults.discovery ? " --discovery on" : " --discovery off";
+        if (defaults.join_policy != previous.join_policy) options += std::string(" --join-policy ") + pool::pairing_policy_name(defaults.join_policy);
+        selected = pick_compute_pool(browser.get(), saved, defaults.join_policy, selector, mode, appearance, std::move(options));
         if (browser) advertised = browser->pools();
     }
     else
@@ -108,6 +120,8 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         if (browser && browser->status() == "LAN discovery active") std::this_thread::sleep_for(std::chrono::seconds(2));
         require(!cancel_requested(), "pool selection cancelled");
         if (browser) advertised = browser->pools();
+        bool const partial = browser && browser->omitted_routes().brokers && selector.size() < 64;
+        if (partial) std::cerr << "Some pools may be missing. Use --broker HOST:PORT to connect directly.\n";
         auto rows = matching_pools(advertised, saved, defaults.join_policy, selector);
         bool const worker = mode != pool::PoolPicker::Plot;
         if (worker && selector.empty() && !saved.empty() && saved.front().worker_pool_id().empty())
@@ -120,13 +134,15 @@ Candidate choose(pool::ComputeDefaults const& defaults, std::string const& selec
         require(!rows.empty(), worker ? "the matching pools require a private invitation; use compute join FILE" :
             "the matching pools require a private invitation; use compute plotting add-pool --invitation FILE");
         size_t number = 1;
-        if (rows.size() > 1)
+        if (rows.size() > 1 || partial)
         {
             std::cerr << (worker ? "Choose a pool to lend this machine to\n" : "Choose a pool for plotting on this machine\n");
             for (size_t i = 0; i < rows.size(); ++i)
                 std::cerr << "  " << i + 1 << ". " << group_grow::DashboardTerminal::label(rows[i].name) << "  " << rows[i].id.substr(0, 12)
                           << "  " << rows[i].endpoint << "  " << rows[i].description() << '\n';
-            require(terminal_input(), "several pools are available; repeat with --pool ID from the list");
+            require(terminal_input(), partial ?
+                "the pool list is incomplete. Use compute discover --verbose and repeat with --pool and the full ID" :
+                "several pools are available; repeat with --pool ID from the list");
             for (;;)
             {
                 std::cerr << "Pool number (Enter to cancel): " << std::flush;
@@ -189,21 +205,25 @@ pool::PoolIdentity selected_worker_pool(pool::PoolIdentity const& primary, std::
 }
 pool::PoolChoice pick_compute_pool(pool::ComputeDiscovery* browser, std::span<pool::PoolIdentity const> saved,
     pool::PairingPolicy minimum, std::string const& selector, pool::PoolPicker mode,
-    group_grow::DashboardAppearanceOptions& appearance)
+    group_grow::DashboardAppearanceOptions& appearance, std::string options)
 {
     using Terminal = group_grow::DashboardTerminal;
     Terminal terminal(false, mode, group_grow::resolve_dashboard_appearance(appearance));
     require(terminal.interactive(), "--tui needs an interactive terminal; list pools with compute discover and select with --pool ID");
+    terminal.enable_pool_browser({}, shell_program(), std::move(options));
     group_grow::DashboardFrame frame;
     while (terminal.browsing_pools())
     {
         require(!cancel_requested(), "pool selection cancelled");
         auto status = browser ? browser->status() : mode == pool::PoolPicker::Remove ? "No pool is selected for plotting." :
             "LAN discovery is off. Use --broker HOST:PORT for a direct route.";
-        if (status == "LAN discovery active") status = "Looking for LAN pools. Check the broker's discovery setting or use --broker HOST:PORT.";
         auto advertised = browser ? browser->pools() : pool::AdvertisedPools{};
         auto choices = matching_pools(advertised, saved, minimum, selector);
         if (mode == pool::PoolPicker::Remove) std::erase_if(choices, [](auto const& row) { return !row.plotting_source; });
+        if (browser && browser->omitted_routes().brokers)
+            status = "Some pools may be missing. Use --broker HOST:PORT to connect directly.";
+        else if (!choices.empty()) status.clear();
+        else if (status == "LAN discovery active") status = "Looking for LAN pools. Check the broker's discovery setting or use --broker HOST:PORT.";
         bool changed = terminal.pool_choices(std::move(choices), std::move(status));
         if (terminal.keys() || changed) terminal.draw(frame);
         if (terminal.browsing_pools()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -224,7 +244,7 @@ pool::PoolIdentity pair_compute_machine(std::filesystem::path const& directory, 
     std::string const invitation = mode == pool::PoolPicker::Plot ? "compute plotting add-pool --invitation FILE" : "compute join FILE";
     auto const invite_only = "this machine requires a private invitation; use " + invitation;
     require(tui || !saved.empty() || defaults.join_policy != pool::PairingPolicy::Invite, invite_only);
-    auto target = choose(defaults, selector, saved, tui, mode, appearance);
+    auto target = choose(directory, defaults, selector, saved, tui, mode, appearance);
     if (target.routes.empty())
         for (auto const& member : saved) if (member.pool_id == target.id) return member;
     if (!defaults.broker.empty() && !target.routes.empty())
@@ -316,7 +336,7 @@ int run_compute_approval(int argc, char** argv) try
         std::string option = argv[i];
         if (option == "--help" || option == "-h" || option == "--help-all")
         {
-            std::cout << "Usage: xchplot2 compute " << argv[0] << (approve ? " [REQUEST|CODE]" : " [REQUEST]")
+            std::cout << "Usage: " << shell_program() << " compute " << argv[0] << (approve ? " [REQUEST|CODE]" : " [REQUEST]")
                 << " [--broker HOST:PORT] [--directory DIR] [--json]\n"
                 "List pending machines on the broker. Use the listed request ID for approval or refusal. Code policy requires the code from the requesting machine.\n"; return 0;
         }
@@ -331,7 +351,7 @@ int run_compute_approval(int argc, char** argv) try
     output.validate();
     require(code.empty() || code.size() == 16 || code.size() == 12, "use the listed request ID or the complete pairing code");
     auto member = pool::load_pool(directory); require(bool(member) && member->can_invite, "run this command on the machine that created the pool");
-    bool browse = brokers.empty(); PoolPairings authority(*member, std::move(brokers), browse);
+    PoolPairings authority(*member, brokers, brokers.empty());
     if (authority.browsing()) std::this_thread::sleep_for(std::chrono::seconds(2));
     auto pending = authority.pending(Clock::now() + std::chrono::seconds(3));
     if (code.empty())
@@ -355,7 +375,16 @@ int run_compute_approval(int argc, char** argv) try
         else
         {
             if (pending.empty()) std::cout << "No pending machines. On the worker run xchplot2 compute join.\n";
-            else std::cout << "Use xchplot2 compute approve REQUEST (or approve CODE for code policy), or xchplot2 compute deny REQUEST.\n";
+            else
+            {
+                auto const program = shell_program();
+                std::string options;
+                if (directory != pool::pool_directory()) options = " --directory " + compute_shell_path(member->directory);
+                for (auto const& broker : brokers) options += " --broker " + shell_argument(pool::endpoint_text(broker));
+                std::cout << "Replace REQUEST with the listed ID. For code policy, approve with the code from the requesting machine.\n"
+                    << "  " << program << " compute approve REQUEST" << options << '\n'
+                    << "  " << program << " compute deny REQUEST" << options << '\n';
+            }
             if (!authority.diagnostic().empty()) std::cerr << authority.diagnostic() << '\n';
         }
         return 0;

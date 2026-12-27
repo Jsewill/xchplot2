@@ -23,6 +23,7 @@ pub(crate) type CheckResources = extern "C" fn(
     *const c_char,
     *const c_char,
     *const c_char,
+    *const c_char,
     u8,
     u8,
     u16,
@@ -34,6 +35,7 @@ pub(crate) type CheckResources = extern "C" fn(
 pub struct FillOwnerInfo {
     pub job: [u8; 32],
     pub contract: [u8; 32],
+    // On a successful inspection, zero means this job recorded a clean stop.
     pub pid: u64,
     pub k: u8,
     pub strength: u8,
@@ -75,6 +77,7 @@ pub struct DesktopHost {
     pub lan_start: extern "C" fn(&MarketLanOptions) -> *mut c_void,
     pub lan_read: extern "C" fn(*mut c_void, *mut MarketLanEntry, usize) -> usize,
     pub lan_stop: extern "C" fn(*mut c_void),
+    pub shell_path: extern "C" fn(*const c_char, *mut c_char, usize) -> usize,
 }
 
 pub(crate) const MIB: u64 = 1 << 20;
@@ -157,6 +160,25 @@ impl Engine {
         cmd
     }
 
+    fn timeout_error(&self, command: &str) -> String {
+        match self.label {
+            "practice" => {
+                let step = if command == "verify" {
+                    "checking proofs"
+                } else {
+                    "making the plot"
+                };
+                format!("Practice timed out while {step}. Close other programs to free CPU time and memory, then try again.")
+            }
+            "phone" => {
+                "Check timed out. Check memory, Wi-Fi and phone power before retrying.".into()
+            }
+            _ => {
+                format!("{command} timed out. Check memory and the order deadline before retrying.")
+            }
+        }
+    }
+
     pub fn run(
         &self,
         folder: &Path,
@@ -182,14 +204,7 @@ impl Engine {
                 break status;
             }
             if Instant::now() >= deadline {
-                return Err(if self.label == "phone" {
-                    "Check timed out. Check memory, Wi-Fi and phone power before retrying.".into()
-                } else {
-                    format!(
-                        "{} timed out. Check memory and the order deadline before retrying.",
-                        args[0]
-                    )
-                });
+                return Err(self.timeout_error(args[0]));
             }
             thread::sleep(Duration::from_millis(30));
         };
@@ -203,10 +218,12 @@ impl Engine {
                 .filter(|c| !c.is_control() || *c == '\n')
                 .collect();
             eprintln!("[{}] {} stopped. {}", self.label, args[0], message.trim());
-            return Err(format!(
-                "The {} check stopped. See the computer's terminal and try again.",
-                args[0]
-            ));
+            let hint = if self.label == "practice" {
+                "Check the message above and try again."
+            } else {
+                "See the computer's terminal and try again."
+            };
+            return Err(format!("The {} check stopped. {hint}", args[0]));
         }
         out.rewind().map_err(|e| e.to_string())?;
         let mut result = Vec::new();
@@ -218,15 +235,18 @@ impl Engine {
 }
 
 /// # Safety
-/// The entry point receives the remaining command-line arguments as
-/// null-terminated strings and a valid table of process-lifetime callbacks.
+/// The remaining arguments and shell-quoted program name are null-terminated
+/// strings valid for the call. The host supplies process-lifetime callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xchplot2_desktop_command(
     argc: c_int,
     argv: *const *const c_char,
+    program: *const c_char,
     groups: bool,
     host: &DesktopHost,
 ) -> c_int {
+    // Only terminal hints use the shell spelling. Engine launches current_exe().
+    let program = unsafe { CStr::from_ptr(program) }.to_string_lossy();
     let mut label = "xchplot2";
     match panic::catch_unwind(panic::AssertUnwindSafe(|| {
         let mut args = Vec::new();
@@ -243,13 +263,17 @@ pub unsafe extern "C" fn xchplot2_desktop_command(
         label = command;
         match command {
             #[cfg(feature = "phone")]
-            "practice" | "phone" => {
-                crate::phone::run(command, rest, groups, host.cancelled, host.available)
-            }
+            "practice" | "phone" => crate::phone::run(
+                &program,
+                command,
+                rest,
+                groups,
+                host.cancelled,
+                host.available,
+            ),
             #[cfg(feature = "market")]
-            "market" => {
-                crate::market::run(rest, groups, *host).map_err(|error| format!("{error:#}"))
-            }
+            "market" => crate::market::run(&program, rest, groups, *host)
+                .map_err(|error| format!("{error:#}")),
             _ => Err("Unknown command.".into()),
         }
     })) {
@@ -260,8 +284,33 @@ pub unsafe extern "C" fn xchplot2_desktop_command(
         }
         Ok(Err(_)) => 130,
         Err(_) => {
-            eprintln!("[{label}] The session stopped unexpectedly. Restart xchplot2 {label}.");
+            eprintln!("[{label}] The session stopped unexpectedly. Restart {program} {label}.");
             1
+        }
+    }
+}
+
+#[cfg(all(test, feature = "phone"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_timeouts_describe_the_local_step() {
+        extern "C" fn not_cancelled() -> bool {
+            false
+        }
+        extern "C" fn no_room(_: *const c_char) -> u64 {
+            0
+        }
+        let engine = Engine::new(not_cancelled, no_room, "practice").unwrap();
+        let folder = engine.root().file_name().unwrap().to_string_lossy();
+        assert!(folder.starts_with("xchplot2-practice-"));
+        for (command, step) in [("batch", "making the plot"), ("verify", "checking proofs")] {
+            let error = engine.timeout_error(command);
+            assert!(error.contains(step) && error.contains("memory"));
+            assert!(
+                !error.contains("phone") && !error.contains("Wi-Fi") && !error.contains("order")
+            );
         }
     }
 }

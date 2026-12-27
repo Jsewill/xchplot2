@@ -162,6 +162,10 @@ if(TARGET pos2_reference_stream)
     foreach(source "${CMAKE_CURRENT_SOURCE_DIR}/stream.cpp"
                    "${XCHPLOT2_SOURCE_DIR}/src/host/GroupCheckpoint.hpp"
                    "${XCHPLOT2_SOURCE_DIR}/src/host/GroupConstructionIdentity.hpp"
+                   "${XCHPLOT2_SOURCE_DIR}/src/host/GroupFile.hpp"
+                   "${XCHPLOT2_SOURCE_DIR}/src/host/HostMemory.hpp"
+                   "${XCHPLOT2_SOURCE_DIR}/src/host/HostCgroup.hpp"
+                   "${XCHPLOT2_SOURCE_DIR}/src/host/PlotParameters.hpp"
                    "${XCHPLOT2_SOURCE_DIR}/src/host/GroupFormat.hpp")
         file(SHA256 "${source}" source_hash)
         file(RELATIVE_PATH source_name "${XCHPLOT2_SOURCE_DIR}" "${source}")

@@ -99,9 +99,12 @@ jobs:
               - 'scripts/test/native-install.sh'
             standalone:
               - 'backends/cuda/**'
+              - '!backends/cuda/{Cargo.toml,build.rs,src/main.rs}'
               - '{.dockerignore,compose.yaml}'
               - 'scripts/build-container.sh'
             native:
+              # The primary NVIDIA job installs both Cargo commands into one prefix.
+              - 'backends/cuda/{Cargo.toml,build.rs,src/main.rs}'
               - 'keygen-rs/{Cargo.toml,Cargo.lock,src/**,include/**}'
               - 'src/**'
               - 'tools/market/**'

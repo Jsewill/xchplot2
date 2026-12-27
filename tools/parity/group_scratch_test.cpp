@@ -186,6 +186,24 @@ void backing_capacity(fs::path const& directory)
     }
     auto c = root(directory / "c", "volume-c", {"drive-c"}, false, 80 * unit);
     c.device.rotating = true;
+    {
+        // The output adds a second limit on A's pool. Adding a different
+        // filesystem can reallocate the ledger, but must not change the
+        // other pool's available space or spend the same reservation twice.
+        auto left = a, right = b, independent = c;
+        left.backing.push_back({"child", 75 * unit});
+        right.backing = {{"child", 75 * unit}, {"other", 60 * unit}};
+        independent.backing = {{"unrelated", 45 * unit}};
+        ScratchPool growing({left}, 0);
+        require(growing.try_reserve_output(0, left, 30 * unit), "initial quota reservation failed");
+        growing.seal_recovery();
+        require(growing.try_reserve_output_up_to(1, right, unit, 80 * unit) == 45 * unit &&
+            growing.try_reserve_output_up_to(2, independent, unit, 80 * unit) == 45 * unit &&
+            !growing.available_for_output(3, left), "nested backing limits changed during discovery");
+        growing.cancel(0);
+        require(growing.available_for_output(3, left) == 30 * unit && growing.available_for_output(3, right) == 15 * unit &&
+            !growing.available_for_output(3, independent), "backing reservations leaked between independent volumes");
+    }
     ScratchPool striped({a, b, c}, 0);
     require(striped.try_reserve_output(0, root(directory / "d", "target", {"target"}), unit),
         "independent output reservation failed");
@@ -632,8 +650,44 @@ void guards(fs::path const& directory)
     auto a = root(directory / "a", "scratch", {"one"});
     ScratchPool pool({a}, 0);
     fs::rename(directory / "a", directory / "old-a"); fs::create_directory(directory / "a");
+    rejected([&] { pool.restrict_grants(std::array{directory / "a"}); }, "fresh scratch accepted a replacement at the supplied path");
+    rejected([&] { pool.restrict_grants(std::array{directory / "old-a"}); }, "matching alias masked a replaced scratch root");
     rejected([&] { pool.seal_recovery(); }, "replaced scratch root was accepted before modification");
     fs::remove(directory / "a"); fs::rename(directory / "old-a", directory / "a");
+}
+void unavailable_roots(fs::path const& directory)
+{
+    auto spent = root(directory / "a", "spent", {"ssd"}, true);
+    auto small = root(directory / "b", "small", {"small"}); small.file_limit = unit;
+    auto coarse = root(directory / "c", "coarse", {"coarse"}); coarse.alignment = 2 * unit;
+    auto ready = root(directory / "d", "ready", {"ready"});
+    ScratchPool pool({spent, small, coarse, ready}, 0, 2 * unit);
+    require(pool.try_reserve_output(0, root(directory / "e", "first", {"first"}), unit, 0, true) &&
+        pool.try_reserve_output(1, root(directory / "f", "second", {"second"}), unit), "offline scratch output reservation failed");
+    ExternalConfig saved{{{spent.directory, 2 * unit}}, 2 * unit, 2};
+    pool.restore(0, saved, std::array<uint64_t, 1>{unit}); pool.seal_recovery();
+    auto active = pool.try_io(0); require(active.has_value(), "saved scratch lease failed");
+
+    // The saved grant consumes the SSD cap. Neither the small file limit
+    // nor the larger allocation unit can accommodate the next request.
+    for (std::string name : {"a", "b", "c", "d"}) fs::rename(directory / name, directory / ("old-" + name));
+    fs::create_directory(directory / "a");
+    auto grant = [&](bool preview) { return pool.grant(1, unit, unit, 2 * unit, 2, false, 0, 0, 1, SIZE_MAX, {}, preview); };
+    rejected([&] { grant(true); }, "a missing eligible scratch root was accepted");
+    fs::rename(directory / "old-d", directory / "d");
+    for (bool preview : {true, false})
+    {
+        auto next = grant(preview);
+        require(next && next->scratch.size() == 1 && next->scratch.front().directory == ready.directory && quota(*next) == unit,
+            "an ineligible offline root blocked an independent scratch grant");
+    }
+    require(pool.try_io(1).has_value(), "independent scratch was blocked by the earlier lease");
+    active.reset();
+    rejected([&] { pool.try_io(0); }, "saved I/O accepted a replacement on a fully reserved drive");
+    rejected([&] { pool.try_stage_io(0); }, "saved staging accepted a replacement on a fully reserved drive");
+    fs::remove(directory / "a");
+    for (std::string name : {"a", "b", "c"}) fs::rename(directory / ("old-" + name), directory / name);
+    require(pool.try_io(0).has_value(), "reconnected scratch lost its saved grant");
 }
 void sustained_writes(fs::path const& directory)
 {
@@ -791,6 +845,41 @@ void ssd_backlog(fs::path const& directory)
     auto io = unknown.try_io(0);
     require(io && !unknown.try_io(1), "backlog ranking weakened unknown-resource I/O exclusion");
     io.reset(); unknown.cancel(0); unknown.cancel(1);
+}
+void rotating_aliases(fs::path const& directory)
+{
+    // Exercise the same conflicts on a small stripe and after enough
+    // independent HDDs to index the earlier candidates.
+    auto target = root(directory, "output", {"output"});
+    for (size_t count : {0u, 32u})
+    {
+        std::vector<ScratchRoot> disks{root(directory / "a", "first", {"left", "right"})};
+        disks.front().device.aliases = {"lun"};
+        for (size_t i = 0; i < count; ++i)
+        {
+            auto const name = "independent-" + std::to_string(i);
+            fs::create_directory(directory / name);
+            disks.push_back(root(directory / name, name, {name}));
+        }
+        disks.push_back(root(directory / "b", "first", {"other"}));
+        disks.push_back(root(directory / "c", "array", {"spare", "right"}));
+        disks.push_back(root(directory / "d", "alternate", {"path"}));
+        disks.back().device.aliases = {"unused", "lun"};
+        // A rejected array does not claim its other leaves. Drive names
+        // and persistent aliases also occupy separate namespaces.
+        disks.push_back(root(directory / "e", "next", {"spare", "lun"}));
+        disks.back().device.aliases = {"unused", "left"};
+        disks.push_back(root(directory / "f", "duplicate", {"final"}));
+        disks.back().device.aliases = {"unused"};
+        for (auto& disk : disks) disk.device.rotating = true;
+        ScratchPool pool(disks, 0);
+        require(pool.try_reserve_output(0, target, unit), "rotating alias output reservation failed");
+        pool.seal_recovery();
+        auto grant = pool.grant(0, 100 * unit, 100 * unit, unit, 2, false, 0, 0, disks.size());
+        require(grant && grant->striped && quota(*grant) == 100 * unit && grant->scratch.size() == count + 2 &&
+            grant->scratch.front().directory == disks.front().directory && grant->scratch.back().directory == disks[disks.size() - 2].directory,
+            "a rotating stripe duplicated a filesystem, drive or alias or excluded an independent spindle");
+    }
 }
 void rotating_bandwidth(fs::path const& directory)
 {
@@ -1801,8 +1890,9 @@ int main() try
     topology(directory, true, false); topology(directory, false, false); topology(directory, true, true);
     staged_topology(directory, true, false); staged_topology(directory, false, false); staged_topology(directory, true, true);
     staged_aliases(directory); saved_staging(directory); staged_distributed(directory);
-    distributed(directory); automatic_storage(directory); guards(directory); headroom(directory); many_owners(directory); ssd_backlog(directory);
-    rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory);
+    distributed(directory); automatic_storage(directory); guards(directory); unavailable_roots(directory);
+    headroom(directory); many_owners(directory); ssd_backlog(directory);
+    rotating_aliases(directory); rotating_bandwidth(directory); disk_feedback(directory); sustained_writes(directory);
     lookup_forecast_parity(); extended_lookup_forecast(directory);
     for (std::string const name : {"a", "b", "c", "d", "e", "f"})
         require(fs::is_empty(directory / name), "capacity discovery or admission wrote to a supplied directory");

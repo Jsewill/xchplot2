@@ -105,21 +105,16 @@ class StagingEngine
     // allocations stay fixed while codec tasks borrow the contribution spans.
     struct Gather
     {
-        std::vector<uint8_t> payload;
+        TransferWindow payload;
         std::vector<EncodedChunk> contributions;
         size_t used = 0;
-        Gather(size_t bytes, size_t parts)
-        {
-            if (parts) payload.reserve(bytes);
-            contributions.reserve(parts);
-        }
+        Gather(size_t bytes, size_t parts) : payload(parts ? bytes : 0) { contributions.reserve(parts); }
         void clear() { used = 0; contributions.clear(); }
         std::span<uint8_t> add(uint64_t size, uint16_t count)
         {
-            require(size && size <= payload.capacity() - used && contributions.size() < contributions.capacity(),
+            require(size && size <= payload.size() - used && contributions.size() < contributions.capacity(),
                 "staged contributions exceed bounded window");
-            if (size > payload.size() - used) payload.resize(used + size_t(size));
-            auto bytes = std::span(payload).subspan(used, size_t(size));
+            auto bytes = std::span(payload.data() + used, size_t(size));
             contributions.push_back({bytes, count});
             used += size_t(size);
             return bytes;
@@ -131,7 +126,7 @@ class StagingEngine
     {
     public:
         BufferedWriter(StagingEngine& engine, uint64_t offset)
-            : engine_(engine), offset_(offset), buffer_(size_t(engine.config_.window_bytes)) {}
+            : engine_(engine), offset_(offset), buffer_(engine.config_.window_bytes) {}
         void write(std::span<uint8_t const> bytes)
         {
             while (!bytes.empty())
@@ -143,13 +138,13 @@ class StagingEngine
         }
         void flush()
         {
-            if (used_) { engine_.write_at(offset_, std::span(buffer_).first(used_)); offset_ += used_; used_ = 0; }
+            if (used_) { engine_.write_at(offset_, buffer_.first(used_)); offset_ += used_; used_ = 0; }
         }
         uint64_t position() const { return offset_ + used_; }
     private:
         StagingEngine& engine_;
         uint64_t offset_;
-        std::vector<uint8_t> buffer_;
+        TransferWindow buffer_;
         size_t used_ = 0;
     };
     std::string path_;
@@ -269,9 +264,8 @@ class StagingEngine
         std::copy(digest.begin(), digest.end(), bytes.end() - 32);
         uint64_t const anchor = tail_records_ ? tail_anchor(record_) : record_.anchor;
         uint64_t const offset = anchor + record_.sequence % 2 * alignment_;
-        write_at(offset, std::span(bytes).first(record_bytes / 2));
-        grow_failpoint("stage-checkpoint-partial");
-        write_at(offset + record_bytes / 2, std::span(bytes).subspan(record_bytes / 2));
+        write_recoverable_window("stage-checkpoint-partial", record_bytes, [&](size_t begin, size_t count)
+        { write_at(offset + begin, std::span(bytes).subspan(begin, count)); });
         sync(); ++stats_.checkpoints;
     }
     std::optional<Record> load_record(uint64_t offset, std::array<uint8_t, 32>* authority = nullptr) const
@@ -426,7 +420,7 @@ class StagingEngine
     {
         std::vector<BufferedReader> result; result.reserve(inputs.size());
         size_t const bytes = inputs.empty() ? 0 : size_t(config_.window_bytes / inputs.size());
-        if (bytes >= sizeof(uint64_t)) arena = std::make_unique<uint8_t[]>(size_t(config_.window_bytes));
+        if (bytes >= sizeof(uint64_t)) arena = std::make_unique_for_overwrite<uint8_t[]>(size_t(config_.window_bytes));
         for (size_t i = 0; i < inputs.size(); ++i)
             result.emplace_back(*this, inputs[i], arena ? std::span<uint8_t>(arena.get() + i * bytes, bytes) : std::span<uint8_t>{});
         return result;
@@ -435,7 +429,7 @@ class StagingEngine
 public:
     static uint64_t memory_bytes(uint8_t k, Config const& config, uint16_t batch_members = 1)
     {
-        require(k >= 18 && k <= 28 && !(k & 1), "invalid staging memory-admission k");
+        require(pos2gpu::supported_plot_k(k), "invalid staging memory-admission k");
         uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
         static_assert(sizeof(Run) + sizeof(BufferedReader) + sizeof(uint64_t) * 2 +
             std::max(sizeof(EncodedChunk), sizeof(FragmentRegion)) <= 128);
@@ -764,6 +758,7 @@ inline AppendResult StagingEngine::append(Members members)
     std::unique_ptr<uint8_t[]> read_arena;
     auto readers = buffered_readers(inputs, read_arena);
     uint16_t const after = uint16_t(before + members.size());
+    ChunkIndexSize const index_size(after);
     std::vector<std::pair<uint64_t, uint64_t>> prior_chunks(inputs.size());
     Gather prior(size_t(config_.window_bytes), inputs.size() + !old_sizes_.empty());
     auto prepare = [&](uint64_t chunk)
@@ -788,7 +783,11 @@ inline AppendResult StagingEngine::append(Members members)
     for (uint64_t chunk = 0; chunk < chunks; ++chunk)
     {
         config_.check_running();
-        prepare(chunk); auto bytes = codec.encoded_size(chunk, {}, 0, regions); ++stats_.sized_chunks;
+        prepare(chunk);
+        uint64_t bytes;
+        try { bytes = codec.encoded_size(chunk, {}, 0, regions); }
+        catch (UnencodableChunkSize const& error) { return AppendResult::index_limit(error.members); }
+        ++stats_.sized_chunks;
         uint64_t const incoming_symbols = codec.symbol_count();
         require(bytes <= config_.window_bytes, "staged contribution exceeds source window");
         sizes[size_t(chunk)] = bytes; run_bytes = grow_add(run_bytes, grow_add(sizeof(uint64_t), bytes));
@@ -826,13 +825,8 @@ inline AppendResult StagingEngine::append(Members members)
             auto bytes = std::span(prefix).first(size_t(std::min<uint64_t>(prefix.size(), length)));
             readers[i].copy(offset, bytes); add_bounds(bytes, length, inputs[i].count);
         }
-        bool gsz_proven = true;
-        try
-        {
-            check_gsz_size(minimum_bytes(least_symbols), after);
-            check_gsz_size(chunk_bound(std::min(max_symbols, most_symbols), after), after);
-        }
-        catch (UnencodableChunkSize const&) { gsz_proven = false; }
+        bool const gsz_proven = index_size.covers(minimum_bytes(least_symbols),
+            chunk_bound(std::min(max_symbols, most_symbols), after));
         // Recheck every part after a resume or a source change. For our
         // own unchanged runs only the new bridge needs validation. Exact
         // sizing also needs all parts, in their original order.
@@ -862,9 +856,9 @@ inline AppendResult StagingEngine::append(Members members)
             // Only the final GSZ size may cause ordinary-growth fallback.
             // Persisted-input errors above must propagate before any write.
             try { (void)codec.joined_size(chunk, prior.contributions, regions); ++stats_.sized_chunks; }
-            catch (UnencodableChunkSize const&)
+            catch (UnencodableChunkSize const& error)
             {
-                return {false, false, 0, 0, "staged final chunk exceeds GSZ admission", {}};
+                return AppendResult::index_limit(error.members);
             }
         }
         old_position = grow_add(old_position, old_bytes);
@@ -1078,7 +1072,7 @@ inline Result StagingEngine::finish()
     // its writes cannot destroy its own replay source before its checkpoint.
     uint64_t const window = std::min(config_.window_bytes, record_.staged_end);
     uint64_t const transaction = std::min(std::max<uint64_t>(config_.checkpoint_bytes, sizeof(Header)), record_.staged_end);
-    std::vector<uint8_t> buffer(size_t(std::min(window, record_.final_bytes)), 0);
+    TransferWindow buffer(std::min({window, record_.final_bytes, transaction}));
     while (record_.compacted < record_.final_bytes)
     {
         config_.check_running();
@@ -1088,17 +1082,18 @@ inline Result StagingEngine::finish()
         while (position < end)
         {
             uint64_t const bytes = std::min<uint64_t>(buffer.size(), end - position);
-            read_at(record_.staged_end + position, std::span(buffer).first(size_t(bytes)));
+            auto const part = buffer.first(size_t(bytes));
+            read_at(record_.staged_end + position, part);
             if (!position)
             {
                 // The complete tail remains authoritative until this front copy
                 // is durable. Keep the front recognizable as construction.
                 require(bytes >= sizeof(Header), "staging compaction transaction cannot hold header");
-                buffer[offsetof(Header, version)] = construction_version;
+                part[offsetof(Header, version)] = construction_version;
             }
-            size_t const partial = size_t(bytes / 2);
-            write_at(position, std::span(buffer).first(partial)); grow_failpoint("stage-compact-partial");
-            write_at(position + partial, std::span(buffer).subspan(partial, size_t(bytes) - partial)); position += bytes;
+            write_recoverable_window("stage-compact-partial", bytes, [&](size_t offset, size_t count)
+            { write_at(position + offset, part.subspan(offset, count)); });
+            position += bytes;
         }
         sync(); grow_failpoint("stage-compact-flushed"); record_.compacted = end; checkpoint();
         grow_failpoint("stage-compact-committed"); evict(begin, end - begin); evict(record_.staged_end + begin, end - begin);
@@ -1106,8 +1101,9 @@ inline Result StagingEngine::finish()
     Header marker = record_.target; marker.version = finalizing_version;
     config_.check_running();
     auto header = std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(&marker), sizeof(marker));
-    write_at(0, header.first(sizeof(Header) / 2)); grow_failpoint("stage-final-header-partial");
-    write_at(sizeof(Header) / 2, header.subspan(sizeof(Header) / 2)); sync(); grow_failpoint("stage-finalizing");
+    write_recoverable_window("stage-final-header-partial", header.size(), [&](size_t begin, size_t count)
+    { write_at(begin, header.subspan(begin, count)); });
+    sync(); grow_failpoint("stage-finalizing");
     std::array<uint8_t, 16> retired{}; uint64_t const anchor = tail_anchor(record_);
     unsigned const latest = unsigned(record_.sequence % 2);
     write_at(anchor + (1 - latest) * alignment_, retired); grow_failpoint("stage-retire-partial");

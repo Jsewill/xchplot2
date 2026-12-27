@@ -2,6 +2,7 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -18,6 +19,9 @@ struct FillPace
     std::string label = "unlimited";
 };
 
+// The saved lane and file ordinal survive changes to the set of online writers.
+using FillGroup = std::pair<size_t, uint64_t>;
+
 // A single coordinator charges a group once, when it actually starts. There is
 // no accumulated credit for idle time. Finishing an admitted group is always free.
 class FillSchedule
@@ -26,12 +30,12 @@ class FillSchedule
     using Clock = std::chrono::steady_clock;
     FillPace pace_;
     Clock::time_point start_, last_{};
-    std::optional<uint64_t> last_group_;
+    std::optional<FillGroup> last_group_;
     long double charge_ = 0;
 public:
     explicit FillSchedule(FillPace pace, Clock::time_point start) : pace_(std::move(pace)), start_(start) {}
     void reset() { last_group_.reset(); charge_ = 0; }
-    void admit(Clock::time_point now, uint64_t group, uint64_t members, long double bytes)
+    void admit(Clock::time_point now, FillGroup group, uint64_t members, long double bytes)
     {
         last_ = now;
         last_group_ = group;
@@ -39,7 +43,7 @@ public:
     }
     // Groups may publish out of order. Only the most recent start sets the
     // next interval. Correct its estimate without restarting that interval.
-    void published(uint64_t group, uint64_t members, uint64_t bytes)
+    void published(FillGroup group, uint64_t members, uint64_t bytes)
     {
         if (last_group_ != group) return;
         charge_ = pace_.kind == Kind::bytes ? bytes : members;

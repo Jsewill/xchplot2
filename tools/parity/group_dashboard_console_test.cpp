@@ -221,6 +221,15 @@ void foreground(bool private_console)
         check(has(returned, "W:/farm/original") && has(returned, "On disk") && has(returned, "1 group / 2 members"),
             "Back did not return to the original destination at its new position");
         press(L"\r", "Farm ledger");
+        frame.add_destination({"W:/farm/complete", "complete", true, 2, 4, 0, 0, 2, 4});
+        frame.add_destination({"W:/farm/new", "planned", false, {}, {}, {}, {}, 2, 4});
+        press(L"/missing\r", "1 match");
+        press(L"\r", "W:/farm/second");
+        press(L"\r", "Farm ledger");
+        press(L"/planned\r", "1 match");
+        press(L"\r", "W:/farm/new");
+        press(L"\r", "Farm ledger");
+        press(L"/\r", "W:/farm/original");
         group_grow::FarmingServiceWindow mixed;
         mixed.completions = 3; mixed.incomplete = true; mixed.log_observed = true; mixed.lookup_pressure = true;
         mixed.p50_ns = 700'000'000; mixed.p95_ns = mixed.max_ns = 2'300'000'000; mixed.missed_deadline = 1;

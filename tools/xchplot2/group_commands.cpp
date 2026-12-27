@@ -3,6 +3,7 @@
 #include "host/Cancel.hpp"
 #include "host/ShellArgument.hpp"
 #include "host/ComputeWorker.hpp"
+#include "host/PlotParameters.hpp"
 #include <filesystem>
 #include <iostream>
 
@@ -28,10 +29,20 @@ constexpr std::string_view dashboard_start_help =
 constexpr std::string_view chia_path_help =
     "  --chia-root DIR           Chia data root (default CHIA_ROOT, then ~/.chia/mainnet)\n"
     "  --chia-executable FILE    override the reader path (a new Chia replot searches PATH, then install locations)\n";
+constexpr std::string_view farm_paths_help =
+    "  --paths-from FILE         exact destinations, one path per line. Use - to read stdin\n"
+    "  --paths0-from FILE        NUL-separated paths, for example from find -print0\n"
+    "                            Explicit destinations replace configured lists. A saved job keeps its drives.\n";
+constexpr std::string_view farm_size_help =
+    "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
+    "  --max-groups N            limit files per destination, including completed files\n"
+    "  --max-total-members N     limit members per destination, including completed members\n"
+    "  --no-resume               stop if a destination already belongs to a saved job\n"
+    "  --no-replot               keep existing plots and refuse to resume a replot\n";
 constexpr std::string_view fill_key_help =
-    "  -f, --farmer-pk HEX       farmer public key, required for a new fill\n"
+    "  -f, --farmer-pk HEX       farmer public key from chia keys show on the wallet machine\n"
     "  -c, --pool-contract-address ADDRESS  v2 Plot NFT pool contract address\n"
-    "                            Confirm current.version is 2 with chia plotnft inspect -i ID\n"
+    "                            Run chia plotnft show, then confirm current.version is 2 with chia plotnft inspect -i ID\n"
     "  --pool-ph HEX             v2 Plot NFT p2_singleton_puzzle_hash (optional 0x prefix)\n"
     "  -p, --pool-pk HEX         OG pool public key for legacy tests only, unavailable for replotting\n";
 void require(bool condition, std::string const& message)
@@ -40,12 +51,12 @@ constexpr char farm_collection_help[] =
     "  -g, --collection N        start at N (0..255) on each drive and count up once per plot file\n"
     "                           new k28 jobs share a group ID across distinct indices, starting at 0\n";
 pos2gpu::GroupOptions command_arguments(std::string_view command, std::vector<std::string> tokens,
-    std::optional<uint64_t> configured_delete_ahead = {})
+    pos2gpu::GroupCommandDefaults const& defaults = {})
 {
     tokens.insert(tokens.begin(), "xchplot2 " + std::string(command));
     std::vector<char*> argv; argv.reserve(tokens.size());
     for (auto& token : tokens) argv.push_back(token.data());
-    auto args = pos2gpu::parse_group_options(int(argv.size()), argv.data(), command, configured_delete_ahead);
+    auto args = pos2gpu::parse_group_options(int(argv.size()), argv.data(), command, defaults);
     args.cancelled = pos2gpu::cancel_requested;
 #ifdef XCHPLOT2_GROUP_COMMANDS
     if (args.compute_mode != "off") args.change_plotting_pool = pos2gpu::change_dashboard_plotting_pool;
@@ -62,7 +73,8 @@ void command_usage(std::string_view command, std::string_view program)
     }
     if (command == "pause" || command == "drain" || command == "resume" || command == "retire")
     {
-        std::cout << "Usage: " << program << " " << command << " [DIR | --manifest FILE] [--destination DIR]...\n";
+        std::cout << "Usage: " << program << " " << command << " [DIR | --manifest FILE"
+            << (command == "retire" ? "" : " | --from-plan REVIEW") << "] [--destination DIR]...\n";
         if (command == "resume" || command == "retire") std::cout << pos2gpu::plot_format_warning;
         if (command == "resume") std::cout << pos2gpu::replot_warning;
         return;
@@ -107,9 +119,7 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --upgrade-job            review additional space for a stopped job's recovery records\n";
     if (command == "fill" || command == "plan") std::cout <<
         "  --harvester-log DIR FILE  bind a forwarded harvester log to a destination (repeatable)\n";
-    if (command != "grow") std::cout <<
-        "  --paths-from FILE        literal destination paths, one per line; - reads stdin\n"
-        "  --paths0-from FILE       NUL-delimited destination paths; - reads stdin\n"
+    if (command != "grow") std::cout << farm_paths_help <<
         "  DIR                      select mounted drives beneath DIR, or DIR itself if it has no child mounts\n"
         "  --directory-only         use each positional directory itself\n"
         "  --discover-drives DIR    select writable data volumes mounted at or below DIR; repeatable\n"
@@ -125,7 +135,7 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --resource-setting SETTING  advanced reviewed resource bound by stable ID; repeatable\n"
         "  --metadata-only          plan: inspect saved metadata without checking destinations or recovery\n"
         "  --assess-jobs             plan: check saved plans together against one harvester budget\n"
-        "  --compare                 plan: compare construction timings and modeled hardware limits\n"
+        "  --compare                 plan: compare fill times, hardware and harvester limits\n"
         "  --inventory              plan: inspect explicit existing farm roots without changing files\n"
         "  --replot                 replace eligible old plots; plan previews, fill authorizes execution\n"
         "                           new jobs use conservative limits and live farming health checks\n"
@@ -158,21 +168,18 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --repair-damaged FILE    preserve one identified group in .xchplot2 and include it in --repair-only\n"
         "  --relocate OLD NEW       move a saved destination; NEW locates the job, OLD must be offline\n";
     std::cout <<
-        "  -k, --k N                 default 28 for farming; even 18..26 for testing\n"
+        "  -k, --k N                 even " << pos2gpu::plot_format::smallest_k << ".." << pos2gpu::plot_format::largest_k
+        << " (default " << pos2gpu::plot_format::farming_k << " for farming)\n"
         "  -s, --strength N          default 2\n";
     std::cout << (command == "grow" ? "  -g, --collection N        collection number (0..255)\n" : farm_collection_help);
     if (command == "grow") std::cout <<
         "  --max-members N           total members in the existing file\n"
         "  -r, --resume              recover interrupted work before growing (always enabled)\n";
-    else std::cout <<
-        "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
-        "  --max-groups N            per-directory file limit (fill)\n"
-        "  --max-total-members N     per-directory member limit (fill)\n"
+    else std::cout << farm_size_help <<
         "  --plan-only               preview a fill without writing\n"
         "  -r, --resume              load keys and all destinations from any directory in the job\n"
         << fill_key_help <<
         "  -S, --seed HEX            optional 32-byte seed; otherwise generated and saved privately\n";
-    if (command == "fill") std::cout << "  --no-resume               stop if the directory already belongs to a job\n";
     std::cout <<
         "  --backend cpu|gpu|auto    CPU/GPU plot generation, default auto\n"
         "  -d, --devices SPEC        select cpu, gpu, all, gpuN or pci:DOMAIN:BUS:DEVICE.FUNCTION\n"
@@ -235,11 +242,11 @@ void configuration_help(std::string_view command)
         std::cout << "  --no-watch  --no-inspect  --no-live  --no-web  --no-tui\n";
     else if (command == "plan" || command == "fill")
     {
-        std::cout << "  --no-replot  --no-directory-only  --no-allow-missing  --no-compare\n"
+        std::cout << "  --no-directory-only  --no-allow-missing\n"
             "  --no-status  --no-watch  --no-inspect  --no-live  --no-metadata-only\n"
             "  --no-extend  --no-update  --no-cancel-update\n";
         if (command == "plan")
-            std::cout << "  --no-assess-jobs  --no-inventory  --no-revalidate  --no-calibrate  --no-upgrade-job\n";
+            std::cout << "  --no-assess-jobs  --no-inventory  --no-revalidate  --no-calibrate  --no-upgrade-job  --no-compare\n";
         else std::cout << "  --no-plan-only\n";
     }
     else if (command != "grow") std::cout << "  --no-policy-only\n";
@@ -269,7 +276,7 @@ void command_help(std::string_view command, bool all, std::string_view program)
             "  -M, --max-host-ram SIZE   inspection memory budget\n"
             "  --json                    machine-readable output; --watch emits one object per refresh\n"
             "  -q, --quiet               suppress informational summaries\n"
-            "  -v, --verbose             show details\n";
+            "  -v, --verbose             list every drive, writer, checkpoint and replacement record\n";
         return;
     }
     if (command == "pause" || command == "drain" || command == "resume" || command == "retire")
@@ -281,16 +288,23 @@ void command_help(std::string_view command, bool all, std::string_view program)
         else std::cout << "Detach destinations from this job, keeping their plots and recovery files.\n"
             "Available started files finish before detachment. Resume cannot rejoin detached destinations.\n"
             "Missing destinations keep their resources reserved until they return and acknowledge retirement.\n";
-        std::cout << "Supply a saved member or its recorded parent. Without a selector, use the current directory.\n"
+        if (command == "retire")
+            std::cout << "A reviewed replot keeps its original drives. Use pause to stop work on a drive.\n";
+        std::cout << "Supply a saved job directory or its recorded parent. Without a selector, use the current directory.\n"
             "Without --destination, apply the action to the whole job.\n\n"
             "The running fill applies controls at its next safe checkpoint.\n"
-            "Available destinations honor controls while other destinations are missing.\n\n"
-            "  --destination DIR        select a saved destination; repeat for more destinations\n"
+            "Available destinations honor controls while other destinations are missing.\n\n";
+        if (command != "retire")
+            std::cout << "  -F, --from-plan REVIEW   select a started replot by its saved review (also accepts positional REVIEW)\n";
+        std::cout << "  --destination DIR        select a saved destination; repeat for more destinations\n"
             "  --policy-only            save the control setting without starting an idle job\n"
             "  --manifest FILE          locate the saved farming job directly\n"
+            "  -M, --max-host-ram SIZE   host memory budget\n"
             "  --json                    machine-readable result\n"
             "  -q, --quiet               suppress informational summaries\n"
             "  -v, --verbose             show details\n";
+        if (command == "resume" || command == "retire")
+            std::cout << "  --exclude-destination DIR...  protect paths from output, scratch and retirement\n";
         return;
     }
     if (command == "grow" || all) { command_help_all(command, program); return; }
@@ -309,7 +323,7 @@ void command_help(std::string_view command, bool all, std::string_view program)
             "  --resource-setting SETTING  declare a remaining inventory/replot resource bound; repeatable\n"
             "  --metadata-only           read saved PLAN or --manifest FILE without live checks\n"
             "  --assess-jobs PLAN...      check saved plans together against one harvester budget\n"
-            "  --compare                 compare previous fills and the effect of faster resources\n"
+            "  --compare                 compare fill times, hardware and harvester limits\n"
             << pos2gpu::scratch_limit_help <<
             "  --inventory ROOT...      inspect existing farms; optionally --save-plan inventory.plan\n"
             "  --replot                 preview replacement of eligible old plots; inventory is automatic\n"
@@ -335,12 +349,12 @@ void command_help(std::string_view command, bool all, std::string_view program)
             "Run fill -r from a destination directory to keep its saved policy without supplying a path.\n"
             "An ordinary fill uses free space. A fresh replot uses configured harvester directories and\n"
             "may delete old plots to make room. For an optional preview, run " << program << " plan --replot.\n"
-            "To lend a worker to the fill's advertised pool, run xchplot2 compute join on the worker.\n"
+            "For an ordinary fill, only the wallet machine needs Chia.\n"
+            "To join the advertised pool, run " << program << " compute join on the worker.\n"
             "Use --compute off for local-only plotting.\n\n"
             "  -F, --from-plan FILE      execute a saved plan (also accepts positional PLAN)\n"
             "  --status DIR|PLAN        inspect ordinary job or migration progress without plotting\n"
             "  -r, --resume              recover the saved job without changing its future policy\n"
-            "  --no-resume               stop if the directory already belongs to a job\n"
             << fill_pace_help <<
             "  --extend                  add destinations or refresh capacity during fill\n"
             "  --update                  revise capacity or future group parameters during fill\n"
@@ -366,15 +380,15 @@ void command_help(std::string_view command, bool all, std::string_view program)
         "  DIR                      select mounted drives beneath DIR for a new job, or DIR if it has no child mounts\n"
         "  --directory-only         use the supplied directories themselves, including a parent with mounted drives\n"
         "  --discover-drives DIR    select writable data volumes mounted at or below DIR, at any depth\n"
+        << farm_paths_help <<
         "  --discover-farm          include configured farm directories; automatic with a fresh --replot scan\n"
         "  --no-discover-farm       skip automatic inclusion of configured farm directories\n"
         "  --farm-config PATH...    additional Chia-family reader roots or config.yaml files\n"
         "  --exclude-destination DIR...  protect paths from output, scratch and retirement\n"
         "                           End path lists with another option or -- before positional destinations.\n"
-        "  -k, --k N                 plot size, default 28\n"
+        "  -k, --k N                 plot size, default " << pos2gpu::plot_format::farming_k << "\n"
         "  -s, --strength N          plot strength, default 2\n"
-        << farm_collection_help <<
-        "  --group-members auto|N    maximum members per file (default auto, based on drive and harvester)\n"
+        << farm_collection_help << farm_size_help <<
         "  --capacity-bytes SIZE     budget per filesystem, e.g. 500G\n"
         "  --leave-free SIZE         leave this space free, default 64M; also --headroom-bytes\n"
         "                           byte sizes accept K, M, G, T suffixes (binary units)\n"
@@ -383,13 +397,14 @@ void command_help(std::string_view command, bool all, std::string_view program)
         "  -v, --verbose             show assumptions and construction details\n"
         << dashboard_start_help << group_grow::dashboard_plot_views_help << group_grow::dashboard_appearance_help <<
         "  --progress / --no-progress  force aggregate progress on or off\n"
-        "\nk28 is the farming size; smaller sizes are for testing.\n"
+        "\nUse k" << pos2gpu::plot_format::farming_k << " for farming. Other sizes are for testing.\n"
         "Estimates cover this job and use assumed service costs.\n"
         "Use --help-all for all resource, recovery and shared-compute options.\n";
 }
 } // namespace
 
-pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& options, std::vector<std::string> const& extra)
+pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& options, std::vector<std::string> extra,
+    size_t devices_position)
 {
     require(!options.shard_plot && !options.pipeline_plot && options.pipeline_tiers.empty() &&
                 options.strategy == pos2gpu::BatchStrategy::Auto,
@@ -418,7 +433,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
             else for (int node : options.cpu_node_ids) append("cpu" + std::to_string(node));
         }
         require(!selection.empty(), "no local devices selected");
-        tokens.insert(tokens.end(), {"--devices", selection});
+        extra.insert(extra.begin() + devices_position, {"--devices", selection});
     }
     if (options.has_max_host_ram) tokens.insert(tokens.end(), {"--max-host-ram", std::to_string(options.max_host_ram)});
     if (options.skip_existing) tokens.emplace_back("--resume");
@@ -434,7 +449,7 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
 }
 
 int pos2gpu::run_group_command(std::string_view program, std::string_view command, std::vector<std::string> const& tokens, std::chrono::steady_clock::time_point started,
-    std::optional<uint64_t> configured_delete_ahead, std::string const& config_path)
+    GroupCommandDefaults const& defaults)
 {
     for (size_t i = 0; i < tokens.size(); ++i)
     {
@@ -442,9 +457,7 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
         if (token == "--") break;
         if (token == "--help" || token == "--help-all" || token == "-h")
         {
-            namespace io = group_grow::file_io;
-            auto const name = io::path_text(io::native_path(std::string(program)).filename());
-            command_help(command, token == "--help-all", pos2gpu::shell_program(name));
+            command_help(command, token == "--help-all", pos2gpu::shell_program(program));
             if (token == "--help-all") configuration_help(command);
             return 0;
         }
@@ -452,11 +465,11 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
     }
     try
     {
-        auto args = command_arguments(command, tokens, configured_delete_ahead);
+        auto args = command_arguments(command, tokens, defaults);
         // A saved replot can be selected by a destination or plan alone.
         // Warn before starting the dashboard or opening the job for writing.
         if ((command == "plan" || command == "fill" || command == "grow" || args.control_starts_work()) &&
-            !args.replot_status && !args.inventory && !args.metadata_only && !args.assess_jobs && !args.calibrate &&
+            !args.cancel_update && !args.replot_status && !args.inventory && !args.metadata_only && !args.assess_jobs && !args.calibrate &&
             !(args.plan_only && args.quiet))
         {
             std::cerr << '[' << command << "] " << plot_format_warning;
@@ -465,7 +478,6 @@ int pos2gpu::run_group_command(std::string_view program, std::string_view comman
             if (command == "plan" || command == "fill" || command == "resume") std::cerr << replot_warning;
         }
         args.program = program;
-        args.config_path = config_path;
         args.command_started = started;
         return run_group(args);
     }

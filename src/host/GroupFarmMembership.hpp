@@ -1,5 +1,6 @@
 // Durable membership is narrower than the historical allocation obligation.
 #pragma once
+#include "host/PlotParameters.hpp"
 #include "host/GroupFarmState.hpp"
 
 namespace group_grow
@@ -9,7 +10,8 @@ inline bool farming_legacy_retirement_inputs(FarmingState const& before, Farming
     if (before.version != 8 || !before.capacity_fill || !before.fixed_extent ||
         before.revision == UINT64_MAX || current.revision != before.revision + 1 ||
         current.parent_digest.size() != 64 || current.parent_digest.find_first_not_of("0123456789abcdefABCDEF") != current.parent_digest.npos ||
-        current.producer_build != before.producer_build || current.config != before.config ||
+        current.producer_build != before.producer_build || current.plot_format != before.plot_format ||
+        current.config != before.config ||
         !same_farming_profile_metadata(before, current) || current.identity_k != before.identity_k ||
         current.identity_strength != before.identity_strength || current.applied_update != before.applied_update ||
         current.control != before.control || current.request_floor != before.request_floor ||
@@ -82,7 +84,7 @@ inline void initialize_farming_grants(FarmingState& state, size_t first = 0)
 inline void limit_planned_farming_grant(FarmingDirectory& directory, std::optional<FarmingMemberRange> sampled)
 {
     auto& config = *directory.grant_config;
-    if (config.k != 28 || config.group_members_override) return;
+    if (!pos2gpu::plot_format::k28_layout(config.k) || config.group_members_override) return;
     // A tail can be smaller than the nominal group the lane is allowed to
     // fill. Keep its future grant useful if actual files leave space.
     auto const width = directory.layout.group_members;
@@ -238,6 +240,11 @@ inline FarmingAssessment expand_farming_grants(FarmingState& state, uint64_t mem
             if (grant.size() <= directory.extents.size() && grant.size() < state.max_groups &&
                 total < state.max_total_members)
             {
+                // The current cohort alone can rule out the next file. Shared
+                // schedules and earlier cohorts still need the joint assessment.
+                if (grant.size() >= directory.layout_first &&
+                    directory.layout.occupied_families(grant.size() - directory.layout_first + 1) >
+                        state.config.max_eligible_families_per_resource) continue;
                 grant.push_back(1);
                 if (!admit()) grant.pop_back();
             }

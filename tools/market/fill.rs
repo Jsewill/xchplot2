@@ -3,7 +3,7 @@
 //! authorize a payout and it remains in control of the deposit throughout.
 use super::{
     exchange::{Chain, Customer},
-    handoff::Slot,
+    handoff::{self, Slot},
     ledger::{short, Target},
     plot::{self, Destination},
     settlement::Ticket,
@@ -23,7 +23,28 @@ pub fn locate(ctx: &ContextHost, path: &Path) -> Result<(Destination, FillOwnerI
     ensure!(ctx.groups, "This build does not support fill");
     let directory = Destination::open(ctx, path)?;
     let owner = inspect(ctx, &directory)?;
+    require_running(ctx, &directory, owner)?;
+    require_receiver(ctx, owner)?;
     Ok((directory, owner))
+}
+
+// A live farm owner may be another build or running with compute off.
+fn require_receiver(ctx: &ContextHost, owner: FillOwnerInfo) -> Result<()> {
+    ensure!(
+        handoff::receiver(ctx, owner.job.into(), owner.pid)?.is_some(),
+        "This fill is not accepting hired workers. Use the same account and version on the fill machine, enable compute and wait for generation to start."
+    );
+    Ok(())
+}
+
+fn require_running(ctx: &ContextHost, directory: &Destination, owner: FillOwnerInfo) -> Result<()> {
+    ensure!(
+        owner.pid > 0,
+        "The fill stopped. Check {} status {} before resuming it or choosing another running job.",
+        ctx.program,
+        ctx.shell_path(&directory.path).as_deref().unwrap_or("DIR")
+    );
+    Ok(())
 }
 
 fn inspect(ctx: &ContextHost, directory: &Destination) -> Result<FillOwnerInfo> {
@@ -36,8 +57,10 @@ fn inspect(ctx: &ContextHost, directory: &Destination) -> Result<FillOwnerInfo> 
     )?;
     let mut owner = FillOwnerInfo::default();
     ensure!(
-        (ctx.host.running_fill)(path.as_ptr(), &mut owner) && owner.pid > 0,
-        "Check xchplot2 status on the fill machine. Use a directory owned by its running job."
+        (ctx.host.running_fill)(path.as_ptr(), &mut owner),
+        "Check {} status {} on the fill machine. Use a directory owned by its running job.",
+        ctx.program,
+        ctx.shell_path(&directory.path).as_deref().unwrap_or("DIR")
     );
     ensure!(
         owner.k == ctx.network.k(),
@@ -45,11 +68,16 @@ fn inspect(ctx: &ContextHost, directory: &Destination) -> Result<FillOwnerInfo> 
         owner.k,
         ctx.network.k()
     );
-    super::handoff::active(ctx, owner.job.into(), owner.pid)?;
     Ok(owner)
 }
 
 pub fn owner(ctx: &ContextHost, buyer: &Customer<'_>) -> Result<FillOwnerInfo> {
+    let current = inspect_order(ctx, buyer)?;
+    require_running(ctx, &buyer.record.buyer()?.destination, current)?;
+    Ok(current)
+}
+
+fn inspect_order(ctx: &ContextHost, buyer: &Customer<'_>) -> Result<FillOwnerInfo> {
     let local = buyer.record.buyer()?;
     let Target::Fill { job, .. } = &local.target else {
         anyhow::bail!("Expected a fill order")
@@ -58,6 +86,14 @@ pub fn owner(ctx: &ContextHost, buyer: &Customer<'_>) -> Result<FillOwnerInfo> {
     ensure!(current.job == job.to_bytes() && current.strength == buyer.record.order().offer().strength,
         "This destination now belongs to different work. Resume the original fill or cancel this order.");
     Ok(current)
+}
+
+pub fn check_invoice(ctx: &ContextHost, buyer: &Customer<'_>) -> Result<()> {
+    let Target::Fill { staging, .. } = &buyer.record.buyer()?.target else {
+        anyhow::bail!("Expected a fill order")
+    };
+    staging.check(ctx)?;
+    require_receiver(ctx, owner(ctx, buyer)?)
 }
 
 fn wait(engine: &Engine, order: &Order) -> Result<()> {
@@ -98,7 +134,7 @@ pub fn recover(ctx: &ContextHost, buyer: &mut Customer<'_>) -> Result<()> {
     let member = buyer.record.assigned.context("Missing fill assignment")?;
     let (accepted, dir) = handoff.recover(ctx, *job, member)?;
     finish_handoff(buyer, accepted)?;
-    super::handoff::retire(&dir);
+    handoff::retire(&dir);
     if accepted {
         println!(
             "Recovered the receipt for member {} of group {}. No repeat work needed.",
@@ -109,13 +145,21 @@ pub fn recover(ctx: &ContextHost, buyer: &mut Customer<'_>) -> Result<()> {
     Ok(())
 }
 
+// When the farm finishes, only cancellation can be retried. Resuming the
+// buyer would need the original fill to still be running.
+#[derive(Debug)]
+pub struct Ended;
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The fill ended before all work was assigned. The order is paused.")
+    }
+}
+
 fn stop_idle(ctx: &ContextHost, buyer: &mut Customer<'_>) -> Result<()> {
     let id = short(buyer.record.id()?);
     let cmd = ctx.command();
-    buyer.cancel().with_context(|| {
-        format!(
-        "The fill ended before all work was assigned. Contact the provider with {cmd} cancel {id}.")
-    })?;
+    buyer.cancel().context(Ended)?;
     println!("Order {id} stopped because the fill ended. The provider can settle {} accepted members and return the remaining balance. Check {cmd} status {id} --chain.",
         buyer.record.completed.len());
     Ok(())
@@ -133,28 +177,39 @@ pub fn serve(
         "Order {id} · worker ready for fill {}. Ctrl+C pauses this order.",
         short(current.job.into())
     );
-    let mut last_check = Instant::now();
+    let mut waiting = false;
     'active: while !buyer.record.finished() {
         let record = &buyer.record;
         let order = record.order();
+        // A live fill releases its receiver while waiting for RAM or scratch.
+        // Keep the funded order, but post no work until it registers again.
+        let Some(root) = handoff::receiver(ctx, current.job.into(), current.pid)? else {
+            current = inspect_order(ctx, buyer)?;
+            if current.pid == 0 {
+                return stop_idle(ctx, buyer);
+            }
+            if !waiting {
+                println!("Order {id} · fill is running. Waiting for it to accept hired workers again. Ctrl+C pauses this order.");
+                io::stdout().flush()?;
+                waiting = true;
+            }
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                wait(engine, order)?;
+            }
+            continue;
+        };
+        waiting = false;
         let i = record.completed.len();
         let accepted = record
             .completed
             .iter()
             .filter_map(|c| c.delivery.body.member)
             .collect();
-        let root = match super::handoff::active(ctx, current.job.into(), current.pid) {
-            Ok(root) => root,
-            Err(_) => {
-                if let Ok(new) = owner(ctx, buyer) {
-                    current = new;
-                    continue;
-                } else {
-                    return stop_idle(ctx, buyer);
-                }
-            }
+        let Some(mut slot) = Slot::offer(&root, order, record.assigned, accepted)? else {
+            wait(engine, order)?;
+            continue;
         };
-        let mut slot = Slot::offer(&root, order, record.assigned, accepted)?;
         if let Some(m) = record.assigned {
             println!("Waiting for fill to request member {} of group {} again. If the farm has moved on, pause and cancel this order.", m.number(), short(m.group));
         } else {
@@ -165,13 +220,14 @@ pub fn serve(
             );
         }
         io::stdout().flush()?;
+        let mut last_check = Instant::now();
         let task = loop {
             if let Some(task) = slot.request()? {
                 break task;
             }
             if last_check.elapsed() >= Duration::from_secs(1) {
                 last_check = Instant::now();
-                if !slot.farm_active()? {
+                if !handoff::receiver_active(&root)? {
                     drop(slot);
                     let _ = std::fs::remove_dir(&root);
                     continue 'active;

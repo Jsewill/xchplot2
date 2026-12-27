@@ -70,12 +70,20 @@ struct ReplotInputs
     std::optional<ReplotJob> job;
     std::vector<uint64_t> private_job_allocations;
     std::optional<ReplotMetadataFile> preparation_binding;
-    uint64_t memory_bytes = 0;
+    uint64_t memory_bytes = 0, control_memory_bytes = 0;
     bool mapping_search_exhausted = false;
     // Advisory for the fresh preview only. The reviewed batches determine
     // the actual order on disk and after a restart.
     std::string opening_reason;
     mutable ReplotContentCache verified_content;
+
+    // Keep one exact copy of the original bytes. A private job already
+    // owns them, and a successor carries the immutable origin separately.
+    std::string const& origin_review() const
+    {
+        if (revalidation) return revalidation->origin_review;
+        return job ? job->review : origin_review_body;
+    }
 };
 
 inline farm::Profile const& replot_resources(ReplotInputs const& inputs)
@@ -232,12 +240,13 @@ inline void replot_input_memory(ReplotInputs& inputs, Arguments const& args)
 inline ReplotInputs load_replot_review(Arguments const& args)
 {
     ReplotInputs result; fs::path private_review;
+    auto const mode = args.plan_only && args.metadata_only ? FarmingStateLoad::metadata_only : FarmingStateLoad::recovery;
     auto file = read_replot_review_record(args.from_plan, args.max_ram, result.job, private_review);
     if (file.body.starts_with("ordinary-group-replot-revalidation-"))
     {
         result.revalidation = parse_replot_revalidation(file.body, args.max_ram);
         result.policy_digest = file.digest; result.digest = stream_state::digest(result.revalidation->origin_review);
-        result.review = parse_replot_review(result.revalidation->origin_review, args.max_ram);
+        result.review = parse_replot_review(result.revalidation->origin_review, args.max_ram, mode);
         auto const original = farm::parse_farm_inventory(result.review.inventory_json, replot_inventory_limits(args));
         result.inventory = farm::parse_farm_inventory(result.revalidation->inventory_json, replot_inventory_limits(args));
         validate_replot_reader_changes(original, result.inventory, replot_inventory_limits(args));
@@ -245,10 +254,11 @@ inline ReplotInputs load_replot_review(Arguments const& args)
     }
     else
     {
-        result.review = parse_replot_review(file.body, args.max_ram);
+        result.review = parse_replot_review(file.body, args.max_ram, mode);
         result.inventory = farm::parse_farm_inventory(result.review.inventory_json, replot_inventory_limits(args));
         result.digest = file.digest;
-        result.origin_review_body = std::move(file.body);
+        if (!result.job) result.origin_review_body = std::move(file.body);
+        else std::string{}.swap(file.body);
     }
     std::istringstream resources(result.revalidation ? result.revalidation->resources_json : result.review.resources_json);
     result.resources = farm::read_profile(resources, args.max_ram / 8);
@@ -309,12 +319,16 @@ inline void check_saved_replot_request(Arguments const& args, ReplotInputs const
     FarmingPathExclusions const exclusions(args.excluded_destinations);
     if (!exclusions.empty())
     {
+        auto conflict = [](char const* use, std::string const& path)
+        {
+            throw std::runtime_error(std::string("saved migration ") + use + " is excluded: " + path +
+                ". Check --exclude-destination and inspect the saved selection with status before resuming");
+        };
         for (auto const& directory : review.farm.directories)
-            require(!exclusions.excludes_directory(file_io::native_path(directory.directory)),
-                "a saved migration destination is excluded; resume its original selection or revalidate the job");
+            if (exclusions.excludes_directory(file_io::native_path(directory.directory)))
+                conflict("destination", directory.directory);
         for (auto const& path : review.scratch_directories)
-            require(!exclusions.excludes_directory(file_io::native_path(path)),
-                "saved migration scratch is excluded; resume its original selection or revalidate the job");
+            if (exclusions.excludes_directory(file_io::native_path(path))) conflict("scratch", path);
         std::map<size_t, FilePlacement> placements;
         for (auto index : review.sources)
         {
@@ -323,8 +337,8 @@ inline void check_saved_replot_request(Arguments const& args, ReplotInputs const
             auto const relative = file_io::native_path(plot.relative_path);
             auto [at, first] = placements.try_emplace(plot.root);
             if (first) at->second = file_placement(root);
-            require(!exclusions.contains(root / relative) && !exclusions.excludes_backing(at->second, relative),
-                "a saved migration source is excluded; resume its original selection or revalidate the job");
+            if (exclusions.contains(root / relative) || exclusions.excludes_backing(at->second, relative))
+                conflict("source", file_io::path_text(root / relative));
         }
     }
     if (args.replot_max_source_bytes || !args.replot_source_roots.empty() || !args.replot_exclude_roots.empty())

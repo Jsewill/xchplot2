@@ -28,7 +28,7 @@ final class Conditions {
     Network route;
     private boolean lan, metered, vpn, batterySaver;
     boolean pluggedIn;
-    int heat, cores;
+    int heat, cores = -1;
     private long reserved;
     long available;
 
@@ -70,7 +70,6 @@ final class Conditions {
         pluggedIn = status != null && status.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) > 0;
         batterySaver = power.isPowerSaveMode();
         heat = power.getCurrentThermalStatus();
-        cores = Worker.usableCpus();
         memory.getMemoryInfo(sample);
         // Reserve headroom for Android and the UI outside the worker's cap.
         reserved = Math.max(Math.min(1024 * MIB, sample.totalMem / 5), sample.threshold + 384 * MIB);
@@ -117,11 +116,13 @@ final class Conditions {
         if (Build.VERSION.SDK_INT >= 31 && !Build.UNKNOWN.equals(Build.SOC_MODEL)
                 && !Build.SOC_MODEL.isEmpty() && !Build.SOC_MODEL.equals(model))
             model += " · " + Build.SOC_MODEL;
-        String cpu = cores == 0 ? "Watch only" : cores + (cores == 1 ? " CPU available" : " CPUs available");
+        String cpu = cores < 0 ? "Checking CPU…" : cores == 0 ? "Watch only" :
+            cores + (cores == 1 ? " CPU available" : " CPUs available");
         return model + " · " + cpu + String.format(Locale.US, " · %.1f GiB RAM", sample.totalMem / (1024.0 * MIB));
     }
 
     String hold(int budget, boolean starting) {
+        if (cores < 0) return "Checking available CPUs. You can still watch the pool.";
         if (cores == 0) return "This CPU lacks the instructions needed to plot. You can still watch the pool.";
         if (metered) return "Choose an unmetered Wi-Fi network to lend CPU time.";
         if (!pluggedIn) return "Connect a charger to lend CPU time. If it’s connected, check the cable and power source.";

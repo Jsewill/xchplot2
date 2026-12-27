@@ -79,7 +79,10 @@ impl Earn {
 
 pub fn guided(ctx: &ContextHost, check: bool, selected: Option<Link>) -> Result<()> {
     let (mut options, engine) = guide::input(
-        "Device (cpu, gpu0 or another selection from xchplot2 devices)",
+        &format!(
+            "Device (cpu, gpu0 or another selection from {} devices)",
+            ctx.program
+        ),
         Some("cpu"),
         |device| {
             let options = Earn {
@@ -309,7 +312,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
             ctx.network.k()
         );
         println!("No offer was listed. Memory and scratch needs can change during plotting.");
-        println!("Estimate your costs with xchplot2 market estimate.");
+        println!("Estimate your costs with {} estimate.", ctx.command());
         return Ok(());
     }
     let price = price.context("Choose a --price per member")?;
@@ -353,6 +356,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
     };
     let terms = Offer {
         network: ctx.network,
+        plot_format: PLOT_FORMAT.into(),
         pool: board.map(Link::pool_id).transpose()?.flatten(),
         provider: key.public_key(),
         endpoint: Endpoint {
@@ -372,7 +376,8 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
     let mut active = None;
     for id in store.ids()? {
         let record = Record::load(&store, id)?;
-        if !record.available(now()) && !record.awaiting_close {
+        let available = record.available(now());
+        if !available && !record.awaiting_close {
             continue;
         }
         if record.deposit.is_some() && record.awaiting_close != continuous {
@@ -388,6 +393,12 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
         }
         let order = record.order();
         let old = order.offer();
+        // A completed order can still be waiting for its final payout.
+        // Closing it does not require the original plotter.
+        if available {
+            old.check_format()
+                .with_context(|| format!("Open order {}", short(id)))?;
+        }
         let remaining =
             (order.units() - record.completed.len()) as u64 * u64::from(order.members());
         ensure!(old.asset==asset && old.payout==payout && old.price==price && old.strength==strength &&
@@ -406,6 +417,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
         active = Some(record);
     }
     let mut provider = Provider {
+        ctx,
         store: &store,
         chain: Chain::Local(&node),
         engine: &engine,
@@ -415,6 +427,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
         product: None,
         served: 0,
         continuous,
+        auto_settle: continuous || auto_settle,
     };
     println!(
         "Earn · {:?} · {} per member · member limit  {}",
@@ -430,7 +443,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
         );
     }
     println!(
-        "Work      k{} · strength {strength} · {} · maximum members per file  {group_members}",
+        "Work      k{} · strength {strength} · {} · maximum members per file  {group_members} · {PLOT_FORMAT}",
         ctx.network.k(),
         resources.devices
     );
@@ -474,7 +487,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
         {
             let id = short(record.id()?);
             if record.awaiting_close {
-                if !billing::confirm_prepaid(&node, &store, record, next_check.is_none())
+                if !billing::confirm_prepaid(ctx, &node, &store, record, next_check.is_none())
                     .with_context(|| {
                         format!(
                             "Provider paused. Review {} status {id} --chain before restarting.",
@@ -488,6 +501,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
                 next_check = None;
             } else if auto_settle && (record.deposit.is_some() || !record.completed.is_empty()) {
                 if let Err(error) = billing::process(
+                    ctx,
                     &node,
                     &store,
                     record,
@@ -495,14 +509,17 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
                     billing::Purpose::Payout,
                     billing::Selection::default(),
                 ) {
-                    eprintln!("Settlement needs attention. {error:#} Review with xchplot2 market settle {id}");
+                    eprintln!(
+                        "Settlement needs attention. {error:#} Review with {} settle {id}",
+                        ctx.command()
+                    );
                 }
             }
             // Never move automatically to a new buyer after a delivery
             // that went unacknowledged. Otherwise repeated cancellations
             // could keep a capped provider producing unpaid work forever.
             if record.pending.is_some() {
-                eprintln!("Order {id} closed with one {} unacknowledged. No more work will start. Review xchplot2 market status {id} --chain before offering again.",record.order().unit());
+                eprintln!("Order {id} closed with one {} unacknowledged. No more work will start. Review {} status {id} --chain before offering again.", record.order().unit(), ctx.command());
                 break;
             }
             provider.active = None;
@@ -626,6 +643,11 @@ pub fn cancel(ctx: &ContextHost, prefix: &str) -> Result<()> {
         record.cancelled = true;
         record.save(&store)?;
     }
-    println!("Provider stopped order {}. Review the payout and any refund with xchplot2 market settle {}.",short(id),short(id));
+    println!(
+        "Provider stopped order {}. Review the payout and any refund with {} settle {}.",
+        short(id),
+        ctx.command(),
+        short(id)
+    );
     Ok(())
 }

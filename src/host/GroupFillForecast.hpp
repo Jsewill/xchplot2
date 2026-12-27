@@ -18,6 +18,20 @@
 
 namespace group_grow
 {
+inline std::string local_display_time(std::time_t when, char const* format = "%Y-%m-%d %H:%M:%S")
+{
+    std::tm local{};
+#ifdef _WIN32
+    if (localtime_s(&local, &when)) return {};
+#else
+    if (!localtime_r(&when, &local)) return {};
+#endif
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::put_time(&local, format);
+    return out.str();
+}
+
 // Counts refer to new durable members in the remaining job. For an open
 // fill, the layout count is conditional on compressed sizes and admission.
 struct FillMemberTarget
@@ -515,16 +529,7 @@ struct FillCompletionForecast
         if (paced || !seconds || !std::isfinite(*seconds) || *seconds <= 0 || *seconds > 1e9 || members.waiting) return {};
         using Clock = std::chrono::system_clock;
         auto const when = Clock::to_time_t(Clock::now() + std::chrono::seconds(int64_t(std::ceil(*seconds))));
-        std::tm local{};
-#ifdef _WIN32
-        if (localtime_s(&local, &when)) return {};
-#else
-        if (!localtime_r(&when, &local)) return {};
-#endif
-        std::ostringstream out;
-        out.imbue(std::locale::classic());
-        out << std::put_time(&local, "%Y-%m-%d %H:%M");
-        return out.str();
+        return local_display_time(when, "%Y-%m-%d %H:%M");
     }
     static constexpr std::array<std::string_view, 5> policies{"auto", "incremental", "external", "merged", "staged"};
     static constexpr std::array<std::string_view, 2> output_names{"packed members", "encoded groups"};
@@ -614,10 +619,11 @@ struct FillCompletionForecast
         if (value && std::isfinite(*value)) out << *value;
         else out << "null";
     }
+    bool complete() const { return std::string_view(source) == "complete"; }
     std::string evidence_description() const
     {
         std::string_view const evidence(source);
-        if (evidence == "complete") return "All work in this fill has finished.";
+        if (complete()) return "The target or available space limits this fill.";
         if (evidence == "live-schedule") return "Based on the current generation and storage schedule.";
         if (evidence == "live-publications") return "Based on members published during this fill.";
         if (evidence == "awaiting-publication") return "The point estimate has elapsed and the fill is still running.";
@@ -650,6 +656,9 @@ struct FillCompletionForecast
     { return observation(std::string(output_names[index]) + " with incremental construction", worker_outputs[index]); }
     std::string description() const
     {
+        if (members.waiting && !members.expected)
+            return "Completion unconfirmed. Waiting for a destination or policy change";
+        if (complete()) return "No additional members are needed under the current limits";
         std::ostringstream out;
         out << members.expected << " remaining member" << (members.expected == 1 ? "" : "s")
             << (members.open ? " at forecast sizes" : "");
@@ -693,6 +702,7 @@ struct FillCompletionForecast
         else out << "null";
         out << ",\"open_capacity\":" << (members.open ? "true" : "false")
             << ",\"waiting\":" << (members.waiting ? "true" : "false")
+            << ",\"paced\":" << (paced ? "true" : "false")
             << ",\"source\":\"" << source << "\",\"limiting_resource\":\"" << limiting_resource
             << "\",\"unmeasured_costs\":\"" << unmeasured_costs
             << "\",\"pool_capacity_unconfirmed\":" << (conditional_pool ? "true" : "false") << ",\"seconds\":";

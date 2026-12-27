@@ -15,6 +15,7 @@
 // xchplot2/main.cpp) can include it without dragging in nvcc.
 
 #pragma once
+#include "host/PlotParameters.hpp"
 
 #include "gpu/AsyncErrorLog.hpp"
 #include "host/ResidentSizing.hpp"
@@ -53,7 +54,7 @@ GpuMatchPlan gpu_match_plan(int k, int strength, uint64_t capacity, std::string_
 
 struct GpuPipelineConfig {
     std::array<uint8_t, 32> plot_id{};
-    int k = 28;
+    int k = plot_format::farming_k;
     int strength = 2;
     bool testnet = false;
     bool profile = false;   // print per-phase cudaEvent timing breakdown to stderr

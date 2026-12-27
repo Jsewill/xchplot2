@@ -37,7 +37,7 @@ T1MatchParams make_t1_params(int k, int strength)
     T1MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
-    p.num_section_bits      = (k < 28) ? 2 : (k - 26);
+    p.num_section_bits      = plot_format::section_bits;
     p.num_match_key_bits    = 2; // table_id == 1
     p.num_match_target_bits = k - p.num_section_bits - p.num_match_key_bits;
     return p;

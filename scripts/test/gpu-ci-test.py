@@ -568,7 +568,21 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
     assert result.returncode != 0 and summary["status"] == "failed" and summary["stage"] == "setup"
     assert summary["failure"] == dict(type="ValueError", message="--scratch must be an existing directory on real disk")
     assert summary["started_at"] and summary["finished_at"] and not (setup_logs / "inventory.log").exists()
-    cases = (("inventory", "inventory", "CalledProcessError", 7),
+    # The fake plotter writes its JSON arguments instead of plot data.
+    # Pin these synthetic results too, and exercise real rejection once.
+    driver = Path(__file__).resolve().with_name("gpu-ci.py")
+    fake_driver = root / "fixture-ci.py"
+    fake_driver.write_text(f"""
+import hashlib, json, runpy, sys
+sys.path.insert(0, {str(driver.parent)!r})
+import release
+for k in release.PLOT_BASELINES:
+    args = [str(k), 'ab' * 32, '2', '0', '0', '00' * 112]
+    release.PLOT_BASELINES[k] = hashlib.sha256(json.dumps(args).encode()).hexdigest()
+runpy.run_path({str(driver)!r}, run_name="__main__")
+""")
+    cases = (("reference-drift", "cpu-reference-hash", "RuntimeError", None),
+             ("inventory", "inventory", "CalledProcessError", 7),
              ("invalid", "inventory-validation", "ValueError", None),
              ("capacity", "capacity-validation", "ValueError", None),
              ("boundary-runtime", "tiny", "CalledProcessError", 19),
@@ -624,7 +638,7 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
                  or failure.startswith("group-") else "quick")
         physical_args = ["--physical-vram-mib", "8192"] if suite == "physical" else []
         host_args = ["--max-host-ram-gib", "1"] if failure == "group-low-budget" else []
-        result = subprocess.run([sys.executable, str(Path(__file__).with_name("gpu-ci.py")), str(build),
+        result = subprocess.run([sys.executable, str(driver if failure == "reference-drift" else fake_driver), str(build),
                                  "--backend", backend, "--suite", suite,
                                  "--binary", str(binary), "--logs", str(logs), "--scratch", str(root), *physical_args, *host_args],
             env=dict(os.environ, PATH=str(commands) + os.pathsep + os.environ["PATH"],
@@ -642,7 +656,9 @@ sys.exit(1 if os.environ["CI_FAIL"] == "ctest" else 0)
             assert "could not be verified" in summary["memory_measurement"]
         assert summary["started_at"] and summary["finished_at"]
         assert (result.returncode != 0) == bool(error_type)
-        if failure == "test":
+        if failure == "reference-drift":
+            assert "pinned PoS2 1.0" in summary["failure"]["message"]
+        if failure in ("test", "reference-drift"):
             assert "Waiting for exclusive GPU test access" not in result.stdout
             assert not (logs / "inventory.log").exists()
         elif backend == "cuda":

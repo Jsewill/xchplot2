@@ -9,7 +9,6 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 
 /// Pass the full inventory to the same target policy as standalone CMake.
 fn cuda_capabilities() -> String {
@@ -83,54 +82,24 @@ fn nvcc_runs(nvcc: &Path) -> bool {
 /// see nvcc, and a PATH-only probe concludes "no CUDA Toolkit" on a box that
 /// demonstrably has one — failing the build with an error telling the user
 /// to install what they just installed.
-fn find_nvcc() -> Option<&'static Path> {
-    static NVCC: OnceLock<Option<PathBuf>> = OnceLock::new();
-    NVCC.get_or_init(|| {
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        for var in ["CUDAToolkit_ROOT", "CUDA_PATH", "CUDA_HOME"] {
-            if let Ok(root) = env::var(var) {
-                if !root.is_empty() {
-                    candidates.push(PathBuf::from(root).join("bin").join("nvcc"));
-                }
-            }
-        }
-        if let Ok(path) = env::var("PATH") {
-            candidates.extend(env::split_paths(&path).map(|dir| dir.join("nvcc")));
-        }
-        candidates.extend(cuda_prefixes().iter().map(|p| p.join("bin").join("nvcc")));
-        candidates.into_iter().find(|c| nvcc_runs(c))
-    })
-    .as_deref()
-}
-
-/// Whether a usable nvcc exists anywhere find_nvcc() looks. Also the
-/// fall-back signal for XCHPLOT2_BUILD_CUDA when no GPU is enumerable
-/// (headless CI / container builds).
-fn detect_nvcc() -> bool {
-    find_nvcc().is_some()
-}
-
-/// Parse nvcc's major version from `nvcc --version` output.
-/// The release line looks like:
-///   "Cuda compilation tools, release 13.0, V13.0.48"
-/// Returns None if no nvcc is reachable or the line can't be parsed —
-/// callers treat that as "skip the version-vs-arch compat check"
-/// rather than blocking the build.
-fn detect_nvcc_major() -> Option<u32> {
-    let out = Command::new(find_nvcc()?).arg("--version").output().ok()?;
-    if !out.status.success() { return None; }
-    let s = std::str::from_utf8(&out.stdout).ok()?;
-    for line in s.lines() {
-        let mut iter = line.split_whitespace();
-        while let Some(w) = iter.next() {
-            if w == "release" {
-                let next = iter.next()?;                         // "13.0,"
-                let major = next.trim_end_matches(',').split('.').next()?;
-                return major.parse().ok();
+fn find_nvcc() -> Option<PathBuf> {
+    // CMake parses an explicit compiler command and any required arguments.
+    if env::var_os("CUDACXX").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["CUDAToolkit_ROOT", "CUDA_PATH", "CUDA_HOME"] {
+        if let Ok(root) = env::var(var) {
+            if !root.is_empty() {
+                candidates.push(PathBuf::from(root).join("bin").join("nvcc"));
             }
         }
     }
-    None
+    if let Ok(path) = env::var("PATH") {
+        candidates.extend(env::split_paths(&path).map(|dir| dir.join("nvcc")));
+    }
+    candidates.extend(cuda_prefixes().iter().map(|p| p.join("bin").join("nvcc")));
+    candidates.into_iter().find(|c| nvcc_runs(c))
 }
 
 /// Probe /sys/class/drm for a display-class PCI device with Intel's
@@ -269,7 +238,7 @@ fn detect_container_engine() -> Option<&'static str> {
 /// read the Build section of README.md (and don't expect to need to),
 /// so a friendly preflight is much better than letting CMake or
 /// AdaptiveCpp fail with cryptic errors deep into a build.
-fn preflight(build_cuda_on: bool) -> Vec<String> {
+fn preflight(build_cuda_on: bool, have_nvcc: bool) -> Vec<String> {
     let mut missing: Vec<String> = vec![];
     if !command_runs("cmake") {
         missing.push("cmake (3.24+) — apt install cmake / dnf install cmake / pacman -S cmake".into());
@@ -277,7 +246,9 @@ fn preflight(build_cuda_on: bool) -> Vec<String> {
     if !command_runs("c++") && !command_runs("g++") && !command_runs("clang++") {
         missing.push("C++20 compiler (g++ ≥ 13 or clang++ ≥ 18) — apt install build-essential, dnf install gcc-c++, or pacman -S base-devel".into());
     }
-    if build_cuda_on && !detect_nvcc() {
+    if build_cuda_on && !have_nvcc && env::var_os("CUDACXX").is_some_and(|v| !v.is_empty()) {
+        missing.push("CUDACXX cannot run nvcc --version. Check the compiler path and its arguments, or unset CUDACXX for automatic detection.".into());
+    } else if build_cuda_on && !have_nvcc {
         missing.push(
             "nvcc (CUDA Toolkit 12+) — XCHPLOT2_BUILD_CUDA=ON requested, but no runnable \
              nvcc on $PATH, under $CUDA_PATH / $CUDA_HOME, or in /opt/cuda or /usr/local/cuda*.\n    \
@@ -299,8 +270,6 @@ fn main() {
     } else {
         package_dir.as_path()
     };
-    let install_args = if native { " --gpu nvidia --no-acpp" } else { "" };
-    let container_args = if native { " --backend cuda" } else { "" };
     let out_dir      = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cmake_build  = out_dir.join("cmake-build");
     std::fs::create_dir_all(&cmake_build).expect("create cmake-build dir");
@@ -311,21 +280,139 @@ fn main() {
         .or_else(|| env::var("CUDAARCHS").ok().filter(|v| !v.is_empty()));
     let amd_gpu = !native && amd_gpu_present();
     let intel_gpu = !native && detect_intel_gpu();
+    let nvidia_gpu = nvidia_gpu_present();
     let capabilities = cuda_capabilities();
+    let reported_capability = capabilities.lines().any(|line| line.trim().parse::<f64>().is_ok());
+    // Keep a headless build and its recovery instructions on the same
+    // target, even when CMake is the missing prerequisite.
+    let headless_native = (native && cuda_arch.is_none() && !reported_capability).then(|| {
+        if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") { "87" } else { "89" }
+    });
+    // An explicit request still needs the toolkit on a host without an
+    // NVIDIA GPU, even when CMake is missing and cannot run target selection.
+    let enabled = |value: &str| matches!(value.to_ascii_uppercase().as_str(), "ON" | "TRUE" | "YES" | "Y" | "1");
+    let cuda_requested = native || match env::var("XCHPLOT2_BUILD_CUDA") {
+        Ok(value) if !value.is_empty() => enabled(&value),
+        _ => cuda_arch.as_deref().is_some_and(|arch| arch != "native"),
+    };
+    let level_zero = !native && env::var("WITH_LEVEL_ZERO_BACKEND").is_ok_and(|value| enabled(&value));
+    // A visible GPU need not be a build target, e.g. a CPU-only desktop install.
+    let requested_targets = env::var("ACPP_TARGETS").unwrap_or_default();
+    let omp_only = requested_targets == "omp" && !level_zero;
+    // The ROCm container accepts a single gfx ISA, or generic for a mixed build.
+    let mut hip_targets = requested_targets.split(';').filter_map(|t| t.strip_prefix("hip:"));
+    let hip_target = hip_targets.next().map(|target| {
+        if hip_targets.next().is_none() && target.strip_prefix("gfx")
+            .is_some_and(|isa| !isa.is_empty() && isa.bytes().all(|b| b.is_ascii_hexdigit())) {
+            target
+        } else {
+            "generic"
+        }
+    });
     let selection = cmake_build.join("target-selection.txt");
+
+    // Git installs can start outside the checkout. Quote the absolute paths
+    // for the shell and point Compose at the same source as the build script.
+    let root = manifest_dir.display().to_string().replace('\'', "'\\''");
+    let host_install = |build_cuda_on: bool, nvidia_gpu: bool| {
+        let args = if native {
+            " --gpu nvidia --no-acpp"
+        } else if build_cuda_on && level_zero {
+            " --gpu nvidia --level-zero on"
+        } else if build_cuda_on && !nvidia_gpu {
+            " --gpu nvidia"
+        } else if !build_cuda_on && hip_target.is_some() {
+            if level_zero { " --gpu amd --level-zero on" } else { " --gpu amd" }
+        } else if level_zero {
+            " --gpu intel"
+        } else if (build_cuda_on || !omp_only) && (nvidia_gpu || amd_gpu || intel_gpu) {
+            "" // Keep automatic detection for mixed-vendor hosts.
+        } else {
+            // The installer needs a GPU vendor. CPU builds use no GPU toolkit.
+            return format!("See Manual dependencies in '{root}/INSTALL.md'.");
+        };
+        format!("Install the build dependencies on the host:\n      '{root}/scripts/install-deps.sh'{args}\n\
+            If install-deps.sh just ran, check its last lines for the failed package.")
+    };
+
+    // Missing CMake prevents target selection. Use the same recovery steps
+    // for that case and for dependencies checked after selection.
+    let check_prerequisites = |build_cuda_on: bool, nvidia_gpu: bool, have_nvcc: bool| {
+        let missing = preflight(build_cuda_on, have_nvcc);
+        if missing.is_empty() { return; }
+        let host_install = host_install(build_cuda_on, nvidia_gpu);
+        let bullets = missing.join("\n  - ");
+        // Pair build-container.sh's vendor with its service in compose.yaml.
+        let (gpu, service) = if native {
+            ("nvidia", "native-cuda")
+        } else if !build_cuda_on && omp_only {
+            ("cpu", "cpu")
+        } else if !build_cuda_on && hip_target.is_some() {
+            ("amd", "rocm")
+        } else if !build_cuda_on && level_zero {
+            ("intel", "intel")
+        } else if nvidia_gpu || build_cuda_on {
+            ("nvidia", "cuda")
+        } else if amd_gpu {
+            ("amd", "rocm")
+        } else if intel_gpu {
+            ("intel", "intel")
+        } else {
+            ("cpu", "cpu")
+        };
+        let vendor_note = if !build_cuda_on && matches!(gpu, "amd" | "intel") {
+            "AMD and Intel builds do not require nvidia-smi or nvcc.\n\n"
+        } else {
+            ""
+        };
+        let mut container_args = String::from(if native { " --backend cuda" } else { "" });
+        // Compose selects the toolkit from a numeric list. Keep each GPU
+        // generation even when CMake requested only SASS or PTX for it.
+        if gpu == "nvidia" {
+            if let Some(list) = cuda_arch.as_deref().or(headless_native) {
+                let arches: Vec<_> = list.split(';').map(|arch| {
+                    let arch = arch.strip_prefix("sm_").or_else(|| arch.strip_prefix("compute_")).unwrap_or(arch);
+                    arch.strip_suffix("-real").or_else(|| arch.strip_suffix("-virtual")).unwrap_or(arch)
+                }).collect();
+                if arches.iter().all(|arch| !arch.is_empty() && !arch.starts_with('0')
+                                     && arch.bytes().all(|b| b.is_ascii_digit())) {
+                    container_args.push_str(&format!(" --cuda-arch '{}'", arches.join(";")));
+                }
+            }
+        } else if let Some(target) = hip_target {
+            container_args.push_str(&format!(" --amd-target {target}"));
+        }
+        let (engine, setup) = match detect_container_engine() {
+            Some(engine) => (engine, ""),
+            None => ("podman", "Install Podman with Compose first. For Docker Compose, \
+                replace podman with docker in both commands.\n      "),
+        };
+        // GPU services need device access. A headless builder
+        // can check the installed command directly in the image.
+        let check = if (gpu == "nvidia" && !reported_capability) || (gpu == "intel" && !intel_gpu)
+            || (gpu == "amd" && !amd_gpu) {
+            format!("{engine} run --rm xchplot2:{service} --version")
+        } else {
+            format!("{engine} compose -f '{root}/compose.yaml' run --rm {service} devices -v")
+        };
+        panic!("\nxchplot2: build prerequisites missing:\n  - {bullets}\n\n\
+            {vendor_note}{host_install}\n\n\
+            Or build and check the container image\n      \
+            {setup}'{root}/scripts/build-container.sh' --engine {engine} --gpu {gpu}{container_args}\n      \
+            {check}\n");
+    };
+    let cuda_command = env::var_os("CUDACXX").filter(|v| !v.is_empty());
+    let fallback = find_nvcc();
     if !command_runs("cmake") {
-        let missing = preflight(native).join("\n  - ");
-        panic!("xchplot2: build prerequisites missing:\n  - {missing}\nInstall with {}{install_args} or build with {}{container_args}",
-            manifest_dir.join("scripts/install-deps.sh").display(),
-            manifest_dir.join("scripts/build-container.sh").display());
+        check_prerequisites(cuda_requested, nvidia_gpu || reported_capability,
+                            cuda_command.is_some() || fallback.is_some());
     }
     let mut select = Command::new("cmake");
-    select.arg(format!("-DX2_HAVE_NVIDIA={}", nvidia_gpu_present()))
+    select.arg(format!("-DX2_HAVE_NVIDIA={nvidia_gpu}"))
         .arg(format!("-DX2_CUDA_CAPABILITIES={capabilities}"))
-        .arg(format!("-DX2_NVCC_MAJOR={}", detect_nvcc_major().unwrap_or(0)))
+        .arg(format!("-DX2_CARGO_NVCC={}", fallback.as_deref().unwrap_or(Path::new("")).display()))
         .arg(format!("-DX2_HAVE_AMD={amd_gpu}"))
         .arg(format!("-DX2_HAVE_INTEL={intel_gpu}"))
-        .arg(format!("-DX2_HAVE_NVCC={}", detect_nvcc()))
         .arg(format!("-DX2_AMD_GFX={}", if native { String::new() } else { detect_amd_gfx().unwrap_or_default() }))
         .arg(format!("-DX2_SELECTION_OUTPUT={}", selection.display()));
     if let Some(arch) = &cuda_arch {
@@ -349,14 +436,15 @@ fn main() {
     let build_cuda = values.next().expect("CUDA build selection").to_string();
     let nvidia_gpu = matches!(values.next(), Some("ON" | "true"));
     let detected_arch = values.next().filter(|value| !value.is_empty());
-    let mut cuda_arch = cuda_arch.as_deref().or(detected_arch);
+    let command_id = values.next().expect("CUDA compiler selection");
+    let nvcc = values.next().filter(|value| !value.is_empty()).map(Path::new);
+    let cuda_arch = cuda_arch.as_deref().or(detected_arch).or(headless_native);
     if native {
         println!("cargo:warning=xchplot2: native CUDA");
         if cuda_arch.is_none() {
-            if capabilities.lines().any(|line| line.trim().parse::<f64>().is_ok()) {
-                panic!("No detected NVIDIA GPU is supported by this toolkit. Use a compatible CUDA version or set CUDA_ARCHITECTURES for a cross-build.");
-            }
-            cuda_arch = Some(if cfg!(target_arch = "aarch64") { "87" } else { "89" });
+            panic!("No detected NVIDIA GPU is supported by this toolkit. Use a compatible CUDA version or set CUDA_ARCHITECTURES for a cross-build.");
+        }
+        if headless_native.is_some() && detected_arch.is_none() {
             println!("cargo:warning=No NVIDIA GPU detected. Set CUDA_ARCHITECTURES to override the fallback target.");
         }
     } else {
@@ -369,82 +457,7 @@ fn main() {
         }
     }
 
-    // (prose label, matching service in compose.yaml). None = nothing
-    // enumerable — headless CI, or a container without /sys/class/drm.
-    let vendor: Option<(&str, &str)> = if native {
-        Some(("NVIDIA", "native-cuda"))
-    } else if nvidia_gpu {
-        Some(("NVIDIA", "cuda"))
-    } else if amd_gpu {
-        Some(("AMD", "rocm"))
-    } else if intel_gpu {
-        Some(("Intel", "intel"))
-    } else {
-        None
-    };
-
-    // Preflight critical system deps BEFORE configuring dependencies. Cargo
-    // install users land here without reading README.md's Build
-    // section; without preflight, missing deps surface as cryptic
-    // CMake / AdaptiveCpp errors deep in the configure / build.
-    let missing = preflight(build_cuda == "ON");
-    if !missing.is_empty() {
-        let bullets = missing.iter()
-            .map(|m| format!("  - {m}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        // Absolute paths, not `./scripts/...`. The audience for this panic
-        // is `cargo install --git` users, whose shell is in some unrelated
-        // cwd while the sources sit under
-        // ~/.cargo/git/checkouts/xchplot2-<hash>/<rev>/ — a relative path
-        // is not runnable for exactly the people it's addressed to.
-        let scripts         = manifest_dir.join("scripts");
-        let install_deps    = scripts.join("install-deps.sh");
-        let build_container = scripts.join("build-container.sh");
-        let install_deps    = install_deps.display();
-        let build_container = format!("{}{container_args}", build_container.display());
-        let host_install = format!("- Install the build dependencies on the host:\n      {install_deps}{install_args}");
-
-        // Show which host dependencies the chosen non-NVIDIA backend uses.
-        let vendor_note = match vendor {
-            Some((label, _)) if label != "NVIDIA" => format!(
-                "None of the above is NVIDIA-specific. This build already selected the \
-                 {label}\npath (XCHPLOT2_BUILD_CUDA=OFF), so neither nvidia-smi nor nvcc is \
-                 needed —\nthey are host toolchain packages, missing on any fresh machine.\n\n"
-            ),
-            _ => String::new(),
-        };
-
-        // Lead the container example with the service matching the GPU we
-        // found, so it's copy-pasteable rather than aspirational.
-        let service = vendor.map(|(_, svc)| svc).unwrap_or("cpu");
-
-        // Surface the container path proactively when we can already
-        // see podman/docker — for many users that's the smoothest fix
-        // because the toolchain stays bundled in the image.
-        let next_steps = match detect_container_engine() {
-            Some(engine) => format!(
-                "Two ways forward, pick whichever fits:\n\n  \
-                   {host_install}\n\n  \
-                   - Or, since you have {engine} installed, build inside a container —\n    \
-                     toolchain stays in the image, no host changes needed:\n      \
-                       {build_container}\n      \
-                       {engine} compose run --rm {service} plot ...\n\n\
-                 If install-deps.sh just ran and you're still seeing this, check\n\
-                 its tail output — it names the failed package before exiting."
-            ),
-            None => format!(
-                "Two ways forward, pick whichever fits:\n\n  \
-                   {host_install}\n\n  \
-                   - Or build inside a container (no host toolchain needed beyond\n    \
-                     podman or docker — install whichever you prefer first):\n      \
-                       {build_container}\n\n\
-                 If install-deps.sh just ran and you're still seeing this, check\n\
-                 its tail output — it names the failed package before exiting."
-            ),
-        };
-        panic!("\nxchplot2: build prerequisites missing:\n{bullets}\n\n{vendor_note}{next_steps}\n");
-    }
+    check_prerequisites(build_cuda == "ON", nvidia_gpu, nvcc.is_some());
 
     // CMake performs nvcc floor/ceiling compatibility checks for both builds.
 
@@ -470,14 +483,20 @@ fn main() {
                 || line.strip_prefix("CMAKE_CACHEFILE_DIR:INTERNAL=")
                     .is_some_and(|build| Path::new(build) != cmake_build)
         });
-        if moved {
+        // CUDACXX and CUDAHOSTCXX only initialize a new CMake cache.
+        let changed_compiler = cache.lines().any(|line| line.starts_with("CMAKE_CUDA_COMPILER:"))
+            && !cache.lines().any(|line| line.strip_prefix("XCHPLOT2_CUDA_COMMAND:INTERNAL=") == Some(command_id));
+        if moved || changed_compiler {
             configure.arg("--fresh");
         }
     }
     if native {
         configure.arg("-DXCHPLOT2_BACKEND=cuda");
     } else {
+        // Cargo reuses this build directory when the user changes prefixes.
+        // A cached find_package result would bypass the new search paths.
         configure.arg("-DXCHPLOT2_BACKEND=sycl")
+            .arg("-UAdaptiveCpp_DIR")
             .arg(format!("-DACPP_TARGETS={acpp_targets}"))
             .arg(format!("-DXCHPLOT2_BUILD_CUDA={build_cuda}"));
         if let Ok(value) = env::var("WITH_LEVEL_ZERO_BACKEND") {
@@ -499,8 +518,8 @@ fn main() {
     // still fails configure with "Failed to find nvcc. Please set the
     // CUDAToolkit_ROOT variable." Passing it explicitly also removes any skew
     // between the nvcc we checked and the one CMake would have picked.
-    if build_cuda == "ON" {
-        if let Some(nvcc) = find_nvcc() {
+    if build_cuda == "ON" && cuda_command.is_none() {
+        if let Some(nvcc) = nvcc {
             configure.arg(format!("-DCMAKE_CUDA_COMPILER={}", nvcc.display()));
             if let Some(root) = nvcc.parent().and_then(|bin| bin.parent()) {
                 configure.arg(format!("-DCUDAToolkit_ROOT={}", root.display()));
@@ -512,7 +531,7 @@ fn main() {
         .status()
         .expect("failed to invoke cmake — is it installed?");
     if !status.success() {
-        panic!("cmake configure failed. For build dependencies, run {}{install_args}", manifest_dir.join("scripts/install-deps.sh").display());
+        panic!("cmake configure failed. {}", host_install(build_cuda == "ON", nvidia_gpu));
     }
 
     // ---- build only the static libs we need; skip the cmake-built
@@ -591,13 +610,9 @@ fn main() {
         // finds wins. If the user has multiple toolkits installed and
         // /usr/local/cuda symlinks to a stale CUDA 11.x leftover, we'd
         // statically link the wrong runtime and fail on the v2 ABI.
-        // The reliable source of truth is the nvcc that CMake actually
-        // invoked — its sibling lib dirs always hold a matching
-        // libcudart_static.a. Canonicalize `which nvcc` to resolve
-        // the `/usr/local/cuda` symlink chain and put that toolkit's
-        // lib dirs first on the search list. See cuda-only branch
-        // commit history for the user-bug-report context.
-        let nvcc_toolkit_root = nvcc_canonical_toolkit_root();
+        // Resolve the selected compiler's symlinks before searching
+        // any fallback toolkit, including on ARM hosts.
+        let nvcc_toolkit_root = nvcc.and_then(nvcc_canonical_toolkit_root);
         let cuda_root = env::var("CUDA_PATH")
             .or_else(|_| env::var("CUDA_HOME"))
             .ok()
@@ -608,25 +623,18 @@ fn main() {
                 }
                 "/opt/cuda".to_string()
             });
-        // nvcc's own toolkit dirs FIRST (when distinct from cuda_root),
-        // so the linker resolves libcudart_static.a from there ahead
-        // of any stale lookalikes under /usr/local/cuda or /opt/cuda.
-        if let Some(ref root) = nvcc_toolkit_root {
-            if root != &cuda_root {
-                println!("cargo:rustc-link-search=native={root}/targets/x86_64-linux/lib");
-                println!("cargo:rustc-link-search=native={root}/lib64");
-                println!("cargo:rustc-link-search=native={root}/lib");
+        // Search the per-target layouts used by NVIDIA's packages,
+        // including Jetson (aarch64-linux) and SBSA servers.
+        let search_toolkit = |root: &str| {
+            for dir in ["lib64", "lib", "targets/x86_64-linux/lib",
+                        "targets/aarch64-linux/lib", "targets/sbsa-linux/lib"] {
+                println!("cargo:rustc-link-search=native={root}/{dir}");
             }
+        };
+        if let Some(ref root) = nvcc_toolkit_root {
+            if root != &cuda_root { search_toolkit(root); }
         }
-        println!("cargo:rustc-link-search=native={cuda_root}/lib64");
-        println!("cargo:rustc-link-search=native={cuda_root}/lib");
-        // Per-host-triple library layout used by recent NVIDIA toolkits
-        // (apt repo cuda-toolkit-12-5+ reorganised x86_64 too, not just
-        // ARM). Also covers Jetson JetPack/L4T (aarch64-linux) and
-        // GH200/SBSA servers. Harmless when the dir doesn't exist.
-        println!("cargo:rustc-link-search=native={cuda_root}/targets/x86_64-linux/lib");
-        println!("cargo:rustc-link-search=native={cuda_root}/targets/aarch64-linux/lib");
-        println!("cargo:rustc-link-search=native={cuda_root}/targets/sbsa-linux/lib");
+        search_toolkit(&cuda_root);
         // Distro-packaged CUDA fallbacks. Debian/Ubuntu's
         // `apt install nvidia-cuda-toolkit` ships libcudart_static.a /
         // libcudadevrt.a at the multi-arch path /usr/lib/x86_64-linux-gnu,
@@ -725,6 +733,9 @@ fn main() {
         "CUDA_ARCHITECTURES",
         "CUDAARCHS",
         "CUDAToolkit_ROOT",
+        "CUDACXX",
+        "CUDAHOSTCXX",
+        "NVCC_CCBIN",
         "PATH",
         "CUDA_PATH",
         "CUDA_HOME",
@@ -737,16 +748,20 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
+    if !native {
+        println!("cargo:rerun-if-env-changed=CMAKE_PREFIX_PATH");
+        println!("cargo:rerun-if-env-changed=AdaptiveCpp_DIR");
+    }
 }
 
-/// The canonical (symlink-resolved) toolkit root of the nvcc find_nvcc()
-/// resolved — i.e. the parent of its bin/ dir. That root's lib subdirs hold
+/// The symlink-resolved toolkit root of the compiler selected by CMake.
+/// The directories under this root hold
 /// the libcudart_static.a matching what nvcc compiled the .o against.
 ///
 /// Returns None if no nvcc is reachable — caller falls back to the
 /// legacy /opt/cuda / /usr/local/cuda probe.
-fn nvcc_canonical_toolkit_root() -> Option<String> {
-    let real = std::fs::canonicalize(find_nvcc()?).ok()?;
+fn nvcc_canonical_toolkit_root(nvcc: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(nvcc).ok()?;
     let toolkit = real.parent().and_then(|bin| bin.parent())?;
     toolkit.to_str().map(String::from)
 }

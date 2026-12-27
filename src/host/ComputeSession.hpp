@@ -59,6 +59,13 @@ private:
 bool pinned_compute_broker(GroupOptions const&);
 bool include_fill_pool(GroupOptions const&);
 bool optional_fill_pool(GroupOptions const&);
+struct PlottingSelectionStamp
+{
+    std::filesystem::file_time_type directory;
+    std::optional<std::filesystem::file_time_type> profile;
+    bool operator==(PlottingSelectionStamp const&) const = default;
+};
+std::optional<PlottingSelectionStamp> plotting_selection_stamp(std::filesystem::path const& directory);
 // A fill can retain its own selected primary broker between construction attempts.
 std::string selected_fill_broker_pool(GroupOptions const&);
 bool open_fill_pool(GroupOptions const&, std::filesystem::path const&);

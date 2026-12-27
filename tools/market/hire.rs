@@ -142,6 +142,7 @@ fn collect(mut sources: Vec<Link>, ctx: &ContextHost) -> Result<Vec<Listing>> {
     let network = ctx.network;
     let mut offers = Vec::new();
     let mut success = false;
+    let mut incompatible = 0usize;
     let mut routes = HashSet::new();
     sources.retain(|link| routes.insert(*link));
     for batch in sources.chunks(8) {
@@ -168,16 +169,20 @@ fn collect(mut sources: Vec<Link>, ctx: &ContextHost) -> Result<Vec<Listing>> {
                 match result {
                     Ok((entries, relay_left)) => {
                         success = true;
-                        offers.extend(entries.into_iter().map(|quote| {
+                        for quote in entries {
+                            if quote.body.plot_format != PLOT_FORMAT {
+                                incompatible += 1;
+                                continue;
+                            }
                             let member_bytes =
                                 (ctx.host.file_bytes)(network.k(), quote.body.strength, 1);
-                            Listing {
+                            offers.push(Listing {
                                 quote,
                                 source,
                                 relay_left,
                                 member_bytes,
-                            }
-                        }))
+                            });
+                        }
                     }
                     Err(e) => eprintln!("Could not contact {}. {e:#}", source.endpoint.addr),
                 }
@@ -188,6 +193,12 @@ fn collect(mut sources: Vec<Link>, ctx: &ContextHost) -> Result<Vec<Listing>> {
         success,
         "No selected pool or provider was reachable. Check the links and try again."
     );
+    if incompatible > 0 {
+        ensure!(!offers.is_empty(), "The selected providers offer a different plot format. Choose a provider for {PLOT_FORMAT} or use a matching build.");
+        eprintln!(
+            "Skipped {incompatible} offers for other plot formats. Showing {PLOT_FORMAT} only."
+        );
+    }
     sort_offers(&mut offers);
     Ok(offers)
 }
@@ -227,8 +238,9 @@ fn show_offers(listings: &[Listing]) {
             o.max_group
         );
         println!(
-            "       {} · {} · {}",
+            "       {} · {} · {} · {}",
             item.source.endpoint.addr,
+            o.plot_format,
             if o.accepts_wallet {
                 "escrow or wallet"
             } else {
@@ -265,7 +277,8 @@ fn select(offers: Vec<Listing>, args: &Hire, network: Network) -> Result<(Vec<Ch
     for listing in offers {
         let offer = &listing.quote.body;
         listing.quote.validate(network, now())?;
-        if !offer.available
+        if offer.plot_format != PLOT_FORMAT
+            || !offer.available
             || offer.asset != args.asset
             || offer.price > price
             || offer.strength != args.strength
@@ -285,7 +298,7 @@ fn select(offers: Vec<Listing>, args: &Hire, network: Network) -> Result<(Vec<Ch
             count: 0,
         });
     }
-    ensure!(!choices.is_empty(),"No available provider matches this price, asset, group size and payment policy. Check market offers or try a smaller group.");
+    ensure!(!choices.is_empty(),"No available {PLOT_FORMAT} provider matches this price, asset, strength, group size and payment policy. Check market offers or try a smaller group.");
     // Prefer lower prices. At equal prices spread groups across idle providers.
     let mut need = args.groups;
     let mut total = 0u64;
@@ -487,8 +500,15 @@ pub fn guided(ctx: &ContextHost, attach: bool, selected: Option<Link>) -> Result
     place(ctx, args, listings, true)
 }
 
-fn confirm_order(ctx: &ContextHost, args: &mut Hire, choices: &[Choice]) -> Result<bool> {
-    if args.asset == Asset::Xch {
+fn confirm_order(
+    ctx: &ContextHost,
+    args: &mut Hire,
+    choices: &[Choice],
+    allowance: u64,
+) -> Result<bool> {
+    if allowance == 0 {
+        println!("One deposit per provider.");
+    } else if args.asset == Asset::Xch {
         println!("One deposit per provider includes network fees.");
     } else {
         println!(
@@ -581,18 +601,23 @@ fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Resul
             unit(reserved)
         );
     }
-    if args.asset == Asset::Xch {
+    let label = if args.payment == Payment::Wallet {
+        "Total for files"
+    } else {
+        "Total to deposit"
+    };
+    if args.asset == Asset::Xch || reserved == 0 {
         println!(
-            "  Total to deposit   {}",
-            unit(
+            "  {label:<19}{}",
+            args.asset.display(
                 total
                     .checked_add(reserved)
                     .context("Total including fees is too large")?
             )
         );
-    } else if reserved > 0 {
+    } else {
         println!(
-            "  Total to deposit   {} + {} in separate wallet transfers",
+            "  {label:<19}{} + {} in separate wallet transfers",
             args.asset.display(total),
             unit(reserved)
         );
@@ -610,7 +635,12 @@ fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Resul
         "  Wallet fees        About {} extra for sending funds. Check in your wallet.",
         unit(extra)
     );
-    println!("Unused allowance returns to your refund address.");
+    if args.payment == Payment::Wallet {
+        println!("Pay each file separately after verification. Wait for its payment instructions.");
+    }
+    if reserved > 0 {
+        println!("Unused allowance returns to your refund address.");
+    }
     Ok(allowance)
 }
 
@@ -653,7 +683,7 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         "files"
     };
     println!(
-        "k{} strength {} · {:?} · due {}",
+        "k{} strength {} · {:?} · {PLOT_FORMAT} · due {}",
         ctx.network.k(),
         args.strength,
         ctx.network,
@@ -704,7 +734,7 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         println!("Preview only. No reservations or payments.");
         return Ok(());
     }
-    if guided && !confirm_order(ctx, &mut args, &choices)? {
+    if guided && !confirm_order(ctx, &mut args, &choices, fee_allowance)? {
         return Ok(());
     }
     if ctx.network == Network::Testnet11 {
@@ -759,7 +789,12 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         args.strength,
         args.group_members,
         files,
-    )?;
+    )
+    .context(if staging.is_some() {
+        "Use --temp-dir to change where the fill receives paid members."
+    } else {
+        "Use --out to change where the completed groups are saved."
+    })?;
     tempfile::tempfile_in(&storage.path).with_context(|| {
         format!(
             "Cannot create a temporary file in {}. Check folder permissions.",
@@ -828,11 +863,7 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
     );
     let mut customers = records
         .into_iter()
-        .map(|record| Customer {
-            store: &store,
-            ctx,
-            record,
-        })
+        .map(|record| Customer::new(&store, ctx, record))
         .collect::<Vec<_>>();
     // Reserve the whole set before displaying any funding instructions.
     for i in 0..customers.len() {
@@ -862,7 +893,8 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         }
         ensure!(
             !failed,
-            "One or more orders need attention. Run xchplot2 market status."
+            "One or more orders need attention. Run {} status.",
+            ctx.command()
         );
         Ok(())
     })
@@ -874,18 +906,34 @@ fn complete(
     node: &Node,
     single_order: bool,
 ) -> Result<()> {
-    let temp = match &buyer.record.buyer()?.target {
-        Target::Plots(_) => None,
-        Target::Fill { staging, .. } => {
-            staging.check(ctx)?;
-            Some(staging.path.as_path())
-        }
-    };
-    let engine = plot::engine(ctx, temp)?;
     let id = short(buyer.record.id()?);
-    purchase::run(ctx, &engine, buyer, Chain::Local(node), single_order).with_context(|| {
+    let result = purchase::run(ctx, buyer, Chain::Local(node), single_order);
+    if result.as_ref().is_err_and(|err| err.is::<fill::Ended>()) {
+        return result;
+    }
+    result.with_context(|| {
         let cmd = ctx.command();
-        if buyer.record.available(now())
+        let available = buyer.record.available(now());
+        if buyer.record.order().is_fill()
+            && !buyer.record.cancelled
+            && buyer.record.buyer().is_ok_and(|b| {
+                b.confirming_allowance.is_some() && b.confirming.is_none()
+            })
+        {
+            return format!("Order {id} paused. Do not send the CAT or repeat the TXCH allowance. Check {cmd} status {id} --chain. To stop, use {cmd} cancel {id}. Review the allowance deadline with {cmd} refund {id}.");
+        }
+        // Losing the buyer's slot lets a live farm reassign this member.
+        // A signed receipt or a pending handoff still needs reconciliation.
+        if let Some(member) = buyer.record.assigned.filter(|_| {
+            available && buyer.record.buyer().is_ok_and(|b| {
+                b.handoff.is_none() && b.delivered_receipts == buyer.record.completed.len()
+            })
+        }) {
+            format!(
+                "Order {id} paused. Fill can reassign member {} of group {}. Check {cmd} status {id} --chain. If the farm moved on, run {cmd} cancel {id}.",
+                member.number(), short(member.group)
+            )
+        } else if available
             || buyer
                 .record
                 .buyer()
@@ -917,18 +965,20 @@ pub fn resume(ctx: &ContextHost, id: &str, cancel: bool, route: Option<&str>) ->
         record.order().offer().network == ctx.network,
         "Choose the network for this order"
     );
-    let mut buyer = Customer {
-        store: &store,
-        ctx,
-        record,
-    };
+    let mut buyer = Customer::new(&store, ctx, record);
     if let Some(text) = route {
         buyer.reconnect(catalog::resolve(ctx, text)?)?;
     }
     fill::recover(ctx, &mut buyer)?;
     if cancel {
         buyer.cancel()?;
-        println!("The provider stopped this order. They can settle accepted work now. After {} use market refund for unclaimed funds.",when(buyer.record.order().deadline()?));
+        let id = short(buyer.record.id()?);
+        let cmd = ctx.command();
+        println!("The provider stopped this order. They may settle accepted work automatically. Check {cmd} status {id} --chain.");
+        println!(
+            "After {} use {cmd} refund {id} for unclaimed funds.",
+            when(buyer.record.order().deadline()?)
+        );
         Ok(())
     } else {
         complete(ctx, &mut buyer, &Node::open(ctx)?, true)
@@ -1017,6 +1067,22 @@ mod tests {
             choices.iter().map(|c| c.count).collect::<Vec<_>>(),
             [1, 2, 1]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_cheaper_work_does_not_hide_a_compatible_provider() -> Result<()> {
+        let mut other = listing(1, 1, 2, false);
+        other.quote.body.plot_format = "example-9".into();
+        other.quote = Signed::new("offer", other.quote.body, &SecretKey::from_seed(&[1; 32]))?;
+        let (choices, total) = select(
+            vec![other, listing(2, 100, 2, false)],
+            &buying(&["-n", "2"]),
+            Network::Simulator,
+        )?;
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].listing.quote.body.plot_format, PLOT_FORMAT);
+        assert_eq!(total, 200);
         Ok(())
     }
 

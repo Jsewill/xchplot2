@@ -20,10 +20,12 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <syncstream>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 #ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/falloc.h>
@@ -214,6 +216,11 @@ struct AppendResult
     uint64_t attempted_final_bytes = 0, attempted_peak_bytes = 0;
     std::string reason;
     Result result;
+    // A contribution can fail at a different width than the final group.
+    uint16_t unencodable_members = 0;
+
+    static AppendResult index_limit(uint16_t members)
+    { return {false, false, 0, 0, "the plot format cannot index a chunk at this group size", {}, members}; }
 };
 enum class WorkPhase : size_t { plan, encode, merge, pack, layout, count };
 struct WindowBudgetError : std::runtime_error
@@ -352,18 +359,38 @@ inline void grow_failpoint(std::string const& name)
     if (hits.fetch_add(1, std::memory_order_relaxed) + 1 == target) std::_Exit(86);
 }
 
+// These windows are filled by a complete read or a bounded writer. Only
+// expose the bytes just filled, without clearing a large buffer per run.
+class TransferWindow
+{
+public:
+    explicit TransferWindow(uint64_t size)
+    {
+        require(size <= SIZE_MAX, "construction window exceeds addressable memory");
+        size_ = size_t(size);
+        data_.reset(new uint8_t[size_]);
+    }
+    uint8_t* data() { return data_.get(); }
+    uint8_t const* data() const { return data_.get(); }
+    size_t size() const { return size_; }
+    std::span<uint8_t> first(size_t count) { return std::span(data(), size_).first(count); }
+private:
+    std::unique_ptr<uint8_t[]> data_;
+    size_t size_;
+};
+
 // Only a midpoint interruption needs two writes for the same payload window.
 template<class Write>
-inline void write_direct_window(uint64_t length, Write const& write)
+inline void write_recoverable_window(char const* midpoint, uint64_t length, Write const& write)
 {
     char const* value = std::getenv("XCHPLOT2_GROW_FAILPOINT");
     std::string_view const setting(value ? value : "");
     uint64_t begin = 0;
-    if (setting.substr(0, setting.find(':')) == "direct-target-partial")
+    if (setting.substr(0, setting.find(':')) == midpoint)
     {
         begin = length / 2;
         write(0, begin);
-        grow_failpoint("direct-target-partial");
+        grow_failpoint(midpoint);
     }
     write(begin, length - begin);
 }
@@ -440,14 +467,28 @@ inline int create_group_target(std::string const& path, Config const& config, Id
             writer.matches_name(AT_FDCWD, temporary.path.c_str(), named)) file_io::unlink_file(temporary.path);
         throw;
     }
-    lock = {};
+    // Hand the locked open file description directly to the engine.
+    // Closing and reopening creates a gap in ownership, and another
+    // reference to the old description can keep our own flock alive.
+    file_io::Stat named{}, held{};
+    require(!file_io::inspect_publication_link(work, &named) && file_io::is_regular(named.st_mode) &&
+        named.st_nlink == 1 && writer.matches_name(AT_FDCWD, work.c_str(), named) &&
+        !file_io::inspect_publication_fd(lock.fd, &held),
+        "fresh farm group changed before its writer acquired it: " + file_io::path_text(work));
+    if (!file_io::same_file(held, named))
+    {
+        // A mergerfs rename can give the surviving name a new FUSE inode.
+        require(bool(writer.backing), "fresh farm group no longer names the open file: " + file_io::path_text(work));
+        lock = publication::linked_move::lock_mergerfs_name(AT_FDCWD, work.c_str(), writer, true);
+    }
+    auto const fd = std::exchange(lock.fd, -1);
 #else
     if (file_io::publish_temporary_file(file_io::native_path(temporary.path), work)) return -1;
     temporary.renamed = true;
     file_io::sync_directory(work.parent_path(), "fresh farm group directory", 0);
-#endif
     auto const fd = file_io::open_file(work, flags, 0600, file_io::FileUse::group_plot);
     if (fd < 0) return fd;
+#endif
     file_io::Stat opened{};
     std::array<uint8_t, sizeof(Header) + UINT8_MAX> observed{};
     if (file_io::inspect_publication_fd(fd, &opened) ||
@@ -465,6 +506,19 @@ inline int create_group_target(std::string const& path, Config const& config, Id
     }
     grow_failpoint("farm-target-identified");
     return fd;
+}
+
+// Window workers only overlap encoding with I/O. If the process runs out
+// of threads, use the existing serial window loop and checkpoint order.
+template<class Worker, class... Args>
+std::unique_ptr<Worker> try_window_worker(Args&&... args)
+{
+    try { return std::make_unique<Worker>(std::forward<Args>(args)...); }
+    catch (std::system_error const& error)
+    {
+        if (error.code() != std::errc::resource_unavailable_try_again) throw;
+        return {};
+    }
 }
 
 class BufferedFreshInput;
@@ -513,6 +567,7 @@ public:
     void fresh_write(std::function<void(uint64_t, long double)> observe) { fresh_write_ = std::move(observe); }
     // The farm accounts allocated blocks as well as the logical end of the checkpoint.
     uint64_t fresh_storage_bytes(uint64_t final_bytes, bool allocated = false) const;
+    static uint64_t checkpoint_storage_bound(uint64_t bytes, uint64_t window, uint64_t alignment);
     static uint64_t single_member_workspace_bytes(uint64_t final_bound, uint64_t alignment);
     uint64_t checkpoint_bytes() const { return config_.checkpoint_bytes; }
     uint64_t fastest_checkpoint() const { return fastest_checkpoint_; }
@@ -551,6 +606,25 @@ private:
     static constexpr size_t record_bytes = 1024;
     static uint64_t recovery_storage_bytes(uint64_t payload, uint64_t alignment, uint64_t last_record);
     static constexpr size_t max_tasks = 65536;
+    // Even an empty chunk uses codec scratch. Admission can turn overlap
+    // off, so use the entire codec budget for this upper bound.
+    static size_t codec_task_limit(uint8_t k, Config const& config)
+    {
+        auto const base = ChunkCodec::estimate_base();
+        auto const cost = ChunkCodec::estimate_work(k, 0, 0) - base;
+        auto const room = config.codec_bytes - std::min(config.codec_bytes, base);
+        return size_t(std::min({uint64_t(max_tasks), PlotGroupFile::getChunkCountForK(k),
+            std::max<uint64_t>(1, room / cost)}));
+    }
+    // One region per member per task. Keep room for at least one complete
+    // chunk even for the largest batch and a very small read window.
+    static uint64_t region_limit(Config const& config)
+    { return std::max<uint64_t>(max_tasks, config.window_bytes / sizeof(FragmentRegion)); }
+    size_t task_limit(size_t members) const
+    {
+        auto const tasks = codec_task_limit(identity_.header.k, config_);
+        return members ? size_t(std::min<uint64_t>(tasks, region_limit(config_) / members)) : tasks;
+    }
     static constexpr size_t digest_words = member_digest_words;
     struct Record;
     static ConstructionCompatibility checkpoint_compatibility();
@@ -1147,7 +1221,7 @@ inline void Engine::release_clean(uint64_t begin, uint64_t end) const
 inline uint64_t Engine::memory_bytes(uint8_t k, Config const& config, uint16_t batch_members,
                                      uint16_t wide_members, uint16_t compact_members)
 {
-    require(k >= 18 && k <= 28 && !(k & 1), "invalid group k for memory admission");
+    require(pos2gpu::supported_plot_k(k), "invalid group k for memory admission");
     uint64_t const chunks = PlotGroupFile::getChunkCountForK(k);
     // Fixed chunk-size tables, bounded source windows, aggregate codec scratch,
     // the packed index and its replacement writer, task descriptors and spans.
@@ -1156,8 +1230,19 @@ inline uint64_t Engine::memory_bytes(uint8_t k, Config const& config, uint16_t b
     result = grow_add(result, chunks * (sizeof(uint64_t) * 4));
     // Bounded logical-fragment decode buffer plus conservative SHA/FFI stack.
     result = grow_add(result, digest_words * sizeof(uint64_t) + 4096);
-    result = grow_add(result, lanes * std::min<uint64_t>(chunks, max_tasks) *
-        (sizeof(ChunkInput) + sizeof(uint64_t) * 4 + uint64_t(batch_members) * sizeof(FragmentRegion)));
+    // Count tasks and member regions separately. Rounding a window down to
+    // whole chunks must never lower the estimate when a member is added.
+    uint64_t const tasks = codec_task_limit(k, config);
+    uint64_t const regions = std::min(tasks * batch_members, region_limit(config));
+    uint64_t const encoding = lanes * (tasks * (sizeof(ChunkInput) + sizeof(uint64_t) * 4) +
+        regions * sizeof(FragmentRegion) + std::min<uint64_t>(tasks, config.workers) * sizeof(EncodedBlock));
+    // Fresh sizing and incoming encoded windows use their own limits.
+    uint64_t const sizing = std::min<uint64_t>(chunks, max_tasks);
+    uint64_t const sizing_bytes = 2 * sizing * sizeof(uint64_t) +
+        std::min<uint64_t>(sizing, config.workers) * batch_members * sizeof(FragmentRegion);
+    uint64_t const validating = std::min<uint64_t>(chunks, fresh_group_window_chunks) *
+        (sizeof(ChunkInput) + sizeof(uint64_t));
+    result = grow_add(result, std::max({encoding, sizing_bytes, validating}));
     require(compact_members <= batch_members && wide_members <= batch_members - compact_members,
             "invalid member storage counts");
     result = grow_add(result, uint64_t(batch_members) * sizeof(FragmentBoundaries));
@@ -1491,14 +1576,17 @@ inline std::span<EncodedBlock const> Engine::encode_window(uint64_t first, uint6
 {
     uint64_t total = 0;
     for (auto size : source_sizes) total = grow_add(total, size);
-    require(count <= max_tasks && count == sizes.size() && total <= config_.window_bytes,
+    auto const limit = task_limit(members.size());
+    require(count <= limit && count == sizes.size() && total <= config_.window_bytes,
             "group source window exceeds budget");
     auto const source = source_window(source_begin, total, reverse);
     tasks.clear();
     regions.clear();
-    size_t const task_limit = size_t(std::min<uint64_t>(old_sizes_.size(), max_tasks));
-    tasks.reserve(task_limit);
-    regions.reserve(task_limit * members.size());
+    // The sizing pass reuses these vectors. A writer-owned window is
+    // encoded only once and needs exactly the selected number of tasks.
+    auto const reserve = size_only ? limit : size_t(count);
+    tasks.reserve(reserve);
+    regions.reserve(reserve * members.size());
     uint64_t source_offset = 0;
     for (uint64_t i = 0; i < count; ++i)
     {
@@ -1586,12 +1674,13 @@ inline uint64_t Engine::window_count(uint64_t edge, bool reverse, Members member
 {
     config_.check_running();
     uint64_t const chunks = old_sizes_.size();
-    uint64_t const limit = reverse ? edge : std::min(chunks, stop) - edge;
+    uint64_t const limit = std::min<uint64_t>(task_limit(members.size()),
+        reverse ? edge : std::min(chunks, stop) - edge);
     uint64_t const baseline = ChunkCodec::estimate_base();
     std::vector<uint64_t> costs;
-    costs.reserve(size_t(std::min<uint64_t>(chunks, max_tasks)));
-    uint64_t source_bytes = 0, variable = 0;
-    while (costs.size() < limit && costs.size() < max_tasks)
+    costs.reserve(size_t(limit));
+    uint64_t source_bytes = 0, variable = 0, largest = 0;
+    while (costs.size() < limit)
     {
         uint64_t const chunk = reverse ? edge - costs.size() - 1 : edge + costs.size();
         uint64_t incoming = 0;
@@ -1611,13 +1700,20 @@ inline uint64_t Engine::window_count(uint64_t edge, bool reverse, Members member
             work - baseline > available - variable) break;
         source_bytes += old_sizes_[size_t(chunk)];
         variable += work - baseline;
+        largest = std::max(largest, work - baseline);
         costs.push_back(work - baseline);
     }
     require(!costs.empty(), "codec/window budget cannot admit a group chunk");
     if (reverse) std::reverse(costs.begin(), costs.end());
     size_t count = costs.size();
+    // ParallelEncoder splits consecutive chunks evenly. If only the final
+    // partial round overflows a lane, keep the complete rounds that fit
+    // even at the largest cost, instead of discarding half the window.
+    auto const lane_budget = window_codec_bytes() / active_workers_;
+    auto const guaranteed = ((lane_budget - baseline) / largest) * active_workers_;
     while (true)
     {
+        if (count <= guaranteed) return count;
         size_t const workers = std::min<size_t>(active_workers_, count);
         size_t const per_worker = count / workers + (count % workers != 0);
         bool fits = true;
@@ -1626,10 +1722,10 @@ inline uint64_t Engine::window_count(uint64_t edge, bool reverse, Members member
             uint64_t estimate = baseline;
             for (size_t i = begin; i < std::min(count, begin + per_worker); ++i)
                 estimate += costs[(reverse ? costs.size() - count : 0) + i];
-            fits = fits && estimate <= window_codec_bytes() / active_workers_;
+            fits = fits && estimate <= lane_budget;
         }
         if (fits) return count;
-        count = std::max<size_t>(1, count / 2);
+        count = std::max<size_t>(size_t(guaranteed), count / 2);
     }
 }
 
@@ -1754,9 +1850,14 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     // A capacity probe may have much less than a member left. Raw counts
     // only decide whether to inspect the deltas. Reject only on a proven
     // lower bound after removing duplicates, just like a streamed contribution.
+    // A fresh checkpoint commits to this width. Prove that the entire size
+    // interval fits its index before writing it. Larger groups may need a
+    // lower bound even with abundant disk space.
+    ChunkIndexSize const index(result.new_members);
     uint64_t minimum = offset;
     std::vector<uint64_t> lower;
-    if (rejected_minimum)
+    if (!index.can_encode(1)) lower.resize(window);
+    else if (rejected_minimum)
     {
         uint64_t fragments = 0;
         for (size_t i = 0; i < members.size(); ++i) fragments = grow_add(fragments, members[i].size());
@@ -1804,11 +1905,12 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
             admit_chunk(work[i]);
             if (!lower.empty()) minimum = grow_add(minimum, lower[i]);
             uint64_t const bound = result.sizes[first + i];
-            if (bound > config_.window_bytes) return std::nullopt;
+            if (bound > config_.window_bytes || !index.can_encode(bound) ||
+                (!lower.empty() && !index.can_encode(lower[i]))) return std::nullopt;
             result.largest_chunk_bytes = std::max(result.largest_chunk_bytes, bound);
             offset = grow_add(offset, bound);
         }
-        if (!lower.empty() && minimum > config_.capacity_bytes)
+        if (rejected_minimum && !lower.empty() && minimum > config_.capacity_bytes)
         {
             *rejected_minimum = minimum;
             return std::nullopt;
@@ -1831,12 +1933,17 @@ inline uint64_t Engine::fresh_storage_bytes(uint64_t final_bytes, bool allocated
     return recovery_storage_bytes(final_bytes, record_alignment_, allocated ? record_alignment_ : record_bytes);
 }
 
+inline uint64_t Engine::checkpoint_storage_bound(uint64_t bytes, uint64_t window, uint64_t alignment)
+{
+    // One redo window and two aligned records can coexist with the payload.
+    alignment = std::max<uint64_t>(record_bytes, alignment);
+    return recovery_storage_bytes(grow_add(bytes, std::min(bytes, window)), alignment, alignment);
+}
+
 inline uint64_t Engine::single_member_workspace_bytes(uint64_t final_bound, uint64_t alignment)
 {
-    // Fresh creation needs the aligned result and two records. Exact sizing
-    // can also retain a redo window as large as the whole new payload.
     alignment = std::max<uint64_t>(record_bytes, alignment);
-    auto const file = recovery_storage_bytes(grow_add(final_bound, final_bound), alignment, alignment);
+    auto const file = checkpoint_storage_bound(final_bound, final_bound, alignment);
     // preallocate() on a filesystem with unknown extent sharing allows for
     // two overwrite windows and two record blocks in addition to the file.
     auto const cow = grow_add(grow_add(file, file), grow_add(alignment, alignment));
@@ -1984,9 +2091,8 @@ inline void Engine::checkpoint(Record& record)
     std::copy(checksum.begin(), checksum.end(), packed.end() - 32);
     uint64_t const offset = record_offset(record.storage_bytes, unsigned(record.sequence % 2));
     // Exercise a torn checkpoint while leaving the other generation intact.
-    write_at(offset, std::span<uint8_t const>(packed).first(record_bytes / 2));
-    grow_failpoint("checkpoint-partial");
-    write_at(offset + record_bytes / 2, std::span<uint8_t const>(packed).subspan(record_bytes / 2));
+    write_recoverable_window("checkpoint-partial", record_bytes, [&](size_t begin, size_t count)
+    { write_at(offset + begin, std::span(packed).subspan(begin, count)); });
     sync();
     ++stats_.checkpoints;
 }
@@ -2014,6 +2120,12 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
         plan = plan_fresh(members, hash, &minimum);
         if (minimum) return {false, false, minimum, minimum, "final output exceeds capacity", {}};
         if (!plan) plan = this->plan(members, hash);
+    }
+    catch (UnencodableChunkSize const& error)
+    {
+        // Only sizing can reject a candidate. Once apply starts, every
+        // failure must go through normal transaction recovery.
+        return AppendResult::index_limit(error.members);
     }
     catch (WindowBudgetError const& error)
     {
@@ -2103,8 +2215,10 @@ inline void Engine::initialize_prepared(Plan& plan)
     identity_.pending_peak_bytes = plan.peak_file_bytes;
     grow_failpoint("initialized");
     if (identity_.old_members)
+    {
         write_at(offsetof(Header, version), std::span<uint8_t const>(&construction_version, 1));
-    sync();
+        sync();
+    }
     grow_failpoint("marked");
 }
 
@@ -2153,7 +2267,7 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
     ConstructionTiming::Payload writes{chunks - record.remaining, record.remaining, record.new_frontier};
     uint64_t const payload_bound = record.target.chunk_index_offset;
     std::future<std::unique_ptr<Window>> pending;
-    auto worker = overlap_ ? std::make_unique<WindowWorker>(*this, members) : nullptr;
+    auto worker = overlap_ ? try_window_worker<WindowWorker>(*this, members) : nullptr;
     auto next = record;
     PackingCheckpointHistory checkpoint_history;
     auto interval = std::chrono::steady_clock::now();
@@ -2186,11 +2300,11 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
         auto const sizes = std::span(plan.sizes).subspan(size_t(first), size_t(count));
         std::copy(window->sizes.begin(), window->sizes.end(), sizes.begin());
         uint64_t following_count = 0;
-        if ((overlap_ || (observe && first_payload)) && first + count < chunks)
+        if ((worker || (observe && first_payload)) && first + count < chunks)
         {
             uint64_t const following = first + count;
             following_count = window_count(following, false, members);
-            if (overlap_)
+            if (worker)
             {
                 pending = worker->encode(following, following_count, 0);
                 ++stats_.overlap_windows;
@@ -2218,7 +2332,7 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
 #endif
         auto const before_write = stats_.write_ns;
         if (first_payload) writes.first_write = ConstructionTiming::now();
-        write_direct_window(length, [&](uint64_t begin, uint64_t size)
+        write_recoverable_window("direct-target-partial", length, [&](uint64_t begin, uint64_t size)
         {
             write_blocks(next.new_frontier + begin, window->blocks, begin, size);
         });
@@ -2515,6 +2629,8 @@ inline std::optional<AppendResult> Engine::write_fresh_stream(uint16_t members, 
             if (work > config_.codec_bytes) return decline("codec_budget", work, config_.codec_bytes);
             unsigned const lanes = unsigned(std::min<uint64_t>(config_.workers, config_.codec_bytes / work));
             validator = std::make_unique<ParallelEncoder>(plan.header.k, lanes, config_.codec_bytes, config_.cpu_scheduler);
+            tasks.reserve(std::min(chunks, fresh_group_window_chunks));
+            counts.reserve(std::min(chunks, fresh_group_window_chunks));
         }
         output.reserve(size_t(config_.window_bytes));
         timing.emplace(stats_, WorkPhase::encode, config_.progress);
@@ -2598,11 +2714,11 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
         planned_window_->first + planned_window_->count == record.remaining;
     if (!reuse) prepare_encoding(record.remaining, true, members);
     std::future<std::unique_ptr<Window>> pending;
-    auto worker = overlap_ ? std::make_unique<WindowWorker>(*this, members) : nullptr;
+    auto worker = overlap_ ? try_window_worker<WindowWorker>(*this, members) : nullptr;
     std::vector<uint64_t> old_prefix, new_prefix;
-    size_t const task_limit = size_t(std::min<uint64_t>(old_sizes_.size(), max_tasks));
-    old_prefix.reserve(task_limit + 1);
-    new_prefix.reserve(task_limit + 1);
+    auto const limit = task_limit(members.size());
+    old_prefix.reserve(limit + 1);
+    new_prefix.reserve(limit + 1);
     auto durable = record;
     uint64_t buffered = 0;
     // Source reads and buffered writes each have one admitted I/O window,
@@ -2627,7 +2743,7 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
         check_cow_space(output_bytes, false);
         check_path();
         std::span<uint8_t const> const bytes{output.get() + size_t(config_.window_bytes - output_bytes), size_t(output_bytes)};
-        write_direct_window(bytes.size(), [&](uint64_t begin, uint64_t size)
+        write_recoverable_window("direct-target-partial", bytes.size(), [&](uint64_t begin, uint64_t size)
         {
             write_at(output_begin + begin, bytes.subspan(size_t(begin), size_t(size)));
         });
@@ -2640,7 +2756,7 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
             flush_output();
             check_cow_space(length, false);
             check_path();
-            write_direct_window(length, [&](uint64_t begin, uint64_t size)
+            write_recoverable_window("direct-target-partial", length, [&](uint64_t begin, uint64_t size)
             {
                 write_blocks(offset + begin, blocks, begin, size);
             });
@@ -2701,7 +2817,7 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
         }
         uint64_t const destination_begin = record.new_frontier - new_prefix.back();
         require(destination_begin >= source_begin, "unsafe window prefix");
-        if (overlap_ && first)
+        if (worker && first)
         {
             uint64_t const following_count = window_count(first, true, members);
             uint64_t const following = first - following_count;
@@ -2774,10 +2890,8 @@ inline void Engine::rewrite(Plan const& plan, Members members, Record& record)
             checkpoint(next);
             record = next;
             grow_failpoint("pending");
-            uint64_t const partial = bytes / 2;
-            transfer(record.new_frontier, new_prefix[size_t(begin)], partial);
-            grow_failpoint("target-partial");
-            transfer(record.new_frontier + partial, new_prefix[size_t(begin)] + partial, bytes - partial);
+            write_recoverable_window("target-partial", bytes, [&](uint64_t offset, uint64_t length)
+            { transfer(record.new_frontier + offset, new_prefix[size_t(begin)] + offset, length); });
             sync();
             grow_failpoint("target");
             record.pending = 0;
@@ -2803,7 +2917,7 @@ inline void Engine::replay(Record& record)
     require(record.redo_bytes && record.new_frontier <= record.target.chunk_index_offset &&
         record.redo_bytes <= record.target.chunk_index_offset - record.new_frontier,
         "invalid pending redo bounds");
-    std::vector<uint8_t> buffer(size_t(std::min(config_.window_bytes, record.redo_bytes)));
+    TransferWindow buffer(std::min(config_.window_bytes, record.redo_bytes));
     struct sha256 context;
     std::array<uint8_t, 32> checksum{};
     sha256_init(&context);
@@ -2811,7 +2925,7 @@ inline void Engine::replay(Record& record)
     {
         config_.check_running();
         auto const bytes = std::min<uint64_t>(buffer.size(), record.redo_bytes - position);
-        read_at(record.redo_offset + position, std::span(buffer).first(size_t(bytes)));
+        read_at(record.redo_offset + position, buffer.first(size_t(bytes)));
         sha256_update(&context, buffer.data(), size_t(bytes));
         position += bytes;
     }
@@ -2821,8 +2935,8 @@ inline void Engine::replay(Record& record)
     {
         config_.check_running();
         auto const bytes = std::min<uint64_t>(buffer.size(), record.redo_bytes - position);
-        read_at(record.redo_offset + position, std::span(buffer).first(size_t(bytes)));
-        write_at(record.new_frontier + position, std::span<uint8_t const>(buffer).first(size_t(bytes)));
+        read_at(record.redo_offset + position, buffer.first(size_t(bytes)));
+        write_at(record.new_frontier + position, buffer.first(size_t(bytes)));
         position += bytes;
         grow_failpoint("replay-partial");
     }
@@ -2998,9 +3112,8 @@ inline Result Engine::finish(Plan const& plan)
     auto const header_bytes = std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(&marker), sizeof(marker));
     // Footer checkpoints remain authoritative until this complete marker has
     // reached storage. Afterwards the payload alone can reconstruct its index.
-    write_at(0, header_bytes.first(sizeof(Header) / 2));
-    grow_failpoint("final-header-partial");
-    write_at(sizeof(Header) / 2, header_bytes.subspan(sizeof(Header) / 2));
+    write_recoverable_window("final-header-partial", header_bytes.size(), [&](size_t begin, size_t count)
+    { write_at(begin, header_bytes.subspan(begin, count)); });
     sync();
     grow_failpoint("finalizing");
     if (record_)
@@ -3022,10 +3135,8 @@ inline Result Engine::finish(Plan const& plan)
     auto const bytes = index.asBytes();
     require(grow_add(plan.header.chunk_index_offset, bytes.size()) == plan.final_bytes,
             "final canonical index length mismatch");
-    size_t const partial = bytes.size() / 2;
-    write_at(plan.header.chunk_index_offset, bytes.first(partial));
-    grow_failpoint("index-partial");
-    write_at(plan.header.chunk_index_offset + partial, bytes.subspan(partial));
+    write_recoverable_window("index-partial", bytes.size(), [&](size_t begin, size_t count)
+    { write_at(plan.header.chunk_index_offset + begin, bytes.subspan(begin, count)); });
     sync();
     grow_failpoint("index");
     require(file_io::resize_file(fd_, file_io::Offset(plan.final_bytes)) == 0, "cannot trim same-file recovery workspace");

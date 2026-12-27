@@ -31,7 +31,8 @@ a ceiling. The drive can fill before it reaches that number.
 If **Operations** shows a wait, read the next step first. A message that
 says the job will retry means you can leave it running. Press **6** to
 review all current waits and drive problems, then **Enter** for the full
-message. Press **Esc** to go back.
+message. Press **Esc** to go back. If **Actions** says **Partial snapshot**,
+follow its guidance to check any drives, workers or logs outside this view.
 
 While a group is in progress, **Generate** counts members produced,
 **Transfer** counts data received in this session, **Assembly** includes
@@ -40,8 +41,9 @@ means this job needs no transfer from a worker. A job with a pool can
 still show zero bytes received while local plotting advances.
 
 In **Workers**, the rate and share cover up to the last minute with the
-current workers. A late delivery from a worker that left still counts
-toward the job total. **Est. time saved** estimates how much longer the
+current workers. The measurement starts over when a worker joins or
+leaves, including when this computer switches to lending. Late deliveries
+still count toward the job total. **Est. time saved** estimates how much longer the
 scheduled work would take without that worker if the others kept their
 rates. It needs a measured schedule, at least four accepted members and
 another producer. **No modeled gain** can mean the drives already limit
@@ -84,12 +86,15 @@ step. **Awaiting farm** counts published groups waiting for confirmation.
 With many drives, start at the top of **Farm**. Drives that need attention
 come first. When there's room, the map shows one symbol per listed drive in
 the same order. Look for `!` and open **6 Actions** for the next step. In
-the browser, select a numbered symbol to jump to that drive.
+the browser, select a numbered symbol to jump to that drive. If a drive
+has already been [detached](manage-a-fill.md#retire-a-missing-or-worn-drive),
+use a backup to restore any missing plots you still need.
 
 In a wide terminal, **Groups vs plan** compares the number of files with
-the planned count for each drive. Check **Basis** to see whether the count
-came from a disk inspection or a saved job. A dash means the comparison is
-unavailable. Even at 100%, a replot can still be waiting for confirmation.
+the planned count for each drive. **Basis** shows whether counts came from
+a disk inspection or a saved job. **Plan** means only the target is known.
+A dash means the comparison is unavailable. Even at 100%, a replot can
+still be waiting for confirmation.
 If the dashboard cannot list every drive, use
 `xchplot2 status DIR --inspect` for a fresh check of the saved job.
 
@@ -115,7 +120,8 @@ To review a layout before starting, run `xchplot2 plan DIR --tui`.
 **Job review** shows the selected row's explanation alongside the list
 or below it when space allows. Use the arrow keys to choose a row and
 **Enter** for the full text. If the plan is blocked, **6 Actions**
-shows what needs to change before you can start.
+shows what needs to change before you can start. For a paused or
+draining fill, it shows how to [resume the job or a specific drive](manage-a-fill.md#pause-drain-or-resume-work).
 
 ### Choose a layout and theme
 
@@ -188,13 +194,18 @@ With a harvester log connected, each source has its own 30-second window. **95%
 within** shows the time by which 95% of its recorded lookups finished.
 **Late** counts completions over their deadline. A dash means the reading
 is unavailable. A quiet log with no completions and a log with no recent
-data have distinct statuses. **Filter passed** shows that the harvester logged
-a positive plot-filter count. **Filter forecast** shows a positive PoS2
-prediction. Press Enter to see the observed count or the predicted plot count,
-signage point and estimated arrival time, when available. The detail view also
-shows the source, storage scope, completed lookup times and any gaps in log coverage. The plotting terminal can
-show 256 log sources. If an attached view runs out of room in its snapshot,
-it reports how many sources are outside the lookup table. Other sections show
+data have distinct statuses. A gap in the log can hide completions, so
+an empty partial window also shows a dash. **Filter passed** shows that
+the harvester logged a positive plot-filter count. **Filter forecast**
+shows a positive PoS2 prediction. Press Enter to see the observed count
+or the predicted plot count, signage point and estimated arrival time,
+when available. The detail view also shows the source, storage scope,
+completed lookup times and any gaps in log coverage.
+
+The plotting terminal can show 256 log sources. The lookup table puts
+overdue lookups, slow readers and partial logs first. An attached view
+reserves room for those sources and reports how many others fall outside
+the table. Other sections show
 plotting I/O, reader readiness or calibration, and plan settings when available.
 A saved job shows its recorded status and settings. On a worker, Activity
 shows session totals and its event history.
@@ -223,7 +234,9 @@ command start through the latest durable publication. The rate includes waits
 leading up to that publication. Members already visible at a final output
 name when the job opens are inherited. Work recovered from a private
 construction file counts when its output becomes visible. The recent rate
-and remaining-time estimates use observed publication intervals. For an open
+includes waits between publications. The estimate of plotting time left
+excludes time spent waiting for a pacing interval, host RAM, a scratch
+write allowance or a disconnected drive. For an open
 fill, Operations shows the remaining destination allowance. The final construction
 JSON includes `new_durable_members`, `inherited_members`,
 `first_new_publication_seconds`, `last_new_publication_seconds`
@@ -329,7 +342,10 @@ messages with timestamps in the owner's local time. The Farm view shows a
 separate 30-second lookup window for each file. A slow reader can defer
 new work on its bound destinations and pace external-construction HDD I/O
 on those filesystems and their known physical aliases.
-Independent readers can continue work on separate drives.
+Independent readers can continue work on separate drives. If a drive returns
+at another mount point during a fill, monitoring follows the drive. The
+Farm view shows its current path. When starting a new command, use the
+current path in `--harvester-log`.
 
 Combine these bindings with `--harvester local` when the owner also farms.
 The local reader covers fill storage that shares a filesystem or physical
@@ -389,10 +405,15 @@ Open the printed file path in a browser **on the same machine**. Leave
 the command running. The read-only page refreshes every five seconds.
 It uses the same status information as the terminal dashboard, including
 saved progress when no live owner is available. No network port opens.
+Add `--inspect` to check the drives or `--live` to query the services.
+These checks repeat when the page is updated, even with the browser closed.
+Press Ctrl-C in the terminal to stop them.
 Use the section links to jump to a drive, a worker or the lookup table.
+On a live fill, check **Compute** for worker availability and **Operations**
+for the latest output path. In **Drives**, **Basis** distinguishes a
+disk inspection from saved counts or a plan. Compare the group and member
+counts with the planned totals shown underneath.
 Graphs show the latest owner readings. A gap means a reading is missing.
-The lookup table puts sources with overdue requests, slow lookups or
-incomplete logs first.
 
 To watch from another device, use a private share you can open on both
 machines. First check that the share is mounted, then run this on the plotter.
@@ -419,16 +440,24 @@ for common options and `COMMAND --help-all` for the extended plotting options.
 `xchplot2 --version` (or `-V`) prints the version and source revision without
 loading configuration or initializing plotting devices.
 
-An aggregate progress line updates after each plot completes:
+For `plot` and `batch` jobs without grouped construction, use `--progress`
+to see updates when stderr is redirected. On an interactive terminal,
+progress is on by default. Use `--no-progress` to turn it off.
+
+On resume, existing plots count toward the total. The average and output
+rate count only new plots. While work remains and no worker has a rate
+for it, the line shows `batch ETA pending`. After the first new plot,
+a resumed batch can look like this.
 
 ```text
-[batch] progress: plot 3/10 done (30.0%, 2.41 s/plot avg, 0.000373 TiB/s, fully plotted in ~17s)
+[batch:cpu] progress: plot 2/24 done (8.3%, 1 skipped, 0.07 s/plot avg, 8.39e-06 TiB/s, batch ETA ~1s)
 ```
 
-On a terminal it rewrites itself in place and is on by default; when
-stderr is redirected it prints one line per plot and defaults to off.
-`--progress` / `--no-progress` force it either way. The ETA is
-plots-based (average s/plot × remaining), formatted as
-hours/minutes/seconds when the estimate exceeds one hour.
+The batch ETA uses each worker's observed rate and the plots already
+assigned to it. A `~` marks an estimate. The ETA stays pending while a
+worker is on its first plot and can still take more from the queue. Once
+that worker can only finish its current work, `>=` shows the time needed
+by the workers with measured rates. If all plots are already present,
+the summary reports the time spent checking them.
 
 [Manage a saved fill](manage-a-fill.md) · [Join a compute pool](compute.md)

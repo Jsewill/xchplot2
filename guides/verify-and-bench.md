@@ -27,7 +27,8 @@ For a file you already have, use `xchplot2 verify FILE --full`. [Check a finishe
 ## Benchmark a device
 
 Read `steady-state` for seconds per plot after warmup. A lower time means
-more plots per hour. `end-to-end` reports throughput for the run in TiB/hour.
+more plots per hour. `end-to-end` converts that rate to TiB/hour using
+the mean size of all plots published in the pass.
 On a busy machine, repeat with the same device load and destination before
 comparing settings.
 
@@ -39,9 +40,10 @@ report for private information before sharing it.
 xchplot2 bench -k 28 -s 2 -d gpu0 -n 10 --warmup 1 -o /mnt/plots -v --json > bench.json
 ```
 
-Compare `s_per_plot` for steady-state time through publication of an
-individual plot. `wall_seconds` includes warmup. Use `fill` to measure
-group assembly and publication together.
+For each pass, `bench` adds the measured workers' rates in plots per
+second and reports the result in seconds per plot as `s_per_plot`.
+`wall_seconds` includes warmup and the time to finish the queue.
+Use `fill` to measure group assembly and publication together.
 
 | Option | Meaning |
 |---|---|
@@ -67,9 +69,14 @@ plots afterward.
 
 The queue contains `(warmup + num) × workers` plots. Faster workers can
 complete more of that queue; `-n` does not guarantee equal per-worker counts.
-Each worker's warmup is excluded separately. `-v` adds the steady-state
-window and detailed per-worker measurements to the report. Increase `-n` if a short run
-cannot measure a slower worker.
+Each worker's warmup is excluded separately. The measurement ends when the
+first worker finishes its last plot. Use `-v` to see each worker's counts
+and the overlap between measurement windows.
+
+If you see `rate from 1 of 2 workers`, only one worker contributed to
+that pass's rate. The estimated write time uses the first pass's rate.
+Check `workers_unmeasured` in each JSON pass. If any worker was excluded,
+increase `-n` and repeat before comparing machines.
 
 ### Find the slowest stage
 
@@ -98,7 +105,14 @@ The estimate uses the measured stage speeds. Actual intervals can differ
 because of other workloads, queued transfers and the measurement window.
 `--json` includes `stage_seconds_per_plot` for workers with complete
 measurements. It excludes warmup and queue drain just like the reported
-rate. Multi-GPU sharding and split pipelines report the overall rate only.
+rate.
+
+With [multi-GPU sharding or a split pipeline](hardware.md#single-plot-multi-gpu-strategies),
+the GPUs count as one worker. Use `-v` or `--json` to see the team. In JSON,
+`device` lists the GPUs together, for example `gpu0,gpu1`, and `strategy`
+is `shard-plot` or `pipeline-plot`. The team reports its overall rate only.
+Its `pipeline` field stays empty, so `--compute-only` reports both rates
+without estimating disk overhead.
 
 When every worker reports its timings, the last two lines of the stage
 report show how much faster the machine could plot if one stage ran at
@@ -127,8 +141,9 @@ Every pass includes FSE compression and file writes. The second
 `--compute-only` pass checks `XDG_RUNTIME_DIR` and `/dev/shm` on Linux, or the
 Windows temporary directory. It uses a verified RAM filesystem with enough space.
 Otherwise it reports a `compute+cache` pass in the output directory.
-The disk-overhead estimate requires a disk first pass, a RAM second pass,
-and measurements from the same workers using the same pipelines.
+The disk-overhead estimate compares steady-state seconds per plot on disk
+and in RAM. Both passes must use the same workers and pipelines, with a
+measurement for every worker.
 
 Bench records each plot’s size and completion time, then releases that temporary
 file. The output volume needs room for the simultaneous writers. `--keep` lists
@@ -140,10 +155,15 @@ If cleanup fails, it reports the affected path and exits with status 2. Results 
 time-to-fill estimates are printed to stderr. See [BENCHMARKS.md](../BENCHMARKS.md)
 for the project's recorded measurements and comparison methodology.
 
-The JSON report includes the version, GPU build (`cuda` or `sycl`), plot
+Compare runs with the same `plot_format`, k and strength. The JSON report
+also includes the version, GPU build (`cuda` or `sycl`), plot
 parameters, queue size, warmup, output directory, requested tier, VRAM
 limit and host RAM policy. Each pass reports throughput, measurement
 windows, worker labels, counts and interval spread.
+
+`requested_tier` records the command-wide tier. `devices_requested`
+records your `--devices` selection, including any per-device overrides
+such as `gpu0:tiny`. It's empty if you left the selection to xchplot2.
 
 Check each worker's `pipeline` to see what actually ran. An empty field
 means the worker did not record a pipeline. For [Tiny replay](development/gpu-memory.md#tiny-replay),
@@ -170,7 +190,6 @@ Use `-v` to see the pass count. Compare seconds per plot at the same
 settings. Two wide passes can finish sooner than a single pass that
 processes the input in many small pieces.
 
-`workers_unmeasured` retains the human report's lower-bound warning.
 The second pass is labeled `tmpfs` on Linux,
 `ramdisk` on Windows, or `compute+cache` when it used the output directory.
 Human output and progress go to stderr. The output directory follows the

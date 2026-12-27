@@ -131,7 +131,7 @@ impl Node {
         } else {
             let mut buf = vec![0 as std::ffi::c_char; 32768];
             ensure!((ctx.host.host_path)(std::ptr::null(),false,buf.as_mut_ptr(),buf.len()) && buf[0]!=0,
-                "A paid order needs the Chia CLI and a synced testnet node. Set --chia-executable FILE or try xchplot2 market demo without a node.");
+                "A paid order needs the Chia CLI and a synced testnet node. Set --chia-executable FILE or try {} demo without a node.", ctx.command());
             // The host's executable finder returns a terminated UTF-8 path.
             PathBuf::from(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_str()?)
         };
@@ -439,6 +439,31 @@ impl Node {
         Ok(Observed { payment, allowance })
     }
 
+    // When stopping an order without a named deposit, an incorrect transfer
+    // can already have been refunded. Never treat it as an empty invoice
+    // when the buyer is looking for payment instructions.
+    pub fn payment_for_cancellation(&self, ticket: &Ticket<'_>) -> Result<Observed> {
+        let invoice = self.deposits(ticket)?;
+        let remaining = |entries: &[Deposit], amount: u64, allowance: bool| {
+            if entries.iter().any(|d| d.coin.amount == amount) {
+                return self.matching(ticket, entries, None, allowance);
+            }
+            for deposit in entries {
+                ensure!(
+                    deposit.spent
+                        && deposit.confirmed
+                        && self.outcome(ticket.order, deposit, allowance)?.paid == 0,
+                    "Check the return of the incorrect deposit before stopping this order."
+                );
+            }
+            Ok(None)
+        };
+        Ok(Observed {
+            payment: remaining(&invoice.payments, ticket.amount, false)?,
+            allowance: remaining(&invoice.allowances, ticket.order.fee_allowance, true)?,
+        })
+    }
+
     fn matching(
         &self,
         ticket: &Ticket<'_>,
@@ -458,7 +483,14 @@ impl Node {
             ensure!(deposits.is_empty(), "Deposit does not match this invoice. Do not send more. Check the order and use market refund for an incorrect amount.");
             return Ok(None);
         };
-        if matching.next().is_some() {
+        // An undo from another terminal can leave the buyer pointing at a
+        // spent coin. Do not close the order over another open deposit or
+        // replace the saved coin with it.
+        let other_open = ticket.order.payment == Payment::Escrow
+            && expected.is_some()
+            && found.spent
+            && deposits.iter().any(|d| d.coin.amount == amount && !d.spent);
+        if matching.next().is_some() || other_open {
             // Never replace a coin already pinned by either party. A buyer
             // who returned an accidental duplicate can resume once the node
             // proves every other matching deposit went back in full.

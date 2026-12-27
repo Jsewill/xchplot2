@@ -3,6 +3,7 @@
 #include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/GroupFile.hpp"
+#include "host/ShellArgument.hpp"
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
@@ -55,11 +56,14 @@ int systemctl(std::vector<std::string> arguments, bool quiet = false)
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "cannot wait for systemctl");
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
-bool check_unit(fs::path const& path, std::string const& marker, bool missing)
+bool check_unit(fs::path const& path, std::string const& marker)
 {
     struct stat info{};
     if (::lstat(path.c_str(), &info))
-    { require(errno == ENOENT && missing, "compute service is not installed; run compute service install"); return false; }
+    {
+        if (errno == ENOENT) return false;
+        throw std::system_error(errno, std::generic_category(), "cannot inspect compute service");
+    }
     require(S_ISREG(info.st_mode) && info.st_uid == ::geteuid(), "refusing to replace a service file not owned by this user");
     std::ifstream input(path); std::string line; std::getline(input, line);
     require(input && line == marker, "refusing to modify a service file not generated for this compute identity");
@@ -95,7 +99,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
     if (argc > 1 && std::string_view(argv[1]) == "run") return run_compute_worker(argc - 1, argv + 1);
     auto help = []
     {
-        std::cout << "Usage: xchplot2 compute service COMMAND [OPTIONS]\n"
+        std::cout << "Usage: " << shell_program() << " compute service COMMAND [OPTIONS]\n"
             "  install  Install and enable a systemd user service, and start it\n"
             "  start    Start an installed service\n"
             "  stop     Stop it; plotting jobs retry unfinished tasks elsewhere\n"
@@ -137,8 +141,11 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
     auto const path = unit_directory() / name;
     auto const marker = "# xchplot2 compute service " + role + ' ' + identity->node_id;
     bool const missing_ok = !manage_worker_lifetime && role == "worker" && (command == "stop" || command == "remove");
-    bool const installed = command != "print" && check_unit(path, marker, command == "install" || missing_ok);
+    bool const installed = command != "print" && check_unit(path, marker);
     if (!installed && missing_ok) return 0;
+    if (!installed && command != "print" && command != "install")
+        throw std::invalid_argument("compute service is not installed. To install it, run " + shell_program() +
+            " compute service install --role " + role + compute_profile_options(directory));
     bool legacy = false, reuse = false;
     if (installed && role == "broker" && (command == "install" || command == "start" || command == "restart"))
     {
@@ -167,7 +174,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
         if (command == "print") { std::cout << contents; return 0; }
         return start_compute_service(directory, role, command, manage_worker_lifetime, [&]
         {
-            check_unit(path, marker, true); publish_unit(path, contents);
+            check_unit(path, marker); publish_unit(path, contents);
             auto result = systemctl({"daemon-reload"}, output.quiet);
             if (!result && restart_installed)
             {

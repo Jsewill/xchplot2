@@ -65,31 +65,81 @@ inline FarmingState farming_control_source_shape(FarmingState const& target, std
     }
     return source;
 }
-inline uint64_t farming_control_size_bound(FarmingState const& state)
+struct FarmingControlBounds
+{
+    uint64_t maximum, ordinary, value;
+};
+inline FarmingControlBounds farming_control_bounds(FarmingState const& state)
 {
     auto quoted = [](std::string const& text)
     {
         return text.size() + 2 + size_t(std::count_if(text.begin(), text.end(), [](char c) { return c == '"' || c == '\\'; }));
     };
-    uint64_t actors = 0, fields = quoted("control");
+    uint64_t actors = 0, longest = 0, fields = quoted("control");
     for (auto const& directory : state.directories)
     {
         require(directory.directory_identity.size() <= 256, "farming control native identity exceeds its bound");
-        actors = grow_add(actors, quoted(directory.directory_identity)); fields = grow_add(fields, quoted("control:" + directory.directory_identity));
+        uint64_t const actor = quoted(directory.directory_identity);
+        actors = grow_add(actors, actor); longest = std::max(longest, actor);
+        fields = grow_add(fields, actor + std::string_view("control:").size());
     }
     uint64_t const count = state.directories.size(), digits = std::numeric_limits<uint64_t>::digits10 + 1;
-    auto const dots = grow_add(actors, farming_detail::product(count, digits + quoted("draining") + 3));
+    auto const row = digits + quoted("draining") + 3;
+    auto const dots = grow_add(actors, farming_detail::product(count, row));
     // The fixed envelope covers identities, source policy, magic and counts;
     // all repeated rows use the actual escaped native-identity lengths.
     uint64_t const header = grow_add(grow_add(4096, farming_detail::product(actors, 2)), grow_add(farming_detail::product(count, digits + 3), fields));
-    return grow_add(header, farming_detail::product(grow_add(count, 1), grow_add(digits + 2, dots)));
+    auto const fixed = grow_add(header, farming_detail::product(grow_add(count, 1), digits + 2));
+    auto const value = grow_add(longest, row);
+    return {grow_add(fixed, farming_detail::product(grow_add(count, 1), dots)),
+        grow_add(fixed, farming_detail::product(grow_add(count, 1), std::min(value, dots))), value};
 }
-inline uint64_t farming_control_memory_bound(FarmingState const& state)
+inline uint64_t farming_control_size_bound(FarmingState const& state)
+{ return farming_control_bounds(state).maximum; }
+
+struct FarmingControlMemoryError : std::runtime_error
 {
-    // Parsing, causal merge and canonical serialization can retain separate
-    // maps, expanded string rows and geometrically grown dot vectors.
-    return grow_add(64 * 1024, farming_detail::product(farming_control_size_bound(state), 16));
-}
+    using std::runtime_error::runtime_error;
+};
+
+// Keep disk space for every possible independent writer. In RAM allow one
+// value per field, then charge extra concurrent values before retaining them.
+// Keep the high-water mark even when a later replica resolves the conflict.
+class FarmingControlBudget
+{
+    FarmingControlBounds bounds_;
+    uint64_t limit_, overhead_ = 64 * 1024, peak_ = 0;
+public:
+    FarmingControlBudget(FarmingState const& state, uint64_t limit,
+        std::span<FarmingControlNativeBinding const> bindings = {}) :
+        bounds_(farming_control_bounds(state)), limit_(limit)
+    {
+        if (!bindings.empty())
+        {
+            auto const source = farming_control_bounds(farming_control_source_shape(state, bindings));
+            bounds_.maximum = std::max(bounds_.maximum, source.maximum);
+            bounds_.ordinary = std::max(bounds_.ordinary, source.ordinary);
+            bounds_.value = std::max(bounds_.value, source.value);
+            overhead_ = grow_add(overhead_, farming_detail::product(state.directories.size(), 2 * sizeof(FarmingDirectory) + 1024));
+        }
+        observe(0);
+    }
+    void observe(uint64_t extra, uint64_t body = 0)
+    {
+        auto const room = bounds_.maximum - bounds_.ordinary;
+        auto const bytes = extra > room / bounds_.value ? bounds_.maximum : bounds_.ordinary + extra * bounds_.value;
+        // Parsing, merging and serializing can hold several copies of both
+        // strings and geometrically grown vectors at once.
+        peak_ = std::max(peak_, grow_add(overhead_, farming_detail::product(std::max(bytes, body), 16)));
+        if (peak_ > limit_) throw FarmingControlMemoryError(
+            "The saved farm controls need more RAM. Retry to reassess the job. "
+            "If the problem persists, free memory or raise --max-host-ram.");
+    }
+    uint64_t peak() const { return peak_; }
+    uint64_t maximum() const { return bounds_.maximum; }
+};
+inline uint64_t farming_control_memory_bound(FarmingState const& state)
+{ return FarmingControlBudget(state, UINT64_MAX).peak(); }
 inline void validate_farming_controls(FarmingState const& state, FarmingControlState const& value)
 {
     require(!value.native_members.empty() && value.native_members.size() <= state.directories.size() &&
@@ -138,10 +188,10 @@ inline std::string farming_control_state_text(FarmingControlState const& value)
     }
     return out.str();
 }
-inline FarmingControlState parse_farming_controls(FarmingState const& state, std::string const& body, uint64_t memory_limit)
+inline FarmingControlState parse_farming_controls(FarmingState const& state, std::string const& body, FarmingControlBudget& budget)
 {
-    require(body.size() <= farming_control_size_bound(state) && farming_control_memory_bound(state) < memory_limit,
-        "farming controls exceed their parsing memory budget");
+    require(body.size() <= farming_control_size_bound(state), "farming control snapshot exceeds its allocation bound");
+    budget.observe(0, body.size());
     std::istringstream in(body); std::string magic; std::getline(in, magic); FarmingControlState result;
     in >> std::quoted(result.job_id) >> std::quoted(result.fingerprint) >> std::quoted(result.source_policy) >> std::quoted(result.native_binding) >> result.source_revision;
     require(in && magic == "ordinary-group-farming-controls-v1", "unsupported farming control snapshot");
@@ -161,11 +211,13 @@ inline FarmingControlState parse_farming_controls(FarmingState const& state, std
             "invalid or duplicate farming control actor");
     }
     in >> count; require(in && count <= state.directories.size() + 1, "farming control field count exceeds its bound");
+    uint64_t extra = 0;
     for (size_t i = 0; i < count; ++i)
     {
         std::string field; size_t size = 0; in >> std::quoted(field) >> size;
-        require(in && field.size() <= 264 && size && size <= state.directories.size() && !result.fields.contains(field),
+        require(in && field.size() <= 264 && size && size <= result.context.size() && !result.fields.contains(field),
             "invalid or duplicate farming control field");
+        extra = grow_add(extra, size - 1); budget.observe(extra);
         auto& dots = result.fields[field]; dots.reserve(size);
         for (size_t j = 0; j < size; ++j)
         {
@@ -206,39 +258,43 @@ inline uint64_t farming_control_handoff_size_bound(FarmingState const& target, s
     return std::max(farming_control_size_bound(target), farming_control_size_bound(farming_control_source_shape(target, bindings)));
 }
 inline uint64_t farming_control_handoff_memory_bound(FarmingState const& target, std::span<FarmingControlNativeBinding const> bindings)
-{
-    if (bindings.empty()) return farming_control_memory_bound(target);
-    auto const bytes = farming_control_handoff_size_bound(target, bindings);
-    return grow_add(grow_add(64 * 1024, farming_detail::product(bytes, 16)),
-        farming_detail::product(target.directories.size(), 2 * sizeof(FarmingDirectory) + 1024));
-}
-inline FarmingControlState parse_farming_controls(FarmingState const& target, std::string const& body, uint64_t memory_limit,
+{ return FarmingControlBudget(target, UINT64_MAX, bindings).peak(); }
+inline FarmingControlState parse_farming_controls(FarmingState const& target, std::string const& body, FarmingControlBudget& budget,
     std::span<FarmingControlNativeBinding const> bindings)
 {
-    if (bindings.empty()) return parse_farming_controls(target, body, memory_limit);
-    require(farming_control_handoff_memory_bound(target, bindings) < memory_limit, "farming control native handoff exceeds --max-host-ram");
-    try { return parse_farming_controls(target, body, memory_limit); }
+    if (bindings.empty()) return parse_farming_controls(target, body, budget);
+    try { return parse_farming_controls(target, body, budget); }
     catch (std::runtime_error const&)
     {
-        if (bindings.empty()) throw;
         auto const source = farming_control_source_shape(target, bindings);
-        return rebind_farming_controls(target, parse_farming_controls(source, body, memory_limit), bindings);
+        return rebind_farming_controls(target, parse_farming_controls(source, body, budget), bindings);
     }
 }
-inline FarmingControlState merge_farming_controls(FarmingState const& state, FarmingControlState const& a, FarmingControlState const& b)
+inline FarmingControlState parse_farming_controls(FarmingState const& target, std::string const& body, uint64_t memory_limit,
+    std::span<FarmingControlNativeBinding const> bindings = {})
+{
+    FarmingControlBudget budget(target, memory_limit, bindings);
+    return parse_farming_controls(target, body, budget, bindings);
+}
+inline FarmingControlState merge_farming_controls(FarmingState const& state, FarmingControlState const& a, FarmingControlState const& b,
+    FarmingControlBudget* budget = nullptr)
 {
     validate_farming_controls(state, a); validate_farming_controls(state, b);
     require(a.source_revision != b.source_revision || a.source_policy == b.source_policy,
         "farming controls disagree about the same source policy revision");
-    auto result = a.source_revision >= b.source_revision ? a : b; result.context = a.context; result.fields.clear();
+    auto const& newest = a.source_revision >= b.source_revision ? a : b;
+    FarmingControlState result;
+    result.job_id = newest.job_id; result.fingerprint = newest.fingerprint;
+    result.source_revision = newest.source_revision; result.source_policy = newest.source_policy; result.context = a.context;
     result.native_members = farming_control_native_members(state); result.native_binding = farming_control_native_digest(state);
     for (auto const& [actor, sequence] : b.context) result.context[actor] = std::max(result.context[actor], sequence);
     std::set<std::string> fields;
     for (auto const& [field, dots] : a.fields) fields.insert(field);
     for (auto const& [field, dots] : b.fields) fields.insert(field);
+    uint64_t extra = 0;
     for (auto const& field : fields)
     {
-        auto append = [&](FarmingControlState const& from, FarmingControlState const& other)
+        auto append = [&](FarmingControlState const& from, FarmingControlState const& other, bool keep_shared)
         {
             auto at = from.fields.find(field); if (at == from.fields.end()) return;
             auto const opposite = other.fields.find(field);
@@ -250,11 +306,13 @@ inline FarmingControlState merge_farming_controls(FarmingState const& state, Far
                     { require(candidate.value == dot.value, "conflicting copies of a farming control causal value"); shared = true; }
                 auto const context = other.context.find(dot.actor);
                 if (!shared && context != other.context.end() && context->second >= dot.sequence) continue;
+                if (shared && !keep_shared) continue;
                 auto& kept = result.fields[field];
-                if (std::find(kept.begin(), kept.end(), dot) == kept.end()) kept.push_back(dot);
+                if (budget && !kept.empty()) budget->observe(++extra);
+                kept.push_back(dot);
             }
         };
-        append(a, b); append(b, a);
+        append(a, b, true); append(b, a, false);
     }
     for (auto& [field, dots] : result.fields)
         std::sort(dots.begin(), dots.end(), [](auto const& x, auto const& y) { return x.actor < y.actor; });

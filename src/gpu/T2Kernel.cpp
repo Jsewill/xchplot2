@@ -28,7 +28,7 @@ T2MatchParams make_t2_params(int k, int strength)
     T2MatchParams p{};
     p.k                     = k;
     p.strength              = strength;
-    p.num_section_bits      = (k < 28) ? 2 : (k - 26);
+    p.num_section_bits      = plot_format::section_bits;
     p.num_match_key_bits    = strength; // T2 uses strength match_key bits
     p.num_match_target_bits = k - p.num_section_bits - p.num_match_key_bits;
     p.fine_bits = streaming_match_index_bits(p.num_section_bits + p.num_match_key_bits, p.num_match_target_bits);

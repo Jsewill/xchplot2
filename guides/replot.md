@@ -192,16 +192,22 @@ and repeat the preview. Once a job is saved, keep its selected files in place.
 
 ### Resume a replot
 
-Resume an interrupted job with `xchplot2 fill /disk-a/plots`. Its private
-`.xchplot2/grow-replot.review` retains the selection, keys, profile and local
-reader and compute selections. All roots must be present when durable coordination is first
-established. Later, a missing drive waits while independent work can continue;
-resume through an available destination or the saved review.
+Check the job on a drive that is still available. Use `--resume` to prevent
+a new job from starting if the drive no longer holds the saved one.
 
-Use `xchplot2 status /disk-a/plots` to inspect the job before resuming.
+```bash
+xchplot2 status /disk-a/plots
+xchplot2 fill --resume /disk-a/plots
+```
+
+The private `.xchplot2/grow-replot.review` keeps the selection, keys, profile,
+reader and compute settings. All drives must be available when the job first
+starts. Later, a missing drive waits while independent work can continue.
+You can also pass the saved review to `fill --from-plan FILE`.
+
 If the automatic pool is unavailable, use
-`xchplot2 fill /disk-a/plots --compute off` to finish locally. The saved
-plot identities and strict proof checks still apply. A job with a fixed
+`xchplot2 fill --resume /disk-a/plots --compute off` to finish locally. The saved
+plot identities and verification policy still apply. A job with a fixed
 resource profile keeps its reviewed worker requirements.
 
 While migration is incomplete, `--no-resume` and `--no-replot` stop the
@@ -211,7 +217,9 @@ the command stops and identifies the conflict. Check the saved settings or
 [revalidate the review](#revise-or-revalidate-a-stopped-migration) before continuing.
 
 After migration completes, `fill DIR` uses ordinary farming recovery without
-requiring migration service checks again.
+requiring migration service checks again. A [replacement restored from
+backup](#restore-a-replacement-from-backup) needs confirmation through the
+saved migration review.
 Construction and compute overrides follow the same rules as saved reviews
 described below.
 
@@ -290,9 +298,10 @@ For pooled storage, xchplot2 checks the underlying branches too. If it
 cannot establish which branches a share uses, select the permitted drive
 directories directly when using exclusions.
 Their inventoried plots still count toward the active farm's resource demand.
-If automatic resume discovers an ordinary job with an excluded destination
-or a saved scratch grant on an excluded path, `plan` and `fill` stop before
-writing to that job.
+On resume or when applying a saved plan, `plan` and `fill` check exclusions
+again. If a destination, required scratch location or migration source is now
+protected, they stop before writing to that job. For an unapplied plan,
+make a new preview with the drives you want to use.
 Like `--temp-dirs`, these lists end at another option or `--`; prefix names
 starting with `-` with `./`.
 
@@ -448,9 +457,16 @@ or `--temp-dirs` is construction scratch.
 
 The 0.15.0 spelling `--reclaim-before-bytes SIZE` still works in scripts and
 configuration files. A size of `0` means `off` with either spelling. An
-existing job keeps its saved limit. If that limit exceeds the ceiling in
-your `[plan]` or `[fill]` config, or the one you supply when repeating
-`--replot` on a destination, the command stops before work resumes.
+existing job keeps its saved limit. If it exceeds the ceiling for the
+command you run, the command stops before work resumes. Set the ceiling in
+`[fill]` to cover both `fill` and `resume`, including `resume --policy-only`.
+A setting in `[plan]` applies only to `plan`. You can also supply the ceiling
+when repeating `--replot` on a destination.
+
+**The 0.17.0 archive skips the configured ceiling on `resume`.** Check the
+saved limit before unpausing, even with `--policy-only`. If it's too high,
+keep the job paused. You can still pause or inspect a job with a lower
+ceiling in place.
 Use `xchplot2 status DIR` or `xchplot2 plan --metadata-only PLAN` to
 inspect the saved policy.
 
@@ -493,16 +509,33 @@ load the replacement at its current path, then resume the same fill.
 
 ### Restore a replacement from backup
 
-If you restore a replacement from backup, put one intact copy in its reviewed
-destination and resume the same `fill`. The filename and modification time
-can differ. Fill checks the entire file against the saved SHA-256 and waits
-for both the harvester and the connected farmer to confirm the file at its
-current path. It then saves the restored file's identity and continues. You
-can interrupt this check and resume. `xchplot2 status --from-plan migration.plan`
-shows whether a restore is awaiting confirmation. If two copies match, the
-diagnostic names both. Keep one in the selected destinations and move the
-other to your backup location. If the bytes differ, the diagnostic identifies
-the file to replace. If the destination drive is offline, reconnect it.
+Put one intact copy in its reviewed destination. The filename and modification
+time can differ. Make sure the harvester can load the file at its current path.
+
+If the migration is still in progress, resume the same `fill`. Once it
+finishes, `fill DIR` and `fill DIR --replot` use ordinary recovery. To
+confirm a restored copy, run the saved migration review explicitly.
+
+- For a direct job, follow the `fill --from-plan` command shown by
+  `xchplot2 status DIR`. This usually selects `DIR/.xchplot2/grow-replot.review`.
+- For an exported review, check `xchplot2 status --from-plan migration.plan`
+  and run `xchplot2 fill --from-plan migration.plan`.
+- If you activated a successor, use the file matching the active policy
+  digest shown by status.
+
+After the controller saves the last replacement receipt, you can finish
+the handoff or confirm a restored file without the original plotting GPU
+or compute pool. Keep the controller state, drives and Chia services
+available. If a reader is temporarily unavailable, leave `fill` running
+and it will retry.
+
+Fill checks the entire file against the saved SHA-256 and waits for both the
+harvester and the connected farmer to confirm the file at its current path.
+It then saves the restored file's identity. You can interrupt this check and
+resume it with the same command. If two copies match, the diagnostic names
+both. Keep one in the selected destinations and move the other to your backup
+location. If the bytes differ, the diagnostic identifies the file to replace.
+If the destination drive is offline, reconnect it.
 
 Older saved reviews remain readable. They retain their planned output names
 and the original file's identity and timestamps. Reconnect the original drive
@@ -719,9 +752,16 @@ the farmer. Leave the files in place while the plotter retries.
 For scripts, use `xchplot2 status --from-plan migration.plan --json`.
 Compare `completed_farmable_replacements` with `replacement_groups`.
 A drive can finish ahead of another, so the sequential receipt count
-(`completed_replacements`) can be lower. `awaiting_farming_confirmation`
-counts published groups awaiting confirmation. `confirmed_pending_retirement`
-counts confirmed groups still finishing retirement or recording completion.
+(`completed_replacements`) can be lower. Use `--verbose` for individual file
+paths, including replacements completed while another drive was offline.
+`awaiting_farming_confirmation` and `unconfirmed_outputs` count published
+groups awaiting confirmation. `confirmed_pending_retirement` counts confirmed
+groups still finishing retirement or recording completion.
+
+If the last save was interrupted, `durable_phase` can be `complete` while
+`replica_publication_pending` is still true. Follow `next_safe_action` to
+finish saving progress on each drive. Wait for `migration-complete` before
+switching to the ordinary farm plan.
 
 Status separates the durable phase, completed receipts, retirement
 states and used early-deletion allowance from current filesystem observations.
@@ -743,13 +783,50 @@ status query exits with code 2. Its JSON reports `snapshot-changing` and
 soon as it can read one consistent revision. If the drive holding the selected
 review goes offline during a watch, reconnect that drive to resume the display.
 
-`xchplot2 pause DIR`, `drain DIR` and `resume DIR` also control migrations; a saved
-review can select the job instead. `--destination DIR` targets one destination.
-Pause fences new construction and retirement at safe boundaries, while drain
-allows admitted work to finish. Controls persist across restarts. Status shows
+If a drive disconnects while `fill` is running, leave the controller running
+and reconnect the original drive at the same path. Other destinations can keep
+working when they have everything they need. A returning drive keeps its pause
+or drain setting. The final handoff waits for all reviewed drives and finishes
+any pending journal updates. If the controller reports a conflict, preserve
+both copies and check `status` before you retry.
+
+Choose the command that matches how you started the replot.
+
+| Task | Started with `fill DIR --replot` | Started from a saved review |
+|---|---|---|
+| Check progress | `xchplot2 status DIR` | `xchplot2 status -F migration.plan` |
+| Stop at a safe checkpoint | `xchplot2 pause DIR` | `xchplot2 pause -F migration.plan` |
+| Finish work already accepted | `xchplot2 drain DIR` | `xchplot2 drain -F migration.plan` |
+| Continue plotting | `xchplot2 resume DIR` | `xchplot2 resume -F migration.plan` |
+
+`-F` is short for `--from-plan`. Add `--destination DIR` to `pause`, `drain`
+or `resume` to control one drive. Before taking a drive offline, pause it
+and check `status` to confirm it has stopped. A replot keeps the drives listed
+in its review, so you cannot detach one with `retire` during the replot.
+
+Pause stops construction and retirement at safe boundaries. Drain lets
+admitted work finish, including queued replacements and replacements owed
+after early deletion. These can resume without waiting for the next
+`--pace` interval. Controls persist across restarts. Status shows
 the live coordinator, its wait reason, pending outputs, completed outputs per
 destination and controller authority separately from the global receipt prefix.
-Use `--policy-only` to save intent for a stopped coordinator; this does not start it.
+Use `--policy-only` to change a saved control without starting a stopped coordinator.
+For example, to clear both a drive pause and a farm pause, clear the drive
+pause first with `resume --from-plan migration.plan --destination DIR --policy-only`.
+Then run `resume --from-plan migration.plan`.
+
+If a replot stops while draining, use `fill --from-plan migration.plan` to
+finish the replacements it already owes, including those queued on another
+drive. Use `resume` only when you want to admit new work again.
+
+If drives saved different commands while disconnected, reconnect them and
+check `status`. The stricter command stays in effect until you choose again.
+The suggested `pause` resolves the conflict without starting work. At least
+one original destination must be connected to save a new command.
+
+After switching reviews, use the active review for `drain` and `resume`.
+Even a drain can release paused work. You can still use the original review
+to pause the job.
 
 ### Revise or revalidate a stopped migration
 
@@ -768,6 +845,11 @@ migration with this review, run the following.
 ```bash
 xchplot2 fill --from-plan migration-successor.plan --harvester updated-farm.json
 ```
+
+Activation preserves any pause or drain. Once the new review is active, use
+`xchplot2 resume --from-plan migration-successor.plan` to continue a paused job.
+Check `status --from-plan migration-successor.plan` if you are unsure which file
+is active. Choosing an earlier or still pending review leaves the pause in place.
 
 Verification policy changes also require a saved successor: add
 `--replot-verification structural|sampled|strict` and any sampled schedule to

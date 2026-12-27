@@ -490,7 +490,27 @@ int main()
               "local current-counter telemetry has no bounded source provenance");
         auto local_memory = std::find_if(pressure.resources.begin(), pressure.resources.end(), [](ResourceSample const& value) { return value.resource == "ram"; });
         check(local_memory != pressure.resources.end() && local_memory->available_known, "local memory pressure counter unavailable");
-#ifdef _WIN32
+#ifdef __linux__
+        pos2gpu::LinuxCpuMask allowed;
+        constexpr int high = CPU_SETSIZE + 17;
+        check(allowed.reset(high + 1), "cannot allocate wide CPU mask");
+        allowed.add(2); allowed.add(high);
+        std::stringstream stats;
+        stats << "cpu 100 0 0 100\n";
+        for (int id = 0; id < high; ++id)
+            stats << "cpu" << id << (id == 2 ? " 0 0 0 10\n" : " 100 0 0 0\n");
+        stats << "cpu" << high << " 20 0 0 0\n";
+        resource_detail::CpuObservation observed;
+        check(resource_detail::linux_cpu_counters(allowed, stats, observed) && observed.total == 30 && observed.idle == 10,
+            "Linux CPU pressure omitted a high CPU ID or included CPUs outside the mask");
+        std::istringstream incomplete("cpu2 0 0 0 10\n"), duplicate("cpu2 0 0 0 10\ncpu2 0 0 0 10\n");
+        check(!resource_detail::linux_cpu_counters(allowed, incomplete, observed) &&
+            !resource_detail::linux_cpu_counters(allowed, duplicate, observed), "missing high CPU counters granted pressure credit");
+        allowed.keep(1, true);
+        check(allowed.count() == 1 && allowed.contains(high), "background adapter lost the highest admitted CPU");
+        allowed.add(2); allowed.keep(1);
+        check(allowed.count() == 1 && allowed.contains(2), "proof CPU cap lost the lowest admitted CPU");
+#elif defined(_WIN32)
         using namespace group_grow::profile_detail;
         std::vector<WindowsCpuSet> sets{{11, 0, 1}, {12, 0, 2}, {21, 1, 1}, {22, 1, 2}};
         WindowsThreadCpus first_thread, second_thread;

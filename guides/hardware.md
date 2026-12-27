@@ -59,11 +59,14 @@ and their tiers. Storage, CPU compression, and PCIe bandwidth are shared.
 `--cpu-workers auto|max|N|off` sets the count **per selected NUMA node**.
 Selecting a nonzero count also opts in to CPU plotting. By default, `auto`
 uses up to four workers per node for CPU-only jobs and one per node
-alongside a GPU. When RAM is tight, `auto` prefers fewer workers if that
-lets it use more CPU threads. `max` allows one worker
-per available logical CPU on each selected node, subject to RAM. An explicit
-`N` requests up to that many workers per node. Available host RAM and the
-Linux CPU quota limit their combined count.
+alongside a GPU. With `auto`, the plotter estimates when the **last**
+member will finish. A [short job](measurements/processors.md#december-26-automatic-cpu-worker-count)
+may finish sooner with one worker.
+For longer jobs, workers can share RAM unevenly to avoid extra passes.
+
+`max` allows one worker per available logical CPU on each selected node.
+An explicit `N` requests up to that many workers per node. Available
+host RAM and the Linux CPU quota limit the combined count.
 `0` or `off` disables CPU workers even with `--devices all`.
 
 Each CPU worker generates one plot at a time. Workers on the same node
@@ -80,7 +83,8 @@ unset unless you need to protect other work.
 
 **Short on RAM?** A k28 CPU worker can generate a member with **3 GiB**
 by rebuilding parts of the plot. Giving it 3,456 MiB saves one of the
-three passes. At 3,840 MiB it finishes in a single pass. This works for
+three passes. At 3,720 MiB it can finish in one pass with up to 12
+threads. At 3,808 MiB it can use up to 16 threads in one pass. This works for
 single files, groups using compact members and compute pool workers.
 Groups that keep raw members need the larger tables.
 
@@ -101,22 +105,33 @@ assembly, compute pool transfers and files on a RAM drive. A machine
 with 4 GiB of installed RAM will have less than 4 GiB available.
 If a service or container also limits the process, leave room above
 the worker allowance for the runtime and memory allocator.
+On Linux, available RAM accounts for the service and its parent groups.
+If the system would start reclaiming memory before the hard limit,
+`xchplot2 doctor` reports the effect of `memory.high`.
 See [CPU memory requirements and measurements](development/cpu-memory.md)
 for the thread limits at each setting.
 
 Before each new plot, a batch worker checks available RAM again. If even
 one thread cannot fit, it waits for memory to return. After five minutes
 without enough RAM and no other CPU plot in progress, the worker retires.
-A CPU-only job reports the problem. GPU workers can continue.
+A CPU-only job reports the problem. GPU workers can continue. If every
+selected GPU fails to start and you also selected CPUs, the batch rechecks
+the RAM available to the CPUs and continues with the unclaimed rows.
+Once active CPU plots finish, the next plots can use the released RAM
+for a faster layout within your limit.
 
 CPU-only batches keep the priority they started with. On Linux, CPU workers
 running alongside GPUs increase their nice value by 10, up to the system
 limit of 19, to give GPU work priority. Workers use their assigned CPUs on
 the selected NUMA node.
-Device enumeration and worker placement honor the inherited
-affinity mask, including `taskset` and cpuset limits. Automatic thread budgets
-and worker offers also honor the tightest Linux cgroup CPU quota. They use
-whole CPU lanes, rounded down, with one lane for a positive quota below one CPU.
+
+On Linux, `xchplot2 doctor` shows how many CPUs are visible after `taskset`
+and cpuset restrictions. If a service or container shares a lower CPU quota,
+it also shows the quota and the automatic thread limit. A quota of 2.5 CPUs
+allows two plotting threads. A quota below one CPU still allows one thread,
+which Linux can throttle. Worker offers follow the same limits.
+Batch workers recheck that shared quota before starting each plot.
+If it drops, active plots can finish and new work shares the remaining threads.
 The native generator sizes its thread team from the available CPUs and
 its input size. Each worker reserves its own table memory before generation.
 The writer uses the existing shared compression pool.

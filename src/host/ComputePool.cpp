@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -911,6 +912,45 @@ char const* wait_reason_name(WaitReason value)
     return "unknown";
 }
 
+char const* wait_reason_detail(WaitReason value)
+{
+    switch (value)
+    {
+    case WaitReason::None: return "";
+    case WaitReason::NoWorkers: return "Run xchplot2 compute join on a lending machine.";
+    case WaitReason::Incompatible: return "Plot or task formats differ. Use compatible xchplot2 builds on the plotting machine and worker.";
+    case WaitReason::UnsupportedKind: return "The worker does not offer this type of work. Check the selected devices and task settings.";
+    case WaitReason::UnsupportedParameters: return "Check the worker's plot size, strength and batch or task limits.";
+    case WaitReason::RetryExcluded: return "A previous attempt failed on this worker. Waiting for another worker.";
+    case WaitReason::CpuCapacity: return "The task needs more CPU threads than the worker offers.";
+    case WaitReason::HostCapacity: return "The task needs more host RAM than the worker offers.";
+    case WaitReason::GpuCapacity: return "The task needs more GPU memory than the worker offers.";
+    case WaitReason::SlotCapacity: return "The task needs more concurrent slots than the worker offers.";
+    case WaitReason::WorkerPaused: return "The worker is paused. Run xchplot2 compute status --verbose on it to see why.";
+    case WaitReason::WorkerDraining: return "The worker has stopped accepting new tasks.";
+    case WaitReason::ResourcesReserved: return "Another task is using the resources this task needs.";
+    case WaitReason::FairQueue: return "Another plotting job has the next turn.";
+    case WaitReason::OwnerCancelled: return "The plotting machine cancelled this task.";
+    case WaitReason::CpuReserved: return "Another task is using the CPU threads this task needs.";
+    case WaitReason::HostReserved: return "Another task is using the host RAM this task needs.";
+    case WaitReason::GpuReserved: return "Another task is using the GPU memory this task needs.";
+    case WaitReason::SlotReserved: return "Waiting for a worker slot to become free.";
+    }
+    return "Check the broker and worker with xchplot2 compute status --verbose.";
+}
+
+WaitReason GenerationAdmission::common_wait() const
+{
+    if (!registered || eligible) return WaitReason::None;
+    auto reason = WaitReason::None;
+    for (size_t i = 1; i < waiting.size(); ++i) if (waiting[i])
+    {
+        if (reason != WaitReason::None || waiting[i] != registered) return WaitReason::None;
+        reason = WaitReason(i);
+    }
+    return reason;
+}
+
 struct BrokerServer::Impl
 {
     struct PendingPair
@@ -1144,6 +1184,20 @@ struct BrokerServer::Impl
                 if (!sample.count && sample.assigned == job.assignment) sample.assigned = 0;
         job.state = State::Finished;
     }
+    long double retire_owner_jobs(std::string const& key)
+    {
+        // Reopening and closing both fence Begin. Only work a worker has
+        // already started needs its reservation until Finish or expiry.
+        auto service = service_floor;
+        for (auto& [task, job] : jobs) if (job.owner == key)
+        {
+            service = std::max(service, job.owner_service);
+            if (job.state == State::Granted) release_unstarted(job);
+            else job.state = reserved(job) ? State::Cancelled : State::Finished;
+            job.touched = Clock::now();
+        }
+        return service;
+    }
     void expire()
     {
         auto const now = Clock::now();
@@ -1303,6 +1357,23 @@ struct BrokerServer::Impl
         }
         if (backend && *backend != task.kind) return {};
         return candidate(task.kind);
+    }
+    struct GenerationSlots { uint32_t cpu, gpu, total; };
+    GenerationSlots generation_slots(Job const& job, std::string const& identity, Worker const& worker,
+                                     Resources capacity, Candidate const& first) const
+    {
+        auto const& demand = first.resources;
+        auto const count = capacity.parallel_tasks(demand);
+        if (first.kind == Kind::GenerateCpu) return {count, 0, count};
+        auto const cpu = eligible(job, identity, worker, capacity, Kind::GenerateCpu);
+        if (!cpu) return {0, count, count};
+        // Both profiles share the same thread grant and slot. If the GPU
+        // saves host RAM, fill its VRAM first. Otherwise CPU alone can do
+        // at least as much in parallel.
+        auto const cpus = capacity.parallel_tasks(cpu->resources);
+        subtract(capacity, {count * demand.cpu_threads, count * demand.slots,
+            count * demand.host_bytes, count * demand.gpu_bytes});
+        return {cpus, count, std::max(cpus, count + capacity.parallel_tasks(cpu->resources))};
     }
     void advance_service_floor()
     {
@@ -2593,26 +2664,19 @@ struct BrokerServer::Impl
             }
             require(generation != UINT64_MAX, "broker owner generation exhausted");
             OwnerSession session{id, random_token(), epoch, ++generation};
-            auto service = previous == owners.end() ? service_floor : std::max(previous->second.service, service_floor);
-            for (auto& [task, job] : jobs) if (job.owner == key)
-            {
-                // Returning owners retain their recent scheduling charges after closing a session.
-                service = std::max(service, job.owner_service);
-                job.state = reserved(job) ? State::Cancelled : State::Finished; job.touched = Clock::now();
-            }
+            // Returning owners retain their recent scheduling charges after closing a session.
+            auto service = retire_owner_jobs(key);
+            if (previous != owners.end()) service = std::max(previous->second.service, service);
             owners[key] = Owner{identity, session, 0, service, bool(ephemeral)};
             if (oldest != owners.end()) owners.erase(oldest);
+            if (previous != owners.end()) schedule();
             write_session(response, session); break;
         }
         case Operation::CloseOwner:
         {
             auto session = read_session(reader); reader.finish(); (void)owner(identity, session);
             auto key = owner_key(identity, session.owner_id);
-            for (auto& [task, job] : jobs) if (job.owner == key)
-            {
-                job.state = job.state == State::Running || job.state == State::Cancelled ? State::Cancelled : State::Finished;
-                job.touched = Clock::now();
-            }
+            retire_owner_jobs(key);
             owners.erase(key); schedule(); break;
         }
         case Operation::Acquire:
@@ -2742,9 +2806,10 @@ struct BrokerServer::Impl
             }
             if (offer.independent_k_mask)
             {
+                static_assert(pos2gpu::plot_format::largest_k < 32, "The worker protocol uses a 32-bit size mask");
                 uint32_t supported = 0;
                 for (auto const& profile : offer.generation_profiles)
-                    if (profile.kind == Kind::GenerateGpu && profile.k <= 28) supported |= 1u << profile.k;
+                    if (profile.kind == Kind::GenerateGpu && pos2gpu::supported_plot_k(profile.k)) supported |= 1u << profile.k;
                 require(!(offer.independent_k_mask & ~supported) &&
                     (offer.capabilities & capability(Kind::GenerateGpu)), "independent members require a GPU profile");
             }
@@ -2756,8 +2821,7 @@ struct BrokerServer::Impl
                 offer.capacity.slots && offer.capacity.host_bytes && offer.capacity_revision &&
                 offer.admission >= WorkerAdmission::Accepting && offer.admission <= WorkerAdmission::Drained &&
                 offer.generation_threads && offer.generation_threads <= std::max(1u, offer.capacity.cpu_threads) &&
-                offer.min_k >= 18 && offer.max_k <= 28 && offer.min_k <= offer.max_k &&
-                !(offer.min_k & 1) && !(offer.max_k & 1) &&
+                pos2gpu::supported_plot_k(offer.min_k) && pos2gpu::supported_plot_k(offer.max_k) && offer.min_k <= offer.max_k &&
                 offer.capabilities && !(offer.capabilities & ~(capability(Kind::GenerateCpu) | capability(Kind::GenerateGpu) |
                     capability(Kind::Pack))), "invalid worker offer");
             require(!(offer.capabilities & capability(Kind::Pack)) || (offer.codec_limits.max_chunks &&
@@ -3079,17 +3143,8 @@ struct BrokerServer::Impl
                 auto const& capacity = worker.offer.capacity;
                 auto const single = eligible(job, id, worker, capacity);
                 if (!single) continue;
-                lanes += capacity.parallel_tasks(single->resources);
+                lanes += generation_slots(job, id, worker, capacity, *single).total;
                 if (lanes > 1) break;
-                if (t.kind == Kind::GenerateAny && single->kind == Kind::GenerateGpu && capacity.slots > 1)
-                {
-                    // The default GPU profile can exhaust VRAM while another CPU lane still fits.
-                    if (auto cpu = eligible(job, id, worker, capacity, Kind::GenerateCpu))
-                    {
-                        auto residual = capacity; subtract(residual, cpu->resources);
-                        if (eligible(job, id, worker, residual)) { ++lanes; break; }
-                    }
-                }
                 if (room.at(id) != capacity) continue;
                 t.work_units = members;
                 auto const packed = eligible(job, id, worker, capacity);
@@ -3176,7 +3231,17 @@ struct BrokerServer::Impl
             auto const requested_output = task.generation_output;
             bool const packed_widths = operation == Operation::GenerationRoutesPackedWidths;
             require(!packed_widths || (!independent_request && requested_output == GenerationOutput::Packed), "invalid packed generation hint");
-            Job job; job.requested = std::move(task); uint32_t maximum = 0, slots = 0;
+            Job job;
+            if (task.attempt > 1)
+            {
+                // Size the exact queued retry against the same eligible instances
+                // as Acquire. Unrelated members can still use these workers.
+                auto const at = jobs.find(task_key(owner_key(identity, session.owner_id), session.token, task.task_id));
+                if (at != jobs.end() && (at->second.state == State::Queued || at->second.state == State::Granted) &&
+                    at->second.requested == task)
+                    job.failures = at->second.failures;
+            }
+            job.requested = std::move(task); uint32_t maximum = 0, slots = 0;
             uint32_t independent = independent_request ? 0 : max_generation_batch_members;
             std::array<uint32_t, max_generation_batch_members + 1> independent_slots{};
             GenerationRoster roster;
@@ -3216,8 +3281,8 @@ struct BrokerServer::Impl
                     }
                     continue;
                 }
-                auto const parallel = capacity.parallel_tasks(candidate->resources);
-                slots += std::min(UINT32_MAX - slots, parallel);
+                auto const parallel = generation_slots(job, identity, worker, capacity, *candidate);
+                slots += std::min(UINT32_MAX - slots, parallel.total);
                 auto const widest = [&](std::optional<Kind> kind, uint32_t minimum)
                 {
                     for (uint32_t count = max_generation_batch_members; count > minimum; --count)
@@ -3233,21 +3298,17 @@ struct BrokerServer::Impl
                     auto const& remaining = free.at(identity);
                     auto const ready = remaining == capacity ? candidate : eligible(job, identity, worker, remaining, {}, &reason);
                     if (ready)
-                        admission.available_slots += std::min({parallel, remaining.parallel_tasks(ready->resources),
-                            UINT32_MAX - admission.available_slots});
+                    {
+                        auto const open = remaining == capacity ? parallel : generation_slots(job, identity, worker, remaining, *ready);
+                        admission.available_slots += std::min({parallel.total, open.total, UINT32_MAX - admission.available_slots});
+                    }
                     else ++admission.waiting[size_t(reserved_reason(reason))];
                     if (roster.routes.size() == max_status_page_size) roster.complete = false;
                     else
                     {
-                        auto lanes = [&](Kind kind)
-                        {
-                            if (candidate->kind == kind) return parallel;
-                            auto const other = eligible(job, identity, worker, capacity, kind);
-                            return other ? capacity.parallel_tasks(other->resources) : 0u;
-                        };
                         auto const& offer = worker.offer;
                         GenerationRoute route{identity, offer.instance, offer.endpoint, offer.hardware.host,
-                            offer.hardware.gpu_identity, lanes(Kind::GenerateCpu), lanes(Kind::GenerateGpu)};
+                            offer.hardware.gpu_identity, parallel.cpu, parallel.gpu};
                         if (packed_widths)
                         {
                             route.cpu_packed_batch = route.cpu_slots ? widest(Kind::GenerateCpu, 1) : 0;
@@ -3272,10 +3333,11 @@ struct BrokerServer::Impl
                 }
                 // Planning shares work over all eligible lanes. A formed
                 // independent request needs only one matching worker.
-                independent = independent_request ? std::max(independent, width) : std::min(independent, width);
+                independent = independent_request ? std::max(independent, width) :
+                    parallel.gpu == parallel.total ? std::min(independent, width) : 0;
                 // Independent batches reuse the ordinary GPU singleton's resources.
                 for (uint32_t n = 1; n <= width; ++n)
-                    independent_slots[n] += std::min(UINT32_MAX - independent_slots[n], parallel);
+                    independent_slots[n] += std::min(UINT32_MAX - independent_slots[n], parallel.gpu);
             }
             response.u32(maximum); response.u32(slots);
             if (detailed)
@@ -3397,21 +3459,31 @@ void BrokerServer::serve_once()
 }
 void BrokerServer::serve(std::atomic<bool> const& stop, std::function<void()> const& ready)
 {
+    serve_until([&] { return stop.load(std::memory_order_relaxed); }, ready);
+}
+void BrokerServer::serve_until(std::function<bool()> const& stopped, std::function<void()> const& ready)
+{
     std::atomic<bool> failed{false};
+    std::exception_ptr failure;
+    auto fail = [&]
+    {
+        // Only the first failing thread records its exception. The caller
+        // reads it after all handlers have stopped using the listener.
+        if (!failed.exchange(true, std::memory_order_relaxed)) failure = std::current_exception();
+    };
     std::vector<std::thread> handlers;
     handlers.reserve(impl_->options.control_threads);
     try
     {
         for (unsigned i = 0; i < impl_->options.control_threads; ++i) handlers.emplace_back([&]
-        { while (!stop.load(std::memory_order_relaxed) && !failed.load(std::memory_order_relaxed)) serve_once(); });
-        if (ready) ready();
+        {
+            try { while (!failed.load(std::memory_order_relaxed) && !stopped()) serve_once(); }
+            catch (...) { fail(); }
+        });
+        if (ready && !failed.load(std::memory_order_relaxed)) ready();
     }
-    catch (...)
-    {
-        failed.store(true, std::memory_order_relaxed);
-        for (auto& handler : handlers) if (handler.joinable()) handler.join();
-        throw;
-    }
+    catch (...) { fail(); }
     for (auto& handler : handlers) handler.join();
+    if (failure) std::rethrow_exception(failure);
 }
 } // namespace group_grow::pool

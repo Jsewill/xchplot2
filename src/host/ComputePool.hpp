@@ -1,6 +1,7 @@
 // Broker control plane. Bulk results travel directly from worker to owner.
 #pragma once
 #include "host/ComputeNetwork.hpp"
+#include "host/PlotParameters.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -104,7 +105,8 @@ struct GenerationProfile
     uint32_t cpu_threads = 1;
     // Single member's dynamic peak, excluding retained service allocations
     // already removed from offer.capacity. Smaller thread grants retain this
-    // conservative host allowance. Extra members add only their owned results.
+    // conservative host allowance. Each extra member adds its incremental
+    // peak, including any table memory it can reclaim from the singleton.
     Resources resources;
     uint64_t member_host_bytes = 0;
     uint32_t max_batch_members = 1;
@@ -144,7 +146,7 @@ struct WorkerOffer
     Resources capacity;
     uint64_t capacity_revision = 1;
     uint32_t generation_threads = 1, capabilities = 0;
-    uint8_t min_k = 18, max_k = 28;
+    uint8_t min_k = pos2gpu::plot_format::smallest_k, max_k = pos2gpu::plot_format::largest_k;
     std::vector<GenerationProfile> generation_profiles;
     CodecLimits codec_limits;
     WorkerAdmission admission = WorkerAdmission::Accepting;
@@ -236,6 +238,9 @@ enum class WaitReason : uint8_t
 char const* admission_name(WorkerAdmission);
 char const* job_state_name(JobState);
 char const* wait_reason_name(WaitReason);
+// Keep the stable names in JSON and traces. Give a person looking at a
+// queue the distinction between a temporary reservation and a hard limit.
+char const* wait_reason_detail(WaitReason);
 struct StatusRequest
 {
     StatusSection section = StatusSection::Workers;
@@ -344,6 +349,7 @@ struct GenerationAdmission
     // Registered workers unable to start this singleton at observation time.
     // The broker can still defer an available slot for another owner or grant.
     std::array<uint32_t, size_t(WaitReason::SlotReserved) + 1> waiting{};
+    WaitReason common_wait() const;
     bool operator==(GenerationAdmission const&) const = default;
 };
 // Bounded persistent TLS channels, shared by copies and per-task deadlines.
@@ -501,6 +507,8 @@ public:
     std::vector<Endpoint> bound_endpoints() const;
     // Stop and join the serving thread before destroying this object.
     void serve(std::atomic<bool> const& stop, std::function<void()> const& ready = {});
+    // Called by each control thread. The predicate must be thread-safe and non-throwing.
+    void serve_until(std::function<bool()> const& stopped, std::function<void()> const& ready);
     // Useful for embedding in an existing service loop.
     void serve_once();
 private:

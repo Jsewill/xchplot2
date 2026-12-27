@@ -104,6 +104,7 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
     let members = if ctx.groups { 2 } else { 1 };
     let terms = Offer {
         network,
+        plot_format: PLOT_FORMAT.into(),
         pool: link.pool_id()?,
         endpoint: Endpoint {
             addr,
@@ -122,7 +123,6 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
     };
     let stop = AtomicBool::new(false);
     let producer = plot::engine(ctx, Some(root.path()))?;
-    let verifier = plot::engine(ctx, Some(root.path()))?;
     let resources = Resources::practice();
     let socket = if direct {
         Some(server.try_clone()?)
@@ -147,6 +147,7 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
         };
         let seller = scope.spawn(|| -> Result<()> {
             let mut seller = Provider {
+                ctx,
                 store: &provider,
                 chain: Chain::Demo,
                 engine: &producer,
@@ -156,6 +157,7 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
                 product: None,
                 served: 0,
                 continuous: false,
+                auto_settle: false,
             };
             while !stop.load(Ordering::Relaxed) && !producer.closing() && seller.served == 0 {
                 let stream = if let Some(ref socket) = socket {
@@ -235,12 +237,8 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
                 super::ledger::Target::Plots(keys),
                 Destination::open(ctx, root.path())?,
             )?;
-            let mut buyer = Customer {
-                store: &customer,
-                ctx,
-                record,
-            };
-            purchase::run(ctx, &verifier, &mut buyer, Chain::Demo, false)?;
+            let mut buyer = Customer::new(&customer, ctx, record);
+            purchase::run(ctx, &mut buyer, Chain::Demo, false)?;
             buyer.record.id()
         })();
         stop.store(true, Ordering::Relaxed);
@@ -276,7 +274,7 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
         );
         Ok(())
     })?;
-    drop((customer, provider, board, verifier, producer));
+    drop((customer, provider, board, producer));
     root.close()?;
     println!("\nDone. Temporary files removed. No wallet was accessed.");
     Ok(())

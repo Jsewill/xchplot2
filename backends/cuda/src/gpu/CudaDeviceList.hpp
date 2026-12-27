@@ -25,5 +25,7 @@ struct CudaDeviceQueryResult {
 };
 
 CudaDeviceQueryResult list_cuda_devices();
+bool dedicated_device_memory(int device, std::size_t& free, std::size_t& total);
+bool watchdog_device_memory(int device, std::size_t& free, std::size_t& total);
 
 } // namespace pos2gpu

@@ -59,7 +59,12 @@ void* HostPinnedPool::acquire(std::string_view name, std::size_t bytes,
             "sycl::malloc_host(" + std::to_string(bytes) + ") returned nullptr");
     }
     if (it == slots_.end()) {
-        slots_.emplace(std::move(key), Slot{p, bytes, &q});
+        try { slots_.emplace(std::move(key), Slot{p, bytes, &q}); }
+        catch (...) {
+            release_gpu_memory("host pinned slot", bytes, &GpuCleanupCharges::host,
+                [&] { sycl::free(p, q); }, true);
+            throw;
+        }
     } else {
         it->second.ptr     = p;
         it->second.bytes   = bytes;

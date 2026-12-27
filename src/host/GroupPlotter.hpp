@@ -3,10 +3,30 @@
 #include "host/BatchPlotter.hpp"
 #include "host/GroupOptions.hpp"
 #include <filesystem>
+#include <stdexcept>
 #include <string_view>
 
 namespace group_grow { struct LoadedPlot; }
 namespace pos2gpu {
+
+struct GroupIndexLimit : std::runtime_error
+{
+    GroupIndexLimit(std::string const& message, bool final_size, uint16_t retry_batch)
+        : std::runtime_error(message), final_size(final_size), retry_batch(retry_batch) {}
+    bool final_size;
+    uint16_t retry_batch;
+};
+
+inline constexpr char const* missing_farmer_key(bool has_pool)
+{
+    return has_pool ?
+        "Add -f FARMER_KEY with the farmer public key from 'chia keys show' on the wallet machine." :
+        "Add -f FARMER_KEY -c POOL_ADDRESS. On the wallet machine, run 'chia keys show' for the farmer public key "
+        "and 'chia plotnft show' for the v2 Plot NFT's pool contract address.";
+}
+inline constexpr char missing_plot_nft[] =
+    "Add -c POOL_ADDRESS with the v2 Plot NFT's pool contract address from 'chia plotnft show' on the wallet machine, "
+    "or use --pool-ph PUZZLE_HASH.";
 
 // Shared storage and RAM admission for fixed manifests, growth and filling drives.
 std::array<uint8_t, 32> compute_owner_seed(std::array<uint8_t, 32> const& seed,
@@ -17,7 +37,7 @@ int run_group(GroupOptions const& options);
 struct FillOwnerInfo
 {
     std::array<uint8_t, 32> job{}, contract{};
-    uint64_t pid = 0;
+    uint64_t pid = 0; // Zero only for a confirmed clean stop of the identified job.
     uint8_t k = 0, strength = 0;
 };
 FillOwnerInfo running_fill(std::filesystem::path const& path, uint64_t memory_limit);

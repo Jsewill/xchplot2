@@ -1,5 +1,6 @@
 #include "host/GroupCalibrationProcess.hpp"
 #include "host/GroupFarmResources.hpp"
+#include "host/HostMemory.hpp"
 #include <iostream>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -68,10 +69,25 @@ void scoped_cpu_fixture()
     { process::ScopedCpuCap cap(1); cap.restore(); unchanged(); }
     rejected([&] { process::ScopedCpuCap impossible(uint64_t(std::popcount(original)) + 1); }); unchanged();
 #elif defined(__linux__)
-    cpu_set_t original, restored; CPU_ZERO(&original); CPU_ZERO(&restored);
-    check(!::sched_getaffinity(0, sizeof(original), &original) && CPU_COUNT(&original), "cannot save fixture CPU affinity");
+    pos2gpu::LinuxCpuMask original, restored;
+    check(original.read() && original.count(), "cannot save fixture CPU affinity");
     auto unchanged = [&]
-    { CPU_ZERO(&restored); check(!::sched_getaffinity(0, sizeof(restored), &restored) && CPU_EQUAL(&restored, &original), "scoped CPU cap did not restore original affinity"); };
+    { check(restored.read() && restored == original, "scoped CPU cap did not restore original affinity"); };
+    int last = original.width() - 1;
+    while (!original.contains(last)) --last;
+    int const selected[] = {-1, original.width(), last, last};
+    for (auto width : {1u, original.count()})
+    {
+        process::ScopedCpuCap cap(width, selected);
+        pos2gpu::LinuxCpuMask child;
+        bool readable = false;
+        std::thread producer([&] { readable = child.read(); }); producer.join();
+        check(readable && child.count() == width && child.contains(last), "construction lost a selected NUMA CPU");
+        if (width == original.count()) check(child == original, "construction widened the inherited CPU mask");
+    }
+    unchanged();
+    rejected([&] { process::ScopedCpuCap cap(1, std::span(selected).first(2)); });
+    unchanged();
     {
         process::ScopedCpuCap cap(1);
         check(cap.lanes() == 1 && group_grow::profile_detail::logical_cpus() == 1, "scoped calling thread CPU cap not enforced");
@@ -86,7 +102,7 @@ void scoped_cpu_fixture()
         check(cap.lanes() == 1, "restoration changed admitted CPU lanes");
     }
     unchanged();
-    rejected([&] { process::ScopedCpuCap impossible(uint64_t(CPU_COUNT(&original)) + 1); });
+    rejected([&] { process::ScopedCpuCap impossible(uint64_t(original.count()) + 1); });
     unchanged();
 #else
     rejected([] { process::ScopedCpuCap unsupported(1); });
@@ -202,6 +218,15 @@ int direct(std::string const& mode)
         return 0;
     }
 #ifdef __linux__
+    if (mode == "--direct-peak-rss")
+    {
+        using namespace group_grow::profile_detail;
+        auto const before = linux_status_bytes("/proc/self/status", "VmHWM:");
+        auto const peak = peak_resident_bytes();
+        auto const after = linux_status_bytes("/proc/self/status", "VmHWM:");
+        check(before && after && *before <= peak && peak <= *after, "resident peak includes the launcher's address space");
+        return 0;
+    }
     if (mode == "--direct-active-pressure")
     {
         process::ScopedCpuCap cap(1);
@@ -436,8 +461,8 @@ void monitor_fixture(process::Limits const& limits)
         check(allowed && actual && actual->processors() == 1 && resource_detail::proof_affinity(held, *allowed),
             "proof ran before its suspended-process CPU cap");
 #else
-        cpu_set_t allowed; CPU_ZERO(&allowed);
-        check(!::sched_getaffinity(0, sizeof(allowed), &allowed), "cannot inspect fixture affinity");
+        pos2gpu::LinuxCpuMask allowed;
+        check(allowed.read(), "cannot inspect fixture affinity");
         auto const scope = resource_detail::proof_affinity(held, allowed);
         check(scope && std::count(scope->begin(), scope->end(), ',') == 1, "proof did not inherit the spawning-thread CPU cap");
 #endif
@@ -659,6 +684,13 @@ int main(int argc, char** argv) try
 #endif
     check(launch_direct("--direct-cpu") == 0, "direct proof CPU-affinity enforcement failed");
 #ifdef __linux__
+    {
+        // Make inherited pre-exec usage larger than the short-lived worker.
+        std::vector<char> launcher(16 << 20);
+        volatile char* touch = launcher.data();
+        for (size_t i = 0; i < launcher.size(); i += 4096) touch[i] = 1;
+        check(launch_direct("--direct-peak-rss") == 0, "worker reported an inherited memory peak");
+    }
     check(launch_direct("--direct-active-pressure") == 0, "active/inactive default pressure enforcement failed");
 #endif
     auto const before = handles();

@@ -4,12 +4,15 @@
 // Incompatible checkpoint layouts also require a new engine schema.
 #pragma once
 #include "host/GroupFormat.hpp"
+#include "host/PlotParameters.hpp"
 
 #include <climits>
 #include <cstring>
 #include <initializer_list>
 
 #ifndef GROW_CONSTRUCTION_ALGORITHM_IDENTITY
+static_assert(pos2gpu::plot_format::current == pos2gpu::plot_format::pos2_1_0,
+    "Review the checkpoint and group construction identity for the new plot layout");
 #define GROW_CONSTRUCTION_ALGORITHM_IDENTITY "ordinary-group-construction-1"
 #endif
 
@@ -26,6 +29,9 @@ struct ConstructionCheckpointIdentity
 struct ConstructionPathBinding
 {
     std::string saved_root, current_root, directory_identity;
+    // A supplied scratch directory can help locate an existing private run.
+    // It never translates a target path or authorizes a different owner.
+    bool scratch_candidate = false;
 };
 
 // Byte arrays keep this extension independent of native structure padding.

@@ -5,6 +5,7 @@
 #include "compute_pairing.hpp"
 #include "host/ShellArgument.hpp"
 #include "host/Cancel.hpp"
+#include "host/ComputeAddress.hpp"
 #include "host/ComputeIdentity.hpp"
 #include "host/ComputePool.hpp"
 #include <algorithm>
@@ -31,6 +32,10 @@ bool enabled(std::string const& value)
 }
 } // namespace
 std::string pos2gpu::compute_shell_path(std::filesystem::path const& path) { return shell_path(path); }
+std::string pos2gpu::compute_profile_options(std::filesystem::path const& directory)
+{
+    return " --directory " + shell_path(group_grow::file_io::absolute_path(directory)) + compute_no_config;
+}
 pool::ComputeDefaults pos2gpu::configured_compute_defaults(pool::ComputeDefaults defaults,
     std::vector<std::pair<std::string, std::string>> const& settings)
 {
@@ -117,8 +122,8 @@ int pos2gpu::start_compute_service(std::filesystem::path const& directory, std::
     pool::ServiceStart startup(directory, role, pool::ServiceStart::Role::Controller, legacy_broker);
     auto retry = [&]
     {
-        if (show_retry) std::cerr << "Retry with xchplot2 compute service " << action << " --role " << role
-            << " --directory " << compute_shell_path(directory) << '\n';
+        if (show_retry) std::cerr << "Retry with " << shell_program() << " compute service " << action << " --role " << role
+            << compute_profile_options(directory) << '\n';
     };
     int result;
     try { result = start(); }
@@ -141,25 +146,39 @@ int pos2gpu::start_compute_service(std::filesystem::path const& directory, std::
         running_legacy = nullptr;
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     } while (!cancel_requested() && std::chrono::steady_clock::now() < until);
-    std::cerr << "The background " << role << " did not confirm startup. Check xchplot2 compute service status --role "
-        << role << " --verbose --directory " << compute_shell_path(directory)
-        << "\nAfter upgrading an already running executable, use xchplot2 compute service restart --role "
-        << role << " --directory " << compute_shell_path(directory) << '\n';
+    auto const program = shell_program();
+    std::cerr << "The background " << role << " did not confirm startup. Check " << program << " compute service status --role "
+        << role << " --verbose" << compute_profile_options(directory)
+        << "\nAfter upgrading an already running executable, use " << program << " compute service restart --role "
+        << role << compute_profile_options(directory) << '\n';
     retry();
     return 1;
 }
 namespace
 {
+void show_worker_join(std::string const& selection, bool discovery, pool::Endpoint const& broker)
+{
+    auto const join = "  xchplot2 compute join " + selection;
+    if (discovery)
+        std::cout << join << "\nIf the worker cannot find this pool, connect directly\n";
+    std::cout << join << " --broker ";
+    if (pool::worker_route_host(broker.host))
+        std::cout << pos2gpu::shell_argument(pool::endpoint_text(broker));
+    else if (broker.port)
+        std::cout << "HOST:" << broker.port << "\nReplace HOST with the broker address reachable from the worker.";
+    else std::cout << "HOST:PORT\nUse the broker address and TCP port reachable from the worker.";
+    std::cout << '\n';
+}
 void help(std::string_view command)
 {
-    std::cout << "Usage: xchplot2 compute " << command;
+    std::cout << "Usage: " << pos2gpu::shell_program() << " compute " << command;
     if (command == "invite") std::cout << " FILE";
     if (command == "plotting add-pool") std::cout << " [ID]";
     if (command == "plotting remove-pool") std::cout << " [ID | --tui]";
     std::cout << " [OPTIONS]\n";
     if (command == "create")
         std::cout << "Create this machine's pool and start its broker in the background.\n"
-                     "  --name NAME             name workers see in pool discovery\n"
+                     "  --name NAME             set the discovery name when creating a new pool\n"
                      "  --no-start              create the pool for a per-job or manually managed broker\n";
     if (command == "invite")
         std::cout << "Create a private invitation for one machine. Transfer it privately.\n"
@@ -219,7 +238,7 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             std::string const key = argv[i];
             if (key == "--help" || key == "-h" || key == "--help-all")
             {
-                std::cout << "Usage: xchplot2 compute firewall --firewall firewalld|ufw|windows --from IP[/PREFIX] [OPTIONS]\n"
+                std::cout << "Usage: " << shell_program() << " compute firewall --firewall firewalld|ufw|windows --from IP[/PREFIX] [OPTIONS]\n"
                     "Print source-scoped firewall commands for the saved listeners. Windows defaults to PowerShell.\n"
                     "  --from IP[/PREFIX]       permitted peer or subnet; repeat for more\n"
                     "  --role broker|worker|both  inbound listeners to permit, default both\n"
@@ -333,7 +352,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
         {
             if (argc < 2 || std::string_view(argv[1]).starts_with('-'))
             {
-                std::cout << "Usage: xchplot2 compute plotting add-pool|remove-pool [ID] [OPTIONS]\n"
+                std::cout << "Usage: " << shell_program() << " compute plotting add-pool|remove-pool [ID] [OPTIONS]\n"
                     "Select the pools that can supply workers to this machine's plotting jobs.\n";
                 return argc > 1 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h" ||
                     std::string_view(argv[1]) == "--help-all") ? 0 : 1;
@@ -346,7 +365,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
         auto directory = pool::pool_directory();
         std::string name = create || add ? pool::machine_name() : "", selector;
         std::filesystem::path file;
-        bool tui = false, start = true;
+        bool tui = false, start = true, name_set = false;
         group_grow::DashboardAppearanceOptions appearance;
         std::vector<std::pair<std::string, std::string>> settings;
         ComputeOutputOptions output;
@@ -370,7 +389,7 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
             require(i + 1 < argc, "missing value for " + key); std::string value = argv[++i];
             if ((add || remove) && group_grow::DashboardAppearanceOptions::accepts(key)) appearance.set(key, value);
             else if (key == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
-            else if (key == "--name" && (create || add || command == "invite")) name = value;
+            else if (key == "--name" && (create || add || command == "invite")) { name = value; name_set = true; }
             else if (key == "--invitation" && add)
             { require(!value.empty() && file.empty(), "supply one invitation"); file = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str())); }
             else if (key == "--pool" && (configure || add || remove)) select(value);
@@ -397,6 +416,8 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                 require(identity->can_invite, "this directory is enrolled with another broker; use a separate --directory to create a pool");
                 defaults = configured_compute_defaults(identity->defaults, settings);
             }
+            require(!name_set || name == identity->name, "--name must match the saved name (" + identity->name +
+                "). Omit --name to reuse this pool or choose a separate --directory for a new pool");
             defaults.plotting_source = identity->defaults.plotting_source;
             bool const restart = start && existing && (defaults.broker_port != identity->defaults.broker_port ||
                 defaults.interfaces != identity->defaults.interfaces || defaults.discovery != identity->defaults.discovery ||
@@ -415,9 +436,26 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
                 }
                 else pool::configure_local_broker(*identity, {*address, defaults.discovery, defaults.interfaces}, true);
             }
-            if (result) std::cerr << "Pool settings are saved. Retry broker startup with xchplot2 compute create --directory " << compute_shell_path(directory) << '\n';
-            else if (!output.quiet) std::cout << "Broker TCP port " << defaults.broker_port
-                << ". On a worker, run xchplot2 compute join --pool " << identity->pool_id << ".\n";
+            if (result) std::cerr << "Pool settings are saved. Retry broker startup with " << shell_program()
+                << " compute create" << compute_profile_options(directory) << '\n';
+            else if (!output.quiet)
+            {
+                std::cout << "Broker TCP port " << defaults.broker_port << ".\n";
+                if (!defaults.discovery || defaults.broker_policy == pool::PairingPolicy::Invite)
+                {
+                    std::cout << "Create a private invitation on this machine for each new worker.\n  "
+                              << shell_program() << " compute invite FILE --name NAME";
+                    if (directory != pool::pool_directory()) std::cout << " --directory " << compute_shell_path(identity->directory);
+                    std::cout << "\nTransfer FILE privately to the worker, then run there\n";
+                    show_worker_join("FILE", defaults.discovery, {"", defaults.broker_port});
+                    std::cout << "For a worker already enrolled in this pool, replace FILE with --pool " << identity->pool_id << '\n';
+                }
+                else
+                {
+                    std::cout << "On a worker, run\n";
+                    show_worker_join("--pool " + identity->pool_id, true, {"", defaults.broker_port});
+                }
+            }
             return result;
         }
         if (add)
@@ -467,8 +505,10 @@ int pos2gpu::run_compute_pool_command(int argc, char** argv)
         {
             require(!file.empty() && !name.empty(), "compute invite requires FILE and --name NAME");
             pool::invite_pool(*identity, file, name);
-            std::cout << "Created a private invitation for " << name << ". Transfer it to that machine, then run:\n"
-                      << "  xchplot2 compute join " << compute_shell_path(file.filename()) << '\n';
+            std::cout << "Created a private invitation for " << name << ". Transfer it privately to that machine, then run there\n";
+            auto const& defaults = identity->defaults;
+            show_worker_join(compute_shell_path(file.filename()), defaults.discovery,
+                defaults.broker.empty() ? pool::Endpoint{} : pool::parse_endpoint(defaults.broker));
         }
         else if (command == "configure")
         {

@@ -125,6 +125,7 @@ must understand.
 
 | Change | Identity to review |
 |---|---|
+| Canonical member bytes | Plot format, batch format, worker generation identity and signed compute offer |
 | Saved policy or plan format | Plan schema |
 | Farming assessment rules | Farming model |
 | Owner or seed derivation, family and collection schedules, group keys | Key derivation |
@@ -136,6 +137,14 @@ representations agree. Legacy plans and checkpoints retain their original
 exact-build requirement even after a compatible reader saves them again.
 Test interrupted construction across builds and compare the completed
 output with the pinned CPU reference.
+
+Keep the format in [PlotParameters.hpp](src/host/PlotParameters.hpp)
+and the [market terms](tools/market/terms.rs) in sync. The desktop
+resource check compares them before accepting paid work. Plan schemas
+3–13, unlabelled reader measurements and signed offers without a
+format always mean `pos2-1.0`. Preserve that meaning and the original
+signed bytes when changing the default. Schema 14 names the plot format
+separately from the saved farming policy.
 
 ### Preserve compute membership and recovery
 
@@ -177,9 +186,13 @@ xchplot2 batch m.tsv --tier tiny
 sha256sum ref/ref.gplot out/gpu.gplot
 ```
 
-The hashes must match. Use a tier and spill configuration appropriate to
-the changed path, and a real disk with `--temp-dir` for spill checks.
-These synthetic fixtures are not farmable plots.
+Both hashes must match the [pinned k28 digest](scripts/test/release.py).
+The k18 and k22 checks use the same parameters with the smaller size.
+If a check fails, verify the CPU reference independently before changing
+any expected digest. Keep the existing fixtures and benchmarks when adding
+a new format. Use a tier and spill configuration appropriate to the changed
+path, and a real disk with `--temp-dir` for spill checks. These synthetic
+fixtures are not farmable plots.
 
 ## Documentation checks
 

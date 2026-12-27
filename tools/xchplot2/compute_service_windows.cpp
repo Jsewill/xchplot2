@@ -9,6 +9,7 @@
 #include "compute_output.hpp"
 #include "compute_pairing.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/ShellArgument.hpp"
 #include "host/WindowsFile.hpp"
 #include <chrono>
 #include <iostream>
@@ -189,7 +190,7 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
     if (argc > 1 && std::string_view(argv[1]) == "run") return run_compute_worker(argc - 1, argv + 1);
     auto help = []
     {
-        std::cout << "Usage: xchplot2 compute service COMMAND [OPTIONS]\n"
+        std::cout << "Usage: " << shell_program() << " compute service COMMAND [OPTIONS]\n"
             "  install  Register a Task Scheduler task for this user and start it\n"
             "  start / stop / restart / status / remove  Manage that task\n"
             "  print    Print the task XML without registering or starting it\n"
@@ -273,7 +274,10 @@ int pos2gpu::run_compute_service(int argc, char** argv, bool manage_worker_lifet
     {
         bool const missing = found == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || found == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
         if (missing && !manage_worker_lifetime && role == "worker" && (command == "remove" || command == "stop")) return 0;
-        require(command == "install" && missing, "compute task is not installed or cannot be inspected; run compute service install");
+        if (!missing) checked(found, "inspect compute task");
+        if (command != "install")
+            throw std::invalid_argument("compute task is not installed. To install it, run " + shell_program() +
+                " compute service install --role " + role + compute_profile_options(directory));
     }
     if (command == "install")
     {

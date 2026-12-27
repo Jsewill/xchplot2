@@ -1,6 +1,7 @@
 #include "host/GroupGpuPacked.hpp"
 #include "gpu/CudaError.hpp"
 #include <cuda_runtime.h>
+#include <stdexcept>
 
 namespace group_grow::detail {
 namespace {

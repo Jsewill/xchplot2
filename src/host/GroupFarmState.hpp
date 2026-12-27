@@ -4,6 +4,8 @@
 #include "host/GroupEngine.hpp"
 #include "host/GroupFarming.hpp"
 #include "host/GroupHarvesterProfile.hpp"
+#include "host/PlotParameters.hpp"
+#include <memory>
 // Only the shared durability, checksum and file-stamp primitives are used.
 // The unrelated stream checkpoint functions still require their build macro.
 #ifndef STREAM_IDENTITY
@@ -75,6 +77,17 @@ struct FarmingDirectory
     bool detached_reclaimed = false;
     std::vector<uint16_t> grant_extents;
     std::optional<FarmingConfig> grant_config;
+    // An unfinished external checkpoint can name a former location of
+    // either its destination or another member providing scratch.
+    std::string checkpoint_directory;
+    std::string const& construction_root() const
+    { return checkpoint_directory.empty() ? directory : checkpoint_directory; }
+    void bind_directory(std::string path, std::string identity, bool keep_checkpoints)
+    {
+        if (!keep_checkpoints || path == construction_root()) checkpoint_directory.clear();
+        else if (checkpoint_directory.empty()) checkpoint_directory = std::move(directory);
+        directory = std::move(path); directory_identity = std::move(identity);
+    }
     bool operator==(FarmingDirectory const&) const = default;
 };
 struct FarmingScratchPolicy
@@ -89,12 +102,23 @@ struct FarmingScratchPolicy
 struct FarmingState
 {
     unsigned version = 6;
+    // Schemas 3–13 have an implicit, immutable format. Keep their original
+    // bytes on resume, including when a policy is revised or relocated.
+    std::string plot_format;
+    std::string_view format() const
+    { return plot_format.empty() ? pos2gpu::plot_format::pos2_1_0 : std::string_view(plot_format); }
+    bool supported_format() const { return format() == pos2gpu::plot_format::current; }
+    std::string format_guidance() const
+    {
+        return "This job needs plot format " + std::string(format()) + ". This build produces " +
+            std::string(pos2gpu::plot_format::current) + ". Keep the saved files together and use a matching build to resume.";
+    }
     // Preserve the creating build as provenance and in every revision digest.
     // Schema/model/key derivation and numeric representation define v6 plan
     // compatibility independently.
     std::string producer_build = GROW_IDENTITY;
     FarmingConfig config;
-    uint8_t identity_k = 28, identity_strength = 2;
+    uint8_t identity_k = pos2gpu::plot_format::farming_k, identity_strength = 2;
     // Identifies the durable live request incorporated by this policy revision.
     std::string applied_update;
     uint64_t policy_revision = 0;
@@ -134,6 +158,8 @@ struct FarmingState
 inline constexpr std::string_view farming_storage_schema_prefix = "ordinary-group-farming-v11-policy-";
 inline constexpr std::string_view farming_collection_schema_prefix = "ordinary-group-farming-v12-policy-";
 inline constexpr std::string_view farming_standby_schema_prefix = "ordinary-group-farming-v13-policy-";
+inline constexpr std::string_view farming_format_schema_prefix = "ordinary-group-farming-v14 ";
+inline constexpr std::string_view farming_schema_prefix = "ordinary-group-farming-v";
 template<class Predicate>
 inline bool farming_uses_policy(FarmingState const& state, Predicate matches)
 {
@@ -166,7 +192,10 @@ inline bool farming_consecutive_collections(FarmingState const& state)
     return false;
 }
 inline unsigned farming_state_schema(FarmingState const& state)
-{ return farming_standby_policy(state) ? 13 : farming_consecutive_collections(state) ? 12 : farming_opaque_storage(state) ? 11 : state.version; }
+{
+    if (!state.plot_format.empty()) return 14;
+    return farming_standby_policy(state) ? 13 : farming_consecutive_collections(state) ? 12 : farming_opaque_storage(state) ? 11 : state.version;
+}
 inline char const* farming_state_model(unsigned policy, bool opaque, bool consecutive, bool standby = false)
 {
     if (standby) return farming_standby_model_identity;
@@ -210,8 +239,10 @@ inline FarmingCohort farming_cohort(FarmingState const& state, FarmingDirectory 
 }
 inline uint64_t farming_layout_files(FarmingDirectory const& d)
 { return grow_add(d.layout_first, d.layout.files); }
-// Retained files keep their original k after the user updates a job.
-inline uint64_t farming_layout_index_bytes(FarmingState const& state)
+// Retained files keep their original k after the user updates a job. The
+// admission check may include more files than the initial size forecast.
+template<class FileCount>
+uint64_t farming_index_total(FarmingState const& state, FileCount lane_files)
 {
     uint64_t bytes = 0;
     auto count = [&](uint64_t files, FarmingConfig const& shape)
@@ -219,17 +250,27 @@ inline uint64_t farming_layout_index_bytes(FarmingState const& state)
         auto const per_file = farming_index_bytes(state.config.reader, shape.k);
         bytes = grow_add(bytes, farming_detail::product(files, per_file));
     };
-    for (auto const& d : state.directories)
+    for (size_t lane = 0; lane < state.directories.size(); ++lane)
     {
-        count(d.layout.files, d.grant_config ? *d.grant_config : state.config);
-        auto end = d.layout_first;
+        auto const& d = state.directories[lane];
+        auto end = lane_files(lane);
+        if (end > d.layout_first)
+        {
+            count(end - d.layout_first, d.grant_config ? *d.grant_config : state.config);
+            end = d.layout_first;
+        }
         for (auto it = d.cohorts.rbegin(); it != d.cohorts.rend(); ++it)
         {
+            if (end <= it->first_file) continue;
             count(end - it->first_file, it->config);
             end = it->first_file;
         }
     }
     return bytes;
+}
+inline uint64_t farming_layout_index_bytes(FarmingState const& state)
+{
+    return farming_index_total(state, [&](size_t lane) { return farming_layout_files(state.directories[lane]); });
 }
 inline uint64_t farming_layout_families(FarmingDirectory const& d)
 {
@@ -258,12 +299,25 @@ inline bool same_farming_assignment(FarmingState const& before, FarmingDirectory
         x.layout.family(ordinal - x.first_file) == y.layout.family(ordinal - y.first_file) &&
         x.layout.collection(ordinal - x.first_file) == y.layout.collection(ordinal - y.first_file);
 }
+inline bool valid_farming_checkpoint_roots(FarmingState const& before, FarmingState const& after)
+{
+    if (after.directories.size() < before.directories.size()) return false;
+    // A relocation can retain its own former root. New destinations have
+    // no checkpoints to inherit, even when added during a relocation.
+    for (size_t lane = 0; lane < after.directories.size(); ++lane)
+    {
+        auto const& root = after.directories[lane].checkpoint_directory;
+        if (!root.empty() && (lane >= before.directories.size() || root != before.directories[lane].construction_root())) return false;
+    }
+    return true;
+}
 inline bool valid_farming_policy_revision(FarmingState const& before, FarmingState const& after)
 {
     if (after.version < 7 || after.version > 10 || after.version < before.version ||
         after.policy_revision != after.revision || after.policy_revision <= before.policy_revision ||
         !before.capacity_fill || !after.capacity_fill || !after.fixed_extent ||
-        after.directories.size() < before.directories.size() || before.producer_build != after.producer_build ||
+        !valid_farming_checkpoint_roots(before, after) || before.producer_build != after.producer_build ||
+        before.plot_format != after.plot_format ||
         after.identity_k != (before.version >= 7 ? before.identity_k : before.config.k) ||
         after.identity_strength != (before.version >= 7 ? before.identity_strength : before.config.strength) ||
         (before.shared_scratch_possible && !after.shared_scratch_possible) ||
@@ -526,9 +580,12 @@ inline uint64_t farming_extent_memory(FarmingState const& state)
     uint64_t bytes = grow_add(state.profile_json.capacity(), state.producer_build.capacity());
     if (state.profile_metadata) bytes = grow_add(bytes, farming_profile_metadata_memory(*state.profile_metadata));
     for (auto const& d : state.directories)
+    {
+        bytes = grow_add(bytes, d.checkpoint_directory.capacity() + 1);
         bytes = grow_add(bytes, grow_add((d.extents.capacity() + d.grant_extents.capacity()) * sizeof(uint16_t),
             grow_add(d.cohorts.capacity() * sizeof(FarmingCohort),
                 grow_add(d.fill_stop.capacity(), grow_add(d.membership.capacity(), d.detached_source_digest.capacity())))));
+    }
     for (auto const& [revision, digest] : state.ancestors)
         bytes = grow_add(bytes, grow_add(sizeof(std::pair<uint64_t, std::string>), digest.capacity()));
     for (auto const& [path, identity] : state.scratch.directories)
@@ -553,7 +610,9 @@ inline bool farming_revision_fits(FarmingState const& state, uint64_t bytes)
 inline bool valid_farming_extent_revision(FarmingState const& before, FarmingState const& after)
 {
     if (before.capacity_fill != after.capacity_fill || before.version != after.version ||
-        before.producer_build != after.producer_build || !same_farming_profile_metadata(before, after) ||
+        !valid_farming_checkpoint_roots(before, after) ||
+        before.producer_build != after.producer_build || before.plot_format != after.plot_format ||
+        !same_farming_profile_metadata(before, after) ||
         (before.version >= 7 && (before.identity_k != after.identity_k || before.identity_strength != after.identity_strength)) ||
         before.applied_update != after.applied_update || before.policy_revision != after.policy_revision ||
         before.control != after.control || before.request_floor != after.request_floor ||
@@ -565,6 +624,9 @@ inline bool valid_farming_extent_revision(FarmingState const& before, FarmingSta
     {
         auto const& a = before.directories[lane]; auto const& b = after.directories[lane];
         if (farming_reclaimed_tombstone(a) && a != b) return false;
+        // Since v8 a relocation requires a policy revision. Ordinary
+        // extent progress cannot retire a saved checkpoint binding.
+        if (before.version >= 8 && a.checkpoint_directory != b.checkpoint_directory) return false;
         if (a.cohorts != b.cohorts || a.layout_first != b.layout_first || a.policy_files != b.policy_files ||
             a.control != b.control || a.membership != b.membership || a.detached_at != b.detached_at ||
             a.detached_source_revision != b.detached_source_revision || a.detached_source_digest != b.detached_source_digest ||
@@ -699,8 +761,16 @@ inline FarmingDestination farming_storage_read(std::istream& in, FarmingDestinat
     require(bool(in), "incomplete saved farming storage overrides");
     return value;
 }
-inline std::string farming_state_text(FarmingState const& state, bool keyless = false)
+inline bool farming_checkpoint_roots(FarmingState const& state)
 {
+    return std::any_of(state.directories.begin(), state.directories.end(),
+        [](auto const& d) { return !d.checkpoint_directory.empty(); });
+}
+inline std::string farming_state_text(FarmingState const& state, bool keyless = false,
+    std::span<std::filesystem::path const> preview_paths = {})
+{
+    require(preview_paths.empty() || (keyless && preview_paths.size() == state.directories.size()),
+        "invalid destination bindings for farming preview");
     require(state.version >= 3 && state.version <= 10, "unsupported saved farming plan version");
     require(state.profile_json.size() <= farming_profile_metadata_bytes,
         "saved farming profile metadata exceeds its bound");
@@ -720,10 +790,13 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
     bool const consecutive = farming_consecutive_collections(state);
     bool const standby = farming_standby_policy(state);
     require(!consecutive || state.version >= 6, "consecutive collection schedules require a compatible farming plan");
-    out << (standby ? farming_standby_schema_prefix : consecutive ? farming_collection_schema_prefix :
-            opaque ? farming_storage_schema_prefix : "ordinary-group-farming-v")
-        << state.version << (opening ? "-opening" : "") << (standby && consecutive ? "-consecutive" : "")
-        << ((standby || consecutive) && opaque ? "-opaque" : "") << '\n'
+    auto const prefix = standby ? farming_standby_schema_prefix : consecutive ? farming_collection_schema_prefix :
+        opaque ? farming_storage_schema_prefix : farming_schema_prefix;
+    if (state.plot_format.empty()) out << prefix;
+    else out << farming_format_schema_prefix << state.plot_format << ' ' << prefix.substr(farming_schema_prefix.size());
+    bool const checkpoints = farming_checkpoint_roots(state);
+    out << state.version << (opening ? "-opening" : "") << (standby && consecutive ? "-consecutive" : "")
+        << ((standby || consecutive) && opaque ? "-opaque" : "") << (checkpoints ? "-checkpoint-roots" : "") << '\n'
         << std::quoted(state.producer_build) << '\n' << std::quoted(farming_state_model(state)) << '\n';
     if (state.version >= 6) out << std::quoted(farming_state_keys(state.version, consecutive)) << ' '
         << std::numeric_limits<long double>::radix << ' ' << std::numeric_limits<long double>::digits << ' '
@@ -766,10 +839,14 @@ inline std::string farming_state_text(FarmingState const& state, bool keyless = 
         << e.max_eligible_families_per_resource << '\n' << state.directories.size() << '\n';
     FarmingDestination const defaults = state.directories.empty() ? FarmingDestination{} : state.directories.front().storage;
     if (state.version >= 5 || opaque) farming_storage_write(out, defaults, farming_storage_fields | (defaults.opaque_backing ? 512u : 0u));
-    for (auto const& d : state.directories)
+    for (size_t i = 0; i < state.directories.size(); ++i)
     {
+        auto const& d = state.directories[i];
         auto const& p = d.layout;
-        out << std::quoted(d.directory) << ' ' << std::quoted(d.filesystem) << ' ' << d.capacity_bytes << ' ' << d.resource << '\n'
+        if (preview_paths.empty()) out << std::quoted(d.directory);
+        else out << std::quoted(file_io::path_text(preview_paths[i]));
+        if (checkpoints) out << ' ' << std::quoted(d.checkpoint_directory);
+        out << ' ' << std::quoted(d.filesystem) << ' ' << d.capacity_bytes << ' ' << d.resource << '\n'
             << std::quoted(d.directory_identity) << ' ' << d.identity_resources << ' ' << d.identity_resource << ' '
             << d.identity_epoch << ' ' << p.schedule << '\n'
             << p.total_members << ' ' << p.files << ' ' << p.families << ' ' << p.group_bytes << ' '
@@ -873,20 +950,41 @@ struct FarmingStateFile
     std::string body, digest;
     stream_state::Stamp stamp;
 };
-inline FarmingStateFile read_farming_state(std::filesystem::path const& path, uint64_t memory_limit,
-    std::string_view checksum_help = "Preserve the damaged record and restore a matching copy from backup.")
+// Keep at most one verified copy during discovery. Every path is read and
+// stamped independently. Only byte-identical records can share a checksum.
+class FarmingStateReader
 {
-    auto const stamp = stream_state::stamp(path);
-    check_farming_state_size(stamp.bytes, memory_limit);
-    auto contents = stream_state::read_exact(path, stamp.bytes);
-    auto corrupt = [&](char const* reason)
-    { return std::runtime_error(std::string(reason) + " in saved farming record: " + file_io::path_text(path) + ". " + std::string(checksum_help)); };
-    if (contents.size() < 65 || contents.back() != '\n') throw corrupt("invalid checksum");
-    auto const digest = contents.substr(contents.size() - 65, 64);
-    contents.resize(contents.size() - 65);
-    if (digest != stream_state::digest(contents)) throw corrupt("checksum mismatch");
-    require(stream_state::stamp(path) == stamp, "saved farming record changed while loading: " + file_io::path_text(path));
-    return {std::move(contents), digest, stamp};
+    FarmingStateFile last_;
+    bool repeated_ = false;
+public:
+    bool repeated() const { return repeated_; }
+    static constexpr std::string_view recovery_help = "Preserve the damaged record and restore a matching copy from backup.";
+    FarmingStateFile const& read(std::filesystem::path const& path, uint64_t memory_limit,
+        stream_state::Stamp const& stamp, std::string_view checksum_help = recovery_help)
+    {
+        check_farming_state_size(stamp.bytes, memory_limit);
+        auto contents = stream_state::read_exact(path, stamp.bytes);
+        auto corrupt = [&](char const* reason)
+        { return std::runtime_error(std::string(reason) + " in saved farming record: " + file_io::path_text(path) + ". " + std::string(checksum_help)); };
+        if (contents.size() < 65 || contents.back() != '\n') throw corrupt("invalid checksum");
+        auto digest = contents.substr(contents.size() - 65, 64);
+        contents.resize(contents.size() - 65);
+        bool const repeated = digest == last_.digest && contents == last_.body;
+        if (!repeated && digest != stream_state::digest(contents))
+            throw corrupt("checksum mismatch");
+        require(stream_state::stamp(path) == stamp, "saved farming record changed while loading: " + file_io::path_text(path));
+        repeated_ = repeated;
+        last_ = {std::move(contents), std::move(digest), stamp};
+        return last_;
+    }
+    FarmingStateFile take() { return std::exchange(last_, {}); }
+};
+inline FarmingStateFile read_farming_state(std::filesystem::path const& path, uint64_t memory_limit,
+    std::string_view checksum_help = FarmingStateReader::recovery_help)
+{
+    FarmingStateReader reader;
+    reader.read(path, memory_limit, stream_state::stamp(path), checksum_help);
+    return reader.take();
 }
 inline FarmingState parse_farming_state(std::string const& body, uint64_t memory_limit = profile_detail::parsing_memory_bytes,
     FarmingStateLoad mode = FarmingStateLoad::recovery)
@@ -895,6 +993,21 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     std::istringstream in(body);
     std::string version, build, model;
     std::getline(in, version); in >> std::quoted(build);
+    FarmingState state;
+    if (version.starts_with(farming_format_schema_prefix))
+    {
+        const size_t start = farming_format_schema_prefix.size(), end = version.find(' ', start);
+        require(end != std::string::npos && end > start && end - start <= 32, "invalid saved plot format");
+        state.plot_format = version.substr(start, end - start);
+        require(state.plot_format.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") == std::string::npos,
+            "invalid saved plot format");
+        version.replace(0, end + 1, farming_schema_prefix);
+    }
+    if (mode != FarmingStateLoad::metadata_only && !state.supported_format())
+        throw std::runtime_error(state.format_guidance() + " Inspect a saved plan or replot review with plan --metadata-only.");
+    constexpr std::string_view checkpoint_suffix = "-checkpoint-roots";
+    bool const checkpoints = version.ends_with(checkpoint_suffix);
+    if (checkpoints) version.resize(version.size() - checkpoint_suffix.size());
     bool const standby = version.starts_with(farming_standby_schema_prefix);
     bool const collection_schema = version.starts_with(farming_collection_schema_prefix);
     constexpr std::string_view opaque_suffix = "-opaque";
@@ -911,12 +1024,12 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
         version == "ordinary-group-farming-v5" || version == "ordinary-group-farming-v6" || version == "ordinary-group-farming-v7" ||
         version == "ordinary-group-farming-v8" || version == "ordinary-group-farming-v9" || version == "ordinary-group-farming-v10" || opening,
         "unsupported saved farming plan version");
-    FarmingState state;
     state.version = version == "ordinary-group-farming-v3" ? 3 : version == "ordinary-group-farming-v4" ? 4 :
         version == "ordinary-group-farming-v5" ? 5 : version == "ordinary-group-farming-v6" || opening ? 6 :
         version == "ordinary-group-farming-v7" ? 7 : version == "ordinary-group-farming-v8" ? 8 :
         version == "ordinary-group-farming-v9" ? 9 : 10;
     require(!build.empty() && build.size() <= 128, "invalid saved farming producer build");
+    require(state.plot_format.empty() || state.version >= 6, "unsupported farming policy for the saved plot format");
     require(!consecutive || state.version >= 6, "unsupported farming collection policy version");
     if (state.version < 6 && mode != FarmingStateLoad::metadata_only && build != GROW_IDENTITY)
         throw LegacyFarmingPlanBuildError(build);
@@ -962,7 +1075,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     {
         unsigned k = 0, strength = 0;
         in >> k >> strength >> std::quoted(state.applied_update) >> state.policy_revision;
-        require(in && k >= 18 && k <= 28 && !(k & 1) && strength >= 2 && strength <= std::min(17u, k - 3) &&
+        require(in && pos2gpu::supported_plot_parameters(k, strength) &&
             (state.applied_update.empty() || encoded(state.applied_update, 32)) && state.capacity_fill &&
             state.policy_revision && state.policy_revision <= state.revision,
             "invalid saved farming policy identity");
@@ -1041,7 +1154,15 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     {
         FarmingDirectory d;
         auto& p = d.layout; unsigned members, slots, bits, collection; uint64_t rank, lanes;
-        in >> std::quoted(d.directory) >> std::quoted(d.filesystem) >> d.capacity_bytes >> d.resource >>
+        in >> std::quoted(d.directory);
+        if (checkpoints)
+        {
+            in >> std::quoted(d.checkpoint_directory);
+            require(in && (d.checkpoint_directory.empty() ||
+                file_io::is_absolute_path(file_io::native_path(d.checkpoint_directory))),
+                "invalid saved farming checkpoint root");
+        }
+        in >> std::quoted(d.filesystem) >> d.capacity_bytes >> d.resource >>
             std::quoted(d.directory_identity) >> d.identity_resources >> d.identity_resource >> d.identity_epoch >> p.schedule >>
             p.total_members >> p.files >> p.families >> p.group_bytes >> members >> slots >> bits >> collection >> p.fixed_members >> rank >> lanes;
         if (opening)
@@ -1198,6 +1319,7 @@ inline FarmingState parse_farming_state(std::string const& body, uint64_t memory
     require(!opening || std::any_of(state.directories.begin(), state.directories.end(), [](auto const& d) { return d.layout.opening_members; }),
         "saved first-group layout omitted its first assignment");
     require(opaque == farming_opaque_storage(state), "saved farming storage schema differs from its directory profiles");
+    require(checkpoints == farming_checkpoint_roots(state), "saved farming schema differs from its checkpoint bindings");
     require(consecutive == farming_consecutive_collections(state), "saved farming schema differs from its collection schedules");
     require(model == farming_state_model(state), "saved farming model differs from its reader");
     require(standby == farming_standby_policy(state), "saved farming schema differs from its standby policy");
@@ -1212,4 +1334,27 @@ inline FarmingState load_farming_state(std::filesystem::path const& path, uint64
     require(stream_state::stamp(path) == file.stamp, "farming plan changed while loading");
     return state;
 }
+// A plan is replicated across the farm. During one pass keep just the
+// previous decoded plan. Never reuse a path's stamp or allocated block count.
+class FarmingPlanReader
+{
+    FarmingStateReader files_;
+    std::unique_ptr<FarmingState> previous_;
+    uint64_t memory_;
+public:
+    explicit FarmingPlanReader(uint64_t memory) : memory_(memory) {}
+    FarmingState const& read(std::filesystem::path const& path, stream_state::Stamp const& stamp)
+    {
+        auto const& file = files_.read(path, memory_, stamp);
+        if (!previous_ || !files_.repeated())
+        {
+            previous_.reset();
+            previous_ = std::make_unique<FarmingState>(parse_farming_state(file.body, memory_));
+        }
+        require(stream_state::stamp(path) == stamp, "farming plan changed while loading");
+        return *previous_;
+    }
+    FarmingState const& read(std::filesystem::path const& path)
+    { return read(path, stream_state::stamp(path)); }
+};
 } // namespace group_grow

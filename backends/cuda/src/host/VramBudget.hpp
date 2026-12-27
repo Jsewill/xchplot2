@@ -25,9 +25,9 @@ inline std::uint64_t streaming_base_peak_bytes(int k, StreamingTier tier, int st
     // Capacity includes the section overflow allowance, which does not scale
     // as 2^k. Tiny retains a fixed allowance for small-k radix scratch.
     std::uint64_t const fixed_mib = tier == StreamingTier::Tiny ? 24 : 0;
-    int const section_bits = k < 28 ? 2 : k - 26;
-    auto const cap = max_pairs_per_section(k, section_bits) << section_bits;
-    auto const reference_mib = (max_pairs_per_section(28, 2) << 2) >> 20;
+    constexpr int section_bits = plot_format::section_bits;
+    auto const cap = match_phase_capacity(k, section_bits);
+    auto const reference_mib = match_phase_capacity(28, 2) >> 20;
     // The column allocations leave no room for the counter or match
     // offsets. Account for both even when the user requests zero margin.
     if (tier == StreamingTier::Compact || tier == StreamingTier::Minimal) {

@@ -50,7 +50,10 @@ admission and the resources it holds. Use `--construction incremental`,
 `staged`, `merged` or `external` to select a specific method.
 A fresh `--construction external` job needs disk-backed scratch. Use
 `--temp-dir PATH` or allow destination scratch. Both `plan` and
-`fill --plan-only` check that choice. To let xchplot2 choose between RAM
+`fill --plan-only` check whether the first member on each destination
+can get scratch under the current space and write limits. This check
+reserves no disk space. If the preview runs out of scratch, check
+`--temp-capacity-bytes` or add another scratch disk. To let xchplot2 choose between RAM
 and available scratch, keep `--construction auto`. Set `--max-host-ram`
 to limit plotting memory.
 
@@ -88,10 +91,19 @@ Repeat `-t`/`--temp-dir DIR` to offer scratch on additional filesystems, or use
 option or `--`; destinations after `--` are positional arguments.
 If a saved scratch drive goes offline, automatic construction can start fresh
 groups in-file. It keeps the saved scratch policy for when the drive returns.
-An external checkpoint must reopen the original scratch data. A missing drive,
-or another drive mounted at the same path, cannot supply that data.
-To insist on fresh external construction, restore the original drive or
-select other disk scratch for new work with `--temp-dir`.
+
+**If a scratch drive returns under a new path**, point a saved `fill` job at
+the original directory. Include every scratch directory used by the unfinished
+group. For example, if the disk now mounts at `/mnt/new`, run
+
+```sh
+xchplot2 fill /mnt/farm --resume --temp-dir /mnt/new/scratch
+```
+
+Use `--update` in place of `--resume` to save that selection for future groups.
+Keep the private files in place. Recovery checks the identities of the original
+directories and files. A copy or an empty replacement disk cannot resume that
+checkpoint. You can select other scratch disks for fresh groups.
 
 By default, new jobs can use disk-backed destinations for temporary files.
 A RAM-backed directory can receive plots. To use external construction there,
@@ -112,6 +124,10 @@ scratch obligation require an explicit selection for fresh scratch. Existing
 construction checkpoints reopen the scratch directories that hold their data,
 including directories selected for just the interrupted run. New work uses
 the saved scratch policy unless you supply a new selection.
+To finish an interrupted `fill` without offering scratch to new groups,
+use `--destination-temp off` and omit `--temp-dir`. The scratch cap still
+applies to the interrupted group. Keep its drive connected until it finishes.
+
 When you request external construction for a new job, `plan` and `fill` check
 that the scratch directories exist and that any destination used for scratch
 matches the selected media policy.

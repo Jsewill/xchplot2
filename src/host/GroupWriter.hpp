@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -101,27 +102,52 @@ class OrderedWriter
 {
 public:
     explicit OrderedWriter(std::function<void()> notify, std::shared_mutex* shared = nullptr, bool exclusive = false)
-        : notify_(std::move(notify)), shared_(shared), exclusive_(exclusive), thread_([this] { run(); }) {}
+        : notify_(std::move(notify)), shared_(shared), exclusive_(exclusive)
+    {
+        try { thread_ = std::thread([this] { run(); }); }
+        catch (std::system_error const& error)
+        {
+            if (error.code() != std::errc::resource_unavailable_try_again) throw;
+        }
+    }
     ~OrderedWriter()
     {
+        if (!thread_.joinable()) return;
         { std::lock_guard lock(mutex_); stopping_ = true; }
         ready_.notify_one(); room_.notify_all(); thread_.join();
     }
     OrderedWriter(OrderedWriter const&) = delete;
     OrderedWriter& operator=(OrderedWriter const&) = delete;
-    bool has_room() const { std::lock_guard lock(mutex_); return !task_.valid(); }
+    bool has_room() const { std::lock_guard lock(mutex_); return room_locked(); }
     bool busy() const { std::lock_guard lock(mutex_); return active_ || task_.valid(); }
     std::future<void> submit(std::function<void()> operation, bool wait_for_room = false)
     {
         std::packaged_task<void()> task(std::move(operation)); auto result = task.get_future();
+        std::unique_lock lock(mutex_);
+        if (wait_for_room) room_.wait(lock, [this] { return stopping_ || room_locked(); });
+        group_tools::require(!stopping_ && room_locked(), "destination writer queue is full");
+        if (thread_.joinable())
         {
-            std::unique_lock lock(mutex_);
-            if (wait_for_room) room_.wait(lock, [this] { return stopping_ || !task_.valid(); });
-            group_tools::require(!stopping_ && !task_.valid(), "destination writer queue is full"); task_ = std::move(task);
+            task_ = std::move(task); lock.unlock(); ready_.notify_one();
         }
-        ready_.notify_one(); return result;
+        else
+        {
+            // A thread limit can prevent a new drive from getting a writer.
+            // Keep the same exclusivity, failure reporting and wakeup.
+            active_ = true; lock.unlock(); consume(task); room_.notify_one();
+        }
+        return result;
     }
 private:
+    bool room_locked() const { return thread_.joinable() ? !task_.valid() : !active_; }
+    void consume(std::packaged_task<void()>& task)
+    {
+        if (!shared_) task();
+        else if (exclusive_) { std::unique_lock lock(*shared_); task(); }
+        else { std::shared_lock lock(*shared_); task(); }
+        { std::lock_guard lock(mutex_); active_ = false; }
+        notify_();
+    }
     void run()
     {
         for (;;)
@@ -134,11 +160,7 @@ private:
                 task = std::move(task_); active_ = true;
             }
             room_.notify_one(); notify_();
-            if (!shared_) task();
-            else if (exclusive_) { std::unique_lock lock(*shared_); task(); }
-            else { std::shared_lock lock(*shared_); task(); }
-            { std::lock_guard lock(mutex_); active_ = false; }
-            notify_();
+            consume(task);
         }
     }
     std::function<void()> notify_;

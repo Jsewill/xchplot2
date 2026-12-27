@@ -152,6 +152,7 @@ impl UndoWindow {
 
 fn show_invoice(
     ctx: &ContextHost,
+    buyer: &Customer<'_>,
     chain: Chain<'_>,
     ticket: &Ticket<'_>,
     index: usize,
@@ -162,11 +163,16 @@ fn show_invoice(
     let id = short(order.id()?);
     let (asset, amount, dest, what) = if waiting_note {
         let fee = ticket.fee_note.as_ref().context("Missing fee address")?;
+        let file = if order.payment == Payment::Wallet {
+            format!(" for verified file {} of {}", index + 1, order.units())
+        } else {
+            String::new()
+        };
         (
             Asset::Xch,
             order.fee_allowance,
             fee.puzzle_hash,
-            "1 of 2 · TXCH network allowance only. Wait for the CAT address.".to_owned(),
+            format!("1 of 2 · TXCH network allowance only{file}. Wait for the CAT address."),
         )
     } else {
         let label = if order.is_fill() {
@@ -194,6 +200,14 @@ fn show_invoice(
         Chain::Local(node) => node.rates().and_then(|r| r.wallet(asset)),
         Chain::Demo => Ok(0),
     };
+    // The fill can finish or lose its temporary drive while the allowance
+    // confirms. Recheck before each address, never to reconcile a payment.
+    if order.is_fill() {
+        super::fill::check_invoice(ctx, buyer)
+            .context("The fill cannot receive work. Do not send funds.")?;
+    } else {
+        buyer.record.buyer()?.destination.check(ctx)?;
+    }
     // Keep the payment and address together, including concurrent orders.
     let _out = io::stdout().lock();
     println!("\nOrder {id} · {what} · {:?}", order.offer().network);
@@ -248,12 +262,13 @@ fn funding(
     engine: &Engine,
     single_order: bool,
 ) -> Result<Option<Coin>> {
-    let record = &mut buyer.record;
-    let order = &record.request.body;
+    let mut reconfirm = buyer.needs_reservation_check();
+    let order = &buyer.record.request.body;
     let ticket = Ticket::new(order, index)?;
-    let id = short(record.id()?);
+    let id = short(buyer.record.id()?);
     let end = if order.payment == Payment::Escrow {
-        record
+        buyer
+            .record
             .reservation
             .as_ref()
             .context("Missing reservation")?
@@ -273,27 +288,35 @@ fn funding(
             now() < end,
             "Payment window closed. Do not send funds. Check market status for the recorded order."
         );
-        let expected = record.buyer()?.confirming.map(|c| c.coin_id());
-        let expected_fee = record.buyer()?.confirming_allowance.map(|c| c.coin_id());
+        let expected = buyer.record.buyer()?.confirming.map(|c| c.coin_id());
+        let expected_fee = buyer
+            .record
+            .buyer()?
+            .confirming_allowance
+            .map(|c| c.coin_id());
         let observed = chain.observed(&ticket, expected, expected_fee)?;
         let payment = observed.payment.as_ref();
         let note = observed.allowance.as_ref();
         ensure!((expected.is_none() || payment.is_some()) && (expected_fee.is_none() || note.is_some()),
             "Payment disappeared from the chain. Do not send more. Check the transaction and resume after it confirms.");
         if (payment.is_some() && expected.is_none()) || (note.is_some() && expected_fee.is_none()) {
-            let b = record.local.as_mut().context("Missing buyer profile")?;
+            let b = buyer
+                .record
+                .local
+                .as_mut()
+                .context("Missing buyer profile")?;
             b.confirming = payment.map(|p| p.coin);
             b.confirming_allowance = note.map(|d| d.coin);
-            record.save(buyer.store)?;
+            buyer.record.save(buyer.store)?;
         }
         if payment.is_some_and(|p| p.spent) || note.is_some_and(|p| p.spent) {
             window = None;
             if returned(chain, order, &observed)? {
-                let local = record.buyer_mut()?;
+                let local = buyer.record.buyer_mut()?;
                 local.confirming = None;
                 local.confirming_allowance = None;
-                record.cancelled = true;
-                record.save(buyer.store)?;
+                buyer.record.cancelled = true;
+                buyer.record.save(buyer.store)?;
                 return Ok(None);
             }
             if !returning {
@@ -344,9 +367,19 @@ fn funding(
                     detected = Some(d.coin.coin_id());
                 }
             } else if printed != Some(waiting_note) {
-                record.buyer()?.destination.check(ctx)?;
-                show_invoice(ctx, chain, &ticket, index, end, waiting_note)?;
+                if reconfirm {
+                    // A recorded payment, pending undo or refund must remain
+                    // inspectable even if the original provider is offline.
+                    buyer.confirm_reservation()?;
+                    reconfirm = false;
+                    // Recheck the chain and expiry after the network call.
+                    continue;
+                }
+                show_invoice(ctx, buyer, chain, &ticket, index, end, waiting_note)?;
                 printed = Some(waiting_note);
+                // The seller may have stopped while the separate TXCH
+                // allowance confirmed. Check again before requesting a CAT.
+                reconfirm = waiting_note;
             }
         }
         io::stdout().flush()?;
@@ -364,23 +397,32 @@ fn funding(
     }
 }
 
-// A provider can settle and exit before its last reply arrives. Check the
-// exact coin and payout for the last invoice, in either payment mode.
-fn reconcile_final_receipt(buyer: &mut Customer<'_>, chain: Chain<'_>) -> Result<()> {
+// A provider can close an order and exit before its last reply arrives.
+// Only a confirmed spend of the exact invoice for the authorized amount
+// can stand in for its acknowledgment.
+fn reconcile_payment(buyer: &mut Customer<'_>, chain: Chain<'_>) -> Result<()> {
     let Chain::Local(node) = chain else {
         return Ok(());
     };
     let record = &mut buyer.record;
     let order = record.order();
-    if !record.finished() || record.buyer()?.delivered_receipts == record.completed.len() {
+    let acknowledged = record.buyer()?.delivered_receipts;
+    let (index, funding) = if acknowledged < record.completed.len() {
+        ensure!(
+            acknowledged + 1 == record.completed.len(),
+            "Check the saved payment history before resuming."
+        );
+        (
+            acknowledged,
+            record.completed[acknowledged].acceptance.body.deposit,
+        )
+    } else if let Some(coin) = record.deposit.filter(|_| !record.finished()) {
+        // A seller can also settle a partially filled prepaid order after
+        // acknowledging the last receipt, while the buyer is offline.
+        (0, coin)
+    } else {
         return Ok(());
-    }
-    let index = record.buyer()?.delivered_receipts;
-    ensure!(
-        index + 1 == record.completed.len(),
-        "Check the saved payment history before resuming."
-    );
-    let funding = record.completed[index].acceptance.body.deposit;
+    };
     let ticket = Ticket::new(order, index)?;
     let deposits = node.deposits(&ticket)?;
     if let Some(coin) = deposits
@@ -392,35 +434,60 @@ fn reconcile_final_receipt(buyer: &mut Customer<'_>, chain: Chain<'_>) -> Result
             coin.confirmed,
             "The deposit has been spent. Wait for confirmation, then resume."
         );
+        let prepaid = order.payment == Payment::Escrow;
+        let expected = if prepaid {
+            record.authorized()?
+        } else {
+            ticket.principal
+        };
         ensure!(
-            node.outcome(order, coin, false)?.paid == ticket.principal,
+            node.outcome(order, coin, false)?.paid == expected,
             "The deposit closed for a different amount. Review market status --chain."
         );
         record.buyer_mut()?.delivered_receipts = record.completed.len();
+        record.cancelled = prepaid && !record.finished();
         record.save(buyer.store)?;
-        println!(
-            "The full payout is confirmed on your node. No need to reconnect to the provider."
-        );
+        if record.cancelled {
+            println!(
+                "Order {} stopped · {}s accepted  {}/{}. Your node confirmed settlement. Do not pay again.",
+                short(record.id()?), record.order().unit(), record.completed.len(), record.order().units()
+            );
+        } else if record.finished() {
+            println!(
+                "The full payout is confirmed on your node. No need to reconnect to the provider."
+            );
+        }
     }
     Ok(())
 }
 
 pub fn run(
     ctx: &ContextHost,
-    engine: &Engine,
     buyer: &mut Customer<'_>,
     chain: Chain<'_>,
     single_order: bool,
 ) -> Result<()> {
     let id = short(buyer.record.id()?);
     let demo = matches!(chain, Chain::Demo);
-    reconcile_final_receipt(buyer, chain)?;
+    ensure!(!buyer.record.cancelled, "This order was stopped");
+    reconcile_payment(buyer, chain)?;
     buyer.send_receipts()?;
-    if buyer.record.finished() {
+    if buyer.record.finished() || buyer.record.cancelled {
         return Ok(());
     }
-    ensure!(!buyer.record.cancelled, "This order was stopped");
-    buyer.record.buyer()?.destination.check(ctx)?;
+    buyer.record.order().offer().check_format()?;
+    // A signed receipt can outlive the fill and its temporary drive.
+    // Only a new delivery needs a verifier and working space.
+    let local = buyer.record.buyer()?;
+    local.destination.check(ctx)?;
+    let temp = match &local.target {
+        Target::Plots(_) => demo.then_some(local.destination.path.as_path()),
+        Target::Fill { staging, .. } => {
+            staging.check(ctx)?;
+            Some(staging.path.as_path())
+        }
+    };
+    let engine = &plot::engine(ctx, temp)?;
     let farm = buyer
         .record
         .order()
@@ -471,7 +538,7 @@ pub fn run(
         }
         io::stdout().flush()?;
         let recovered = match &record.pending {
-            Some(delivery) => plot::recover(engine, &expected, order, index, delivery, local)?,
+            Some(delivery) => plot::recover(engine, order, index, delivery, local)?,
             None => None,
         };
         let (path, file) = if let Some(existing) = recovered {
@@ -491,10 +558,7 @@ pub fn run(
             let local = record.buyer()?;
             let delivery = record.pending.as_ref().context("Missing signed delivery")?;
             if !demo {
-                println!(
-                    "Receiving {} bytes directly from the provider…",
-                    delivery.body.bytes
-                );
+                println!("Receiving {} bytes from the provider…", delivery.body.bytes);
             }
             let part = plot::receive(
                 ctx,

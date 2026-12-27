@@ -54,6 +54,19 @@ public:
     }
 
     void release(Slab slab) { free_.push_back(std::move(slab)); }
+    // At a phase barrier the writer can claim part of this pool's budget.
+    // Drop only idle pages. Live table blocks must keep their addresses.
+    void set_limit(size_t slabs)
+    {
+        auto const live = allocated_ - free_.size();
+        if (live > slabs) throw std::length_error("CPU match tables exceed the admitted RAM budget");
+        if (slabs < allocated_) {
+            free_.resize(slabs - live);
+            allocated_ = slabs;
+        }
+        limit_ = slabs;
+    }
+
     uint64_t available() const { return uint64_t(limit_ - allocated_ + free_.size()) * bytes_; }
     bool fallback() const { return fallback_.load(std::memory_order_relaxed); }
 

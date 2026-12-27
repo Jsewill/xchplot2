@@ -36,6 +36,7 @@
 #include <linux/fiemap.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #endif
 #endif
 
@@ -716,8 +717,11 @@ inline int allocate_file(int fd, int mode, Offset offset, Offset bytes) { return
 #endif
 inline int rename_no_replace_at(int from_directory, char const* from, int to_directory, char const* to)
 {
-#ifdef __linux__
+#if defined(__linux__) && defined(__GLIBC__)
     return ::renameat2(from_directory, from, to_directory, to, RENAME_NOREPLACE);
+#elif defined(__linux__) && defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+    // musl exposes the kernel operation without a libc wrapper.
+    return int(::syscall(SYS_renameat2, from_directory, from, to_directory, to, RENAME_NOREPLACE));
 #elif defined(__APPLE__)
     return ::renameatx_np(from_directory, from, to_directory, to, RENAME_EXCL);
 #else
@@ -732,7 +736,20 @@ template <typename Path> inline int rename_file(Path const& from, Path const& to
 template <typename Path> inline int unlink_file(Path const& path) { return ::unlink(native_path(path).c_str()); }
 template <typename Path> inline int remove_directory(Path const& path) { return ::rmdir(native_path(path).c_str()); }
 template <typename Path> inline int make_directory(Path const& path, unsigned mode = 0700) { return ::mkdir(native_path(path).c_str(), mode); }
-inline int temp_file(char* pattern) { return ::mkstemp(pattern); }
+inline int temp_file(char* pattern)
+{
+    // A child must not retain a writer lock or an unlinked scratch file.
+#ifdef __linux__
+    return ::mkostemp(pattern, close_on_exec);
+#else
+    int const fd = ::mkstemp(pattern);
+    if (fd < 0 || !::fcntl(fd, F_SETFD, FD_CLOEXEC)) return fd;
+    int const error = errno;
+    ::close(fd); ::unlink(pattern);
+    errno = error;
+    return -1;
+#endif
+}
 #endif
 
 // Only for completed regular files under a disposable private temporary name.

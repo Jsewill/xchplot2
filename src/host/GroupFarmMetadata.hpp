@@ -1353,7 +1353,9 @@ inline bool require_unmanaged_group_directory(std::filesystem::path const& direc
                 else require(!farm_name, "this output belongs to a saved farming job; use fill with its saved job");
             }
         }
-        if (!check || (output.empty() && !farm_name)) break;
+        // Directory rollover can collide with a parent job even in the
+        // standalone writer, where no per-file identity callback is installed.
+        if (!farm_name && (!check || output.empty())) break;
         auto parent = pos2gpu::storage_parent_path(current);
         if (parent == current) break;
         current = std::move(parent);
