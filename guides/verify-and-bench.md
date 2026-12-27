@@ -172,7 +172,7 @@ two passes with `tiny-replay-halves` or four with `tiny-replay-quarters`.
 For example, the suffix `-ranges2` means four passes for one plot
 with `tiny-replay-halves` and eight with `tiny-replay-quarters`.
 
-In development builds after 0.17.0, `-indexed` means rows share
+In 0.18.0 and later, `-indexed` means rows share
 common bits to fit more of the table in memory. The separate
 `-prefix` label means a smaller search index saved VRAM. With
 `-tiles`, the GPU sends one piece of the sorted output at a time

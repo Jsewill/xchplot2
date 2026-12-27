@@ -316,8 +316,8 @@ Prefer the automatically saved manifest for recovery; see
 
 An earlier GPU batch implementation could write fragments using a previous
 row's k-size or strength while recording the requested values in the header.
-If you used a mixed grouped GPU manifest with that version, use a
-[current source build](../INSTALL.md#build-from-source) to run
+If you used a mixed grouped GPU manifest with that version, use
+[xchplot2 0.18.0 or later](../INSTALL.md#binary-archives) to run
 `xchplot2 verify FILE --full` on every completed output. The 0.17.0
 archive doesn't check coverage per member. Look for
 `OK (full proof validation)` and confirm that the sample covered every

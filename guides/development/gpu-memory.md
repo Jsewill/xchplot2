@@ -171,7 +171,7 @@ The planner estimates relative read traffic from the number of scans
 and the original row widths. It considers the space saved by packing
 rows when deciding which layouts fit.
 
-In development builds after 0.17.0, the planner can also store a
+Since 0.18.0, the planner can also store a
 12-bit prefix once for all the rows that share it. The GPU counts
 rows by prefix, computes their starting positions and places the
 rows together. The resulting end positions let it recover the prefix

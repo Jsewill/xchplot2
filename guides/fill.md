@@ -87,8 +87,8 @@ xchplot2 fill /mnt/farm --no-replot -f FARMER_KEY -c POOL_ADDRESS
 [Add a remote worker](../README.md#fill-drives-with-one-remote-worker) · [Watch progress](dashboard.md)
 
 Joining your own workers is free. You can also [hire a worker for a limited
-number of members](paid-compute.md#hire-a-worker-for-a-running-fill) in an
-experimental source build. This requires a separate order and test coins.
+number of members](paid-compute.md#hire-a-worker-for-a-running-fill).
+This experimental option requires a separate order and test coins.
 
 When several destinations are supplied for an ordinary new job, `plan` and
 `fill` can start on drives with room above `--leave-free`. They name each
@@ -132,7 +132,7 @@ to the command or use a path list. Entries supplied with `--paths-from` or
 `--paths0-from` always name exact directories. You can also set `discover-drives` or
 `paths-from` in the `[fill]` section of your configuration file. An explicit
 destination [replaces the configured selection](configuration.md#choose-a-different-destination)
-in the current source build. The 0.17.0 archive can include both.
+in 0.18.0 and later. The 0.17.0 archive can include both.
 Bash can expand globs, braces and arrays before running xchplot2.
 
 ```bash

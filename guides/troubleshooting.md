@@ -29,8 +29,8 @@ You can fill a new destination without installing Chia on the plotter.
 **Chia CLI**. Check that the account can read `config/config.yaml` under
 `--chia-root DIR` and run the file selected by `--chia-executable FILE`.
 
-**Moving a job between machines?** With a
-[current source build](../INSTALL.md#build-from-source), run
+**Moving a job between machines?** With
+[xchplot2 0.18.0 or later](../INSTALL.md#binary-archives), run
 `xchplot2 doctor DIR` on the new machine. The 0.17.0 download predates
 the plot format check. If the saved job needs a different format, follow
 the inspection command under **Saved job**. Use a matching build to
@@ -226,7 +226,7 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
 
 - **The Linux desktop froze or restarted during plotting.** Save any
   existing driver messages before rebooting. From a source checkout
-  with the post-0.17.0 diagnostic script, run
+  with the 0.18.0 diagnostic script, run
   `bash scripts/collect-gpu-diag.sh --logs-only`. This reads the current
   boot's kernel messages without starting a plot or opening the GPU.
   If you rebooted after the reset, add `--boot -1` to read the previous
@@ -266,7 +266,7 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   Minimal completed the benchmark](measurements/gpus.md#december-17-intel-arc-b580).
   If you need Tiny, use a build with the
   [bounded Level Zero transfers](development/gpu-memory.md#minimal-tiny-and-pinned)
-  introduced after 0.17.0. The plotter selects them automatically.
+  introduced in 0.18.0. The plotter selects them automatically.
 
   If Level Zero reports device loss (`ze:1879048193`), check the kernel
   journal for an engine reset. To finish a saved batch on the CPU, run
@@ -298,7 +298,7 @@ Resume through an available destination with `xchplot2 fill DIR`. Preserve the s
   these errors came first. The process crashed after the reset began.
   The log showed no SDMA0 page fault. Avoid rerunning the benchmark on
   a display GPU. The 32 MiB writer window for Linux `gfx1030` k28 plots
-  in builds after 0.17.0 is a precaution. The cause remains unconfirmed.
+  in 0.18.0 is a precaution. The cause remains unconfirmed.
 
 - **Radeon RX 6700 XT on Linux**. Ordinary k26 and k28 plotting uses a 32 MiB
   pinned transfer window and pageable writer slots on `gfx1031`. The

@@ -3,8 +3,7 @@
 To try the plotter on the phone alone, [open the browser demo](https://jsewill.github.io/xchplot2/#try).
 
 To check the phone's work on your computer or pair an Android worker, use
-the [current desktop source build](../INSTALL.md#build-from-source).
-The 0.17.0 download doesn't include `phone`. If you installed native CUDA
+[xchplot2 0.18.0 or later](../INSTALL.md#binary-archives). If you installed native CUDA
 with Cargo or CMake, use `xchplot2-cuda` in place of `xchplot2` throughout
 this guide.
 

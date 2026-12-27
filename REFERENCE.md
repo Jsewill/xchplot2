@@ -6,7 +6,7 @@
 > This format works on testnet11. These plots will not be valid on Chia
 > mainnet. Replotting can permanently delete existing plots.
 
-This guide describes the current [source build](INSTALL.md#build-from-source).
+This guide describes xchplot2 0.18.0.
 If you use a release archive, [select its tag](https://github.com/Jsewill/xchplot2/tags)
 on GitHub to read the matching reference.
 Run `xchplot2 --help` for the command list or `xchplot2 COMMAND --help`
@@ -33,9 +33,9 @@ substitute `xchplot2-cuda`.
 | [`status`](guides/manage-a-fill.md) | Inspect a saved job | A directory in the job, a plan or a manifest. |
 | [`compute`](guides/compute.md) | Join, use or manage a compute pool | A [compute subcommand](#shared-compute). A worker needs no plotting keys. |
 | [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
-| [`practice`](guides/first-plot.md) | Make and check one small CPU plot offline | Current source build. Optional `--keep FILE.gplot` saves a new file. |
-| [`phone`](guides/phone.md) | Connect a phone by QR code | Current source build and trusted LAN. Optional `--address IP`, `--port PORT`, `--broker IP:PORT` and `--apk FILE`. |
-| [`market`](#paid-compute) | Buy or offer plotting time with test coins | Current source build. The [local demo](guides/paid-compute.md) needs no wallet or keys. |
+| [`practice`](guides/first-plot.md) | Make and check one small CPU plot offline | Optional `--keep FILE.gplot` saves a new file. |
+| [`phone`](guides/phone.md) | Connect a phone by QR code | Trusted LAN. Optional `--address IP`, `--port PORT`, `--broker IP:PORT` and `--apk FILE`. |
+| [`market`](#paid-compute) | Buy or offer plotting time with test coins | The [local demo](guides/paid-compute.md) needs no wallet or keys. |
 | [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
 | [`verify`](#verification) | Check a file or scan a directory | A plot file, or a directory with `--recursive`. |
 | [`doctor`](#diagnostics) | Check this machine and its connections | No keys required. Directories are optional. |
@@ -618,8 +618,8 @@ Use `xchplot2 verify [OPTIONS] [--] FILE` to check one plot or
 [`xchplot2 verify DIR --recursive`](guides/check-a-plot.md#check-a-directory)
 to scan a directory. Neither requires farming keys.
 
-**0.17.0 archive users** should use a current source build for per-member
-coverage and progress reporting. The archive can report `OK` even if the
+**Upgrading from 0.17.0?** Recheck groups with 0.18.0 for per-member
+coverage and progress reporting. The older version can report `OK` even if the
 sample misses a member. See [Check a finished plot](guides/check-a-plot.md).
 
 | Option | Default | Effect |

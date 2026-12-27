@@ -393,8 +393,8 @@ CUDA and with the CUDA, HIP and Level Zero backends in the SYCL build.
 Leave the tier on automatic or choose `--tier tiny`. A numeric RAM
 limit still allows spill on other layouts.
 
-**Short on system RAM but have several GiB of free VRAM?** Development
-builds after 0.17.0 can send the writer one small piece of a k28 plot
+**Short on system RAM but have several GiB of free VRAM?** The plotter
+can send the writer one small piece of a k28 plot
 at a time. Try a single plot with 512 MiB for the worker. Leave the
 VRAM limit off to let the plotter use the space available on the GPU.
 
@@ -408,8 +408,8 @@ The [smallest tested RAM budgets](measurements/gpus.md#plotting-with-less-than-1
 depend on the build and the GPU. Neither limit covers the whole system.
 A RAM drive also needs about 0.94 GiB per output file.
 
-**Filling a drive or building a group?** In development builds after
-0.17.0, grouped `plot` and `fill` can also use replay. Leave room in
+**Filling a drive or building a group?** Grouped `plot` and `fill`
+can also use replay. Leave room in
 system RAM for the group builder as well as the GPU tables. For example,
 an 8 GiB host budget and a 512 MiB plotting VRAM limit worked for a
 two-member k28 group on NVIDIA. The producer line shows **Tiny packed**
@@ -431,7 +431,7 @@ rebuilding the same tables for each output range.
 xchplot2 bench -d gpu0 -k 28 -s 2 -n 1 --warmup 0 --max-host-ram 4GiB --max-vram 1GiB --no-auto-spill -o . -v
 ```
 
-In development builds after 0.17.0, the planner estimates how much
+The planner estimates how much
 data each layout needs to read. Two passes can be faster than one
 if the GPU can read larger pieces of each table. Compare seconds
 per plot before adjusting the limits. The reported VRAM
@@ -444,7 +444,7 @@ member. This can take several minutes. Before you start a long job,
 try the same benchmark with more host RAM or VRAM if you have it.
 
 **If you only have 1 GiB of each for plotting**, try the experimental
-k28 path in a development build after 0.17.0. It can take several minutes
+k28 path below. It can take several minutes
 per member. Use a writable directory with room for the finished plot.
 On a RAM drive, the output needs about 0.94 GiB of additional system RAM.
 

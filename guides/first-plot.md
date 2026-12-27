@@ -15,8 +15,8 @@ window to discard it. Practice plots can't be farmed.
 If you installed native CUDA with Cargo or CMake, use `xchplot2-cuda`
 in place of `xchplot2` throughout this guide.
 
-Run `xchplot2 --help` in a terminal. If it lists `practice`, as in the
-[current source build](../INSTALL.md#build-from-source), run this offline check.
+With [xchplot2 0.18.0 or later](../INSTALL.md#binary-archives), run this
+offline check in a terminal.
 
 ```bash
 xchplot2 practice

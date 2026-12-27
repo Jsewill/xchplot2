@@ -1,6 +1,6 @@
 # Try paid plotting
 
-Use a [current desktop source build](../INSTALL.md#build-from-source).
+Use [xchplot2 0.18.0 or later](../INSTALL.md#binary-archives).
 **Experimental, test coins only.** The payment contract hasn't been
 independently audited. This plot format is for testing.
 
@@ -16,6 +16,10 @@ Chia, a wallet or plotting keys.
 To lend a computer to your own farm for free, use
 [`compute join`](compute.md). A regular `fill` never spends coins or
 lists your hardware for hire.
+
+On [Apple Silicon](../INSTALL.md#apple-silicon), use single-member files
+and connect through a pool or invitation. Hiring for a running fill and
+discovering offers on the LAN require Linux or Windows.
 
 ## Try Switchboard
 

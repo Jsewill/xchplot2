@@ -52,7 +52,7 @@ In Terminal, open the download directory. If you chose a newer version,
 change the filename below. Keep the extracted `bin` and `lib` folders together.
 
 ```zsh
-archive=xchplot2-0.17.0-macos-aarch64-metal.zip
+archive=xchplot2-0.18.0-macos-aarch64-metal.zip
 shasum -a 256 -c "$archive.sha256" && unzip -q "$archive" &&
   cd "${archive%.zip}" && ./bin/xchplot2 --version
 ```
@@ -147,6 +147,26 @@ leave it stopped. The new plot format warning does not block deletion.
    [identify the format the job needs](guides/troubleshooting.md#check-this-machine)
    and use a matching build.
 
+**Upgrading from 0.17.0?** Check these before restarting unattended work.
+
+- **Preview the drives.** An explicit path, drive search or path list now
+  [replaces the configured selection](guides/configuration.md#choose-a-different-destination).
+  Supply all the paths you want together and check `fill --plan-only`.
+  Saved jobs keep their recorded drives. New plans use
+  [schema 14](guides/fill.md#locate-and-back-up-job-records). Keep a compatible
+  build if you move a job or roll back.
+- **Check replot limits.** Resuming a migration now enforces configured
+  [early deletion limits](guides/replot.md) and exclusions. Use
+  `fill --no-replot` to prevent a saved replot from resuming.
+- **Check one-member scripts.** For a new local plot, `--group-members 1`
+  alone now uses the single-member writer. Add `--construction auto` if
+  you need grouped construction. [Saved manifests](guides/plot.md#resume-from-a-manifest)
+  keep their original method.
+- **Recheck groups.** An older `OK` could cover only some members. Run
+  [`verify FILE --full`](guides/check-a-plot.md) again, especially for
+  [GPU batches with different k-sizes or strengths](guides/plot.md#batch-manifests).
+  If a sample misses a member, retry with more trials.
+
 **Coming from 0.15.0?** Check scripts that set `--collection`. Since 0.15.1, for new `plan` and `fill` jobs,
 `--collection 7` starts each drive at `m007`, then advances to `m008` for
 the next file. [Folders on the same drive share the sequence](guides/farm-layout.md#start-a-collection-sequence-on-each-drive).
@@ -223,8 +243,8 @@ docker run --rm ghcr.io/jsewill/xchplot2:latest --version
 
 | Choose | Latest stable | Pin to a release |
 |---|---|---|
-| SYCL for AMD, Intel, NVIDIA or mixed GPUs | `latest` | `0.17.0` |
-| Native CUDA for NVIDIA | `cuda` | `0.17.0-cuda` |
+| SYCL for AMD, Intel, NVIDIA or mixed GPUs | `latest` | `0.18.0` |
+| Native CUDA for NVIDIA | `cuda` | `0.18.0-cuda` |
 
 Both include the CPU plotter. Pin a version for long jobs so a restart uses
 the same release. To preview a layout without a GPU or plotting keys,
@@ -237,7 +257,7 @@ mkdir -p -m 700 "$state"
 docker run --rm --hostname "$(hostname)" --user "$(id -u):$(id -g)" \
   --mount type=bind,src="$state",dst=/home/ubuntu \
   --mount type=bind,src=/mnt/farm,dst=/farm \
-  ghcr.io/jsewill/xchplot2:0.17.0 plan /farm --devices cpu
+  ghcr.io/jsewill/xchplot2:0.18.0 plan /farm --devices cpu
 ```
 
 Check the listed destinations before [starting a fill](guides/fill.md).
@@ -624,7 +644,7 @@ one target at a time. For example, `cargo build --workspace --release --locked -
 builds both packages in sequence.
 
 **From Git**, name the package after the repository URL. Run either line
-or both. Add `--tag v0.17.0` to install this release.
+or both. Add `--tag v0.18.0` to install this release.
 
 ```bash
 cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2
@@ -886,8 +906,9 @@ cmake --install build-cuda --prefix "$HOME\xchplot2"
 ```
 
 For ARM64, use the ARM64 developer prompt and C++ tools, CUDA 13.4.2,
-and Rust's `stable-aarch64-pc-windows-msvc` toolchain. The Windows
-release builds use CMake 4.4. Cargo installation is Linux-only.
+and Rust's `stable-aarch64-pc-windows-msvc` toolchain. Install LLVM/Clang
+and make sure `clang-cl` is on `PATH` for the Rust dependencies. The
+Windows release builds use CMake 4.4. Cargo installation is Linux-only.
 
 ### Windows release packaging
 

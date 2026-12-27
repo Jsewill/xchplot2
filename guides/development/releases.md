@@ -125,8 +125,8 @@ copies the exact release digest to `latest` or `cuda` if the release is
 still the latest. To verify a published version, use the GitHub CLI.
 
 ```bash
-gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.17.0 --repo Jsewill/xchplot2
-gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.17.0-cuda --repo Jsewill/xchplot2
+gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.18.0 --repo Jsewill/xchplot2
+gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.18.0-cuda --repo Jsewill/xchplot2
 ```
 
 ## Reissue a published version

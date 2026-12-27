@@ -59,7 +59,7 @@ destinations. Remove unwanted path lists and drive searches from the
 configuration you use for the job. Preview the same command with
 `fill --plan-only` and check the selected drives.
 
-In the current source build, an explicit directory, drive search, path list or saved job replaces the
+In 0.18.0 and later, an explicit directory, drive search, path list or saved job replaces the
 configured selection. For example, if `[fill]` sets `paths-from = "farm.txt"`,
 `xchplot2 fill --plan-only /disk-a/plots` previews just the selection under
 `/disk-a/plots`. To include both, pass `--paths-from farm.txt` on that command
@@ -85,7 +85,7 @@ yourself, the preview default still applies.
 
 ### Work on an existing job
 
-In the current source build, you can leave your defaults for new jobs in
+You can leave your defaults for new jobs in
 place. A saved plan supplies its own action. Use `fill --resume DIR` to
 require a saved job, even if your usual command starts a new replot.
 To restore missing groups without adding more, run `fill --repair-only DIR`

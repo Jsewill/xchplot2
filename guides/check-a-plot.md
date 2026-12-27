@@ -5,7 +5,7 @@ Use this when a group has been published, you have moved a file, or a later plot
 ## Sample full proofs
 
 **Using the 0.17.0 archive?** Its `OK` can cover only part of a group.
-To check every member, use a [current source build](../INSTALL.md#build-from-source)
+To check every member, use [xchplot2 0.18.0 or later](../INSTALL.md#binary-archives)
 for verification. You can leave the plot files where they are.
 
 Replace `/mnt/plots/NAME.gplot` with the path to one completed file. This command reads the file and samples 100 random challenges.
