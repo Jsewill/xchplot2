@@ -988,7 +988,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
             }
             return minimum_storage->problem(plan, UINT64_MAX, true);
         };
-        auto budget = [&](int id, StreamingTier) {
+        auto budget = [&](int id, StreamingTier) -> std::pair<size_t, size_t> {
             bind_current_device(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
             if (plot_runtime_options().check_vram) {
@@ -1003,7 +1003,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
             auto const host_cap = opts.has_max_host_ram ? opts.max_host_ram : UINT64_MAX;
             if (auto plan = prefer_replay(opts, k, strength, requested, host_cap, mem)) {
                 host_floors[id] = plan.host_budget();
-                return std::pair{mem.free_bytes, resident::replay::peak(strength, plan)};
+                return {mem.free_bytes, resident::replay::peak(strength, plan)};
             }
             std::string spill_problem;
             auto const fit = std::find_if(native_tiers.begin(), native_tiers.end(), [&](StreamingTier t) {
@@ -1029,7 +1029,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
             host_floors[id] = minimum.resident;
             if (minimum.disk_extent && !strict_minimum)
                 disk_floor_inputs.emplace(id, pin);
-            return std::pair{mem.free_bytes, pool_fits ? pool_bytes : layout.peak};
+            return {mem.free_bytes, pool_fits ? pool_bytes : layout.peak};
         };
         std::vector<std::string> dropped;
         device_ids = usable_batch_devices(opts, device_ids, budget, &dropped, &selection.lost);

@@ -1677,7 +1677,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
             }
             return minimum_storage->problem(plan, UINT64_MAX, true);
         };
-        auto budget = [&](int id, StreamingTier) {
+        auto budget = [&](int id, StreamingTier) -> std::pair<size_t, size_t> {
             sycl_backend::set_current_device_id(id);
             auto const mem = query_device_memory(); // creates the queue and checks dispatch
             if (plot_runtime_options().check_vram) {
@@ -1691,7 +1691,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
             if (auto plan = prefer_replay(opts, k, strength, requested, worker_ram, mem)) {
                 device_ram[id] = 0;
                 host_floors[id] = plan.host_budget();
-                return std::pair{mem.free_bytes, resident::replay::peak(strength, plan)};
+                return {mem.free_bytes, resident::replay::peak(strength, plan)};
             }
             size_t const pool_bytes = requested ? 0 : GpuBufferPool::sizing_for_budget(k, false, strength, mem.free_bytes).device_bytes();
             auto pool_budget = mem.free_bytes;
@@ -1720,7 +1720,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
             } else if (minimum.spilled_bytes) {
                 disk_floor_inputs.emplace(id, pin);
             }
-            return std::pair{device_budget, peak};
+            return {device_budget, peak};
         };
         std::vector<std::string> dropped;
         device_ids = usable_batch_devices(opts, device_ids, budget, &dropped, &selection.lost);
