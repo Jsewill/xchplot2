@@ -756,7 +756,7 @@ def check_broker_signals(command, root):
 
 def check(binary, root, service_manager=False):
     services = []
-    manager_server = None
+    manager_cleanup = ExitStack()
     worker_address = None
     sequence = 0
     directories = {name: root / name for name in ("authority", "worker", "owner")}
@@ -3232,10 +3232,16 @@ def check(binary, root, service_manager=False):
                             managed[unit] = process
                 self.wfile.write(str(result).encode())
 
-        manager_server = socketserver.TCPServer(("127.0.0.1", 0), ManagerRequest)
+        # Only the fake systemctl needs this socket. Keep it out of TCP
+        # discovery and independent of the length of the scratch path.
+        manager_dir = manager_cleanup.enter_context(tempfile.TemporaryDirectory(prefix="xchplot2-manager-"))
+        manager_socket = str(Path(manager_dir) / "systemctl.sock")
+        manager_server = manager_cleanup.enter_context(socketserver.UnixStreamServer(manager_socket, ManagerRequest))
         threading.Thread(target=manager_server.serve_forever, daemon=True).start()
+        manager_cleanup.callback(manager_server.shutdown)
         manager.write_text("#!" + sys.executable + "\nimport json, os, socket, sys\n"
-                           f"with socket.create_connection({manager_server.server_address!r}) as client:\n"
+                           "with socket.socket(socket.AF_UNIX) as client:\n"
+                           f"    client.connect({manager_socket!r})\n"
                            "    client.sendall((json.dumps([sys.argv[1:], os.getenv('SERVICE_START')]) + '\\n').encode())\n"
                            "    sys.exit(int(client.recv(64)))\n")
         manager.chmod(0o700)
@@ -3464,9 +3470,7 @@ def check(binary, root, service_manager=False):
                 print(f"Cannot inspect {name} compute state after failure:", error, file=sys.stderr, flush=True)
         raise
     finally:
-        if manager_server:
-            manager_server.shutdown()
-            manager_server.server_close()
+        manager_cleanup.close()
         for service in reversed(services):
             service.stop()
 
