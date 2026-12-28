@@ -42,7 +42,7 @@ anyhow = { version = "1", optional = true }
 # Keep plot derivation, signatures and the upstream parity tests on chia-bls 0.56.
 coin-bls = { package = "chia-bls", version = "0.38", optional = true }
 coin-protocol = { package = "chia-protocol", version = "0.38", features = ["serde"], optional = true }
-chia-consensus = { version = "0.38", optional = true }
+chia-consensus = { version = "0.56", optional = true }
 chia-puzzle-types = { version = "0.38", optional = true }
 chia-puzzles = { version = "0.20", optional = true }
 clap = { version = "4.6", features = ["derive"], optional = true }

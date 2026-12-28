@@ -331,24 +331,24 @@ dependencies = [
 
 [[package]]
 name = "chia-consensus"
-version = "0.38.2"
+version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a12ae0570d4476bd77c607bcb0cb1bc7a2c97339c71a631001ad469b391ded35"
+checksum = "903ad6187bf6b7ed63785c4c406ea54dd6ab8cb9336af4370a6e3bbb9d0428be"
 dependencies = [
  "bitflags",
- "chia-bls 0.38.2",
- "chia-protocol 0.38.2",
- "chia-puzzle-types",
+ "chia-bls 0.56.1",
+ "chia-protocol 0.56.1",
+ "chia-puzzle-types 0.56.1",
  "chia-puzzles",
- "chia-sha2 0.38.2",
- "chia-traits 0.38.2",
- "chia_streamable_macro 0.38.2",
- "clvm-traits 0.38.2",
- "clvm-utils 0.38.2",
- "clvmr 0.17.1",
+ "chia-sha2 0.56.1",
+ "chia-traits 0.56.1",
+ "chia_streamable_macro 0.56.1",
+ "clvm-traits 0.56.1",
+ "clvm-utils 0.56.1",
+ "clvmr 0.24.0",
  "hex",
  "hex-literal 0.4.1",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -411,6 +411,23 @@ dependencies = [
  "clvm-traits 0.38.2",
  "clvm-utils 0.38.2",
  "clvmr 0.17.1",
+ "hex-literal 0.4.1",
+ "num-bigint",
+]
+
+[[package]]
+name = "chia-puzzle-types"
+version = "0.56.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d32a6eaa2cef6db3ad4c51f4ac29fd5b14ccf2b4444c5e6a186ace91863bae2"
+dependencies = [
+ "chia-bls 0.56.1",
+ "chia-protocol 0.56.1",
+ "chia-puzzles",
+ "chia-sha2 0.56.1",
+ "clvm-traits 0.56.1",
+ "clvm-utils 0.56.1",
+ "clvmr 0.24.0",
  "hex-literal 0.4.1",
  "num-bigint",
 ]
@@ -672,6 +689,7 @@ version = "0.56.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdcd58bf945381652ebe36f167dca0d78f7cea7dcaeba50c3376e876bdbd728a"
 dependencies = [
+ "chia-bls 0.56.1",
  "clvm-derive 0.56.1",
  "clvmr 0.24.0",
  "num-bigint",
@@ -1626,7 +1644,7 @@ dependencies = [
  "chia-consensus",
  "chia-protocol 0.38.2",
  "chia-protocol 0.56.1",
- "chia-puzzle-types",
+ "chia-puzzle-types 0.38.2",
  "chia-puzzles",
  "clap",
  "clvm-traits 0.38.2",
