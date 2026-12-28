@@ -410,6 +410,7 @@ class Model {
     if (sheet === 'search') this.query = '';
   }
   close() {
+    if (this.sheet === 'pair') this.link = '';
     this.sheet = null;
     this.poolHint = undefined;
     this.alert = '';
@@ -684,12 +685,11 @@ class Model {
       }
     }
   }
-  async pair(name: string, role: string) {
+  async pair(link: string, name: string, role: string) {
     if (this.tour) return;
     await this.act(async () => {
       if (this.features.platform === 'android') await api.phoneAccess();
-      const device = await api.connect(this.link.trim(), name, role);
-      this.link = '';
+      const device = await api.connect(link.trim(), name, role);
       await this.refreshPeers();
       this.selectRemote(device.id);
     });

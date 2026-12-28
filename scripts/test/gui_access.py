@@ -39,9 +39,12 @@ class Browser(Window):
             else:
                 self.call("POST", "/url", {"url": link})
             self.expect("Name this device")
+            self.expect("Private invitation received")
             assert self.js("return !location.hash && !window.__TAURI_INTERNALS__")
             if same_tab:
                 assert self.js("return window.samePage")
+                self.click("Review or change")
+                assert self.js("return document.getElementById('invitation').value === arguments[0]", link)
             assert self.js("return document.querySelector('input[name=access]:checked').value") == "viewer"
             self.js("""
                 const field = document.getElementById('name');

@@ -109,7 +109,7 @@ function render(d) {
             tab ? "Keep the tab visible. Your plotting job decides when to use this worker." :
             d.broker && !d.forwarding ? pair + " After approval, choose Auto k28 and tap Start lending." +
                 (d.lending ? " Browser workers need full-size plots enabled." : "") +
-                " Approve matching requests on the pool owner’s computer. Your fill assigns the work." :
+                " Approve matching requests on the pool owner’s computer. For Android app activity, check the phone or the Workers view in your fill." :
             d.lending ? "In the browser, allow full-size k28 plots and tap Start lending. Approve the request on the pool owner’s computer." :
             d.forwarding || d.note);
         el("requests").replaceChildren();

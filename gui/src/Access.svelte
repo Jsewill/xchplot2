@@ -33,7 +33,8 @@
       item.revision === farm?.scope &&
       (item.action === 'start' ? farm?.canStart : farm?.canControl && farm.fresh && !farm.summary?.pending)
   );
-  let editingInvitation = $state(false);
+  // Keep manual input local. Receiving a link by QR or URL hides its contents.
+  let typedLink = $state('');
   let scanning = $state(false);
   let closed = false;
   let generation = 0;
@@ -106,15 +107,20 @@
     class="stack"
     onsubmit={(e) => {
       e.preventDefault();
-      app.pair(name, role);
+      app.pair(app.link || typedLink, name, role);
     }}
   >
-    {#if app.link && !editingInvitation}
+    {#if app.link}
       <div class="between inset">
         <span class="line"><Icon name="lock" />Private invitation received</span>
-        <button type="button" class="link" onclick={() => (editingInvitation = true)}>
-          Review or change
-        </button>
+        <button
+          type="button"
+          class="link"
+          onclick={() => {
+            typedLink = app.link;
+            app.link = '';
+          }}>Review or change</button
+        >
       </div>
     {:else}
       {#if app.features.scanner}
@@ -137,8 +143,7 @@
           autocapitalize="none"
           autocorrect="off"
           autocomplete="off"
-          oninput={() => (editingInvitation = true)}
-          bind:value={app.link}
+          bind:value={typedLink}
           placeholder="Paste the complete HTTPS invitation"></textarea>
         <details>
           <summary>Where do I get an invitation?</summary>

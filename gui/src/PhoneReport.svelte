@@ -80,7 +80,8 @@
           On Android, tap <b>Open the Android app</b>. {#if data.shared}Choose <b>Use private VPN</b>.{/if} Then
           tap <b>Pair phone</b>. After approval, select
           <b>Auto k28</b>
-          and tap <b>Start lending</b>.
+          and tap <b>Start lending</b>. The app connects directly to the pool. Watch its work on
+          the phone or in your fill’s <b>Workers</b> view.
         </p>
       {/if}
       {#if data.lending || data.android}

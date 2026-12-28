@@ -303,6 +303,24 @@ def check_catalog(app, build):
     print(f"Checked setup and settings access in {len(operations)} command forms")
 
 
+def check_farm_invitation(app):
+    app.click("Connect to a farm", "main")
+    app.expect("Farm invitation")
+    # The first keystroke used to replace the textarea and drop keyboard focus.
+    assert app.js("""
+        const field = document.getElementById("invitation");
+        field.focus();
+        field.value = 'h';
+        field.dispatchEvent(new Event('input', {bubbles:true}));
+        return Promise.resolve().then(() => document.activeElement === field && field.value === 'h');
+    """)
+    app.click("Close dialog")
+    app.click("Connect to a farm", "main")
+    app.expect("Farm invitation")
+    assert app.js("return document.getElementById('invitation').value === ''")
+    app.click("Close dialog")
+
+
 def check_new_farm(app):
     # The farm entry point should let the user choose a scope before any
     # native picker. A modal folder dialog would block these interactions.
@@ -677,6 +695,7 @@ def main():
             check_scope(binaries / "xchplot2", root)
             build = json.loads(subprocess.check_output([binaries / "xchplot2", "--version", "--json"], timeout=10))
             assert build["group_commands"]
+            check_farm_invitation(app)
             check_new_farm(app)
             check_catalog(app, build)
             check_compute(app, binaries / "xchplot2", root)
