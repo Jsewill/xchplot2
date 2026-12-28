@@ -32,8 +32,24 @@ for (const type of ['camera', 'camera.any', 'camera.autofocus']) {
   xml = xml.replace(old, feature);
   if (!xml.includes(feature)) xml = xml.replace('<queries>', `${feature}\n    <queries>`);
 }
+// Keep Tauri's configuration handling on the private farm window. Only
+// the launcher that checks for a working WebView accepts external starts.
+if (!xml.includes('android:name=".FarmActivity"')) {
+  const changes = xml.match(/android:configChanges="[^"]+"/)?.[0];
+  if (!changes) throw new Error('Missing Tauri activity configuration.');
+  xml = xml.replace(
+    '</application>',
+    `    <activity
+            android:name=".FarmActivity"
+            ${changes}
+            android:launchMode="singleTask"
+            android:exported="false" />
+    </application>`
+  );
+}
 if (
   !xml.includes('android:allowBackup="false"') ||
+  !xml.includes('android:name=".FarmActivity"') ||
   !xml.includes('android.permission.ACCESS_LOCAL_NETWORK')
 ) {
   throw new Error('Check the Android app manifest before building.');

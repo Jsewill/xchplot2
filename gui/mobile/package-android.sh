@@ -57,6 +57,7 @@ grep -F "package: name='io.github.jsewill.xchplot2' versionCode='$code' versionN
 grep -Fx "minSdkVersion:'24'" "$stage/badging"
 grep -Fx "targetSdkVersion:'37'" "$stage/badging"
 grep '^launchable-activity:' "$stage/badging" | grep -F "name='io.github.jsewill.xchplot2.MainActivity'"
+grep -F '="io.github.jsewill.xchplot2.FarmActivity"' "$stage/manifest"
 for permission in INTERNET ACCESS_LOCAL_NETWORK CAMERA POST_NOTIFICATIONS; do
     grep -Fx "uses-permission: name='android.permission.$permission'" "$stage/badging"
 done

@@ -1,30 +1,43 @@
 package io.github.jsewill.xchplot2
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.view.View
-import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewCompat
 
 private const val MIN_WEBVIEW = 105 // Chromium target in vite.config.ts
 
-class MainActivity : TauriActivity() {
-    override fun onWebViewCreate(webView: WebView) {
-        super.onWebViewCreate(webView)
-        // Old WebViews can fail to parse the app before it can show an error.
-        val major = version.substringBefore('.').toIntOrNull() ?: return
-        if (major >= MIN_WEBVIEW) return
-
-        val provider = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-            WebView.getCurrentWebViewPackage()?.packageName else "com.android.chrome"
+// Check before starting the renderer. An old WebView can fail both loading
+// the app and shutting down when the user closes the update prompt.
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val engine = WebViewCompat.getCurrentWebViewPackage(this)
+        if (engine == null) {
+            AlertDialog.Builder(this)
+                .setTitle("WebView is unavailable")
+                .setMessage("Enable Android System WebView or Chrome in Android settings, then reopen xchplot2.")
+                .setPositiveButton("Close") { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
+            return
+        }
+        val major = engine.versionName?.substringBefore('.')?.toIntOrNull()
+        if (major == null || major >= MIN_WEBVIEW) {
+            startActivity(Intent(this, FarmActivity::class.java))
+            finish()
+            return
+        }
+        val provider = engine.packageName
         val name = when (provider) {
             "com.android.chrome" -> "Chrome"
             "com.google.android.webview" -> "Android System WebView"
@@ -51,7 +64,9 @@ class MainActivity : TauriActivity() {
         }
         dialog.show()
     }
+}
 
+class FarmActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         val surface = Color.rgb(12, 18, 36)
         enableEdgeToEdge(SystemBarStyle.dark(surface), SystemBarStyle.dark(surface))
