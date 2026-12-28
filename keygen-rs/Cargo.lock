@@ -1630,7 +1630,7 @@ dependencies = [
  "chia-puzzles",
  "clap",
  "clvm-traits 0.38.2",
- "clvm-utils 0.38.2",
+ "clvm-utils 0.56.1",
  "clvmr 0.17.1",
  "getrandom 0.4.2",
  "hex",
