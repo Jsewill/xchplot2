@@ -16,7 +16,7 @@ inline constexpr size_t frame_rows = 1 << 18;
 inline constexpr size_t frame_words = 2 + frame_rows * 3;
 
 class Encoder {
-    std::shared_ptr<uint32_t[]> buffer_ = std::make_shared_for_overwrite<uint32_t[]>(frame_words);
+    std::shared_ptr<uint32_t[]> buffer_ = std::make_unique_for_overwrite<uint32_t[]>(frame_words);
     std::unique_ptr<uint64_t[]> wide_ = std::make_unique_for_overwrite<uint64_t[]>(frame_rows);
     size_t used_ = 0, escapes_ = 0;
     uint32_t remaining_;
