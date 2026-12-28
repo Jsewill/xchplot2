@@ -59,7 +59,8 @@ its own invitation for lending compute.
 
 ### Install the Android tester
 
-Use a 64-bit Arm device running Android 7.0 or later. A manual run of
+Use a 64-bit Arm device running Android 7.0 or later with
+[WebView 105 or newer](../INSTALL.md#android). A manual run of
 the [Mobile app workflow](../.github/workflows/mobile.yml) produces the
 `xchplot2-android-arm64-test` artifact. Download it from a run you trust,
 extract it, and check the APK in the extracted folder.

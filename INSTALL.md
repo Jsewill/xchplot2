@@ -76,6 +76,10 @@ Check the download against the matching `.sha256` on the
 If Android asks to allow installs from that source, turn that permission off
 again afterwards. Return to xchplot2 to pair. Installing alone grants no access.
 
+The farm app uses Android's built-in web engine (WebView 105 or later).
+If prompted, update **Android System WebView** or **Chrome** in your app
+store and reopen xchplot2. The Worker app runs without WebView.
+
 If Android reports a conflict with a **local test build** of the same app,
 it has a different signature. Removing that test build clears its settings
 and pairings. You can then install the release and pair again.
