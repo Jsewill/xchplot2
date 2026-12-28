@@ -16,7 +16,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 GUI = ROOT / "gui"
 NATIVE = GUI / "src-tauri"
-FEATURES = "custom-protocol,web"
+GUI_FEATURES = "custom-protocol"
+CONTROLLER_FEATURES = "web"
 
 
 def build(output):
@@ -44,22 +45,26 @@ def build(output):
     env = os.environ.copy()
     if os.name == "nt":
         env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C target-feature=+crt-static").strip()
-    # Use the actual paths from Cargo, including a custom CARGO_TARGET_DIR.
-    messages = subprocess.check_output(["cargo", "build", "--locked", "--release", "--bins",
-                                        "--features", FEATURES, "--message-format=json-render-diagnostics"],
-                                       cwd=NATIVE, env=env)
-    artifacts = {line["target"]["name"]: Path(line["executable"])
-                 for line in map(json.loads, messages.splitlines()) if line.get("executable")}
     binary = output / "bin"
     binary.mkdir(parents=True, exist_ok=True)
-    for name in ("xchplot2-gui", "xchplot2-controller"):
-        source = artifacts[name]
+    # A shared --bins build can link the headless controller to GTK and WebKit.
+    # Keep its browser client, but only enable Tauri for the desktop launcher.
+    for name, flags in (
+        ("xchplot2-gui", ["--features", GUI_FEATURES]),
+        ("xchplot2-controller", ["--no-default-features", "--features", CONTROLLER_FEATURES]),
+    ):
+        messages = subprocess.check_output(["cargo", "build", "--locked", "--release", "--bin", name,
+                                            *flags, "--message-format=json-render-diagnostics"],
+                                           cwd=NATIVE, env=env)
+        # Use Cargo's reported path, including a custom CARGO_TARGET_DIR.
+        source, = (Path(line["executable"]) for line in map(json.loads, messages.splitlines())
+                   if line.get("executable") and line["target"]["name"] == name)
         shutil.copy2(source, binary)
         if name == "xchplot2-controller":
             subprocess.run([binary / source.name, "--help"], check=True, timeout=30)
     licenses = output / "licenses"
     licenses.mkdir(exist_ok=True)
-    subprocess.run(["cargo", "about", "generate", "--locked", "--fail", "--features", FEATURES.replace(",", " "),
+    subprocess.run(["cargo", "about", "generate", "--locked", "--fail", "--features", f"{GUI_FEATURES} {CONTROLLER_FEATURES}",
                     "--manifest-path", NATIVE / "Cargo.toml", "--target", host,
                     "--output-file", licenses / "gui-rust.txt", ROOT / "ci/release/licenses.hbs"], cwd=ROOT, check=True)
     # Svelte and the Tauri API and plugins are bundled into the native window.

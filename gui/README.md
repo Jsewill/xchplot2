@@ -25,7 +25,8 @@ cd gui
 npm ci --ignore-scripts
 npm run check
 npm run build
-cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bins --features custom-protocol,web
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin xchplot2-gui --features custom-protocol
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release --bin xchplot2-controller --no-default-features --features web
 cp src-tauri/target/release/xchplot2-{gui,controller} "$package/bin/"
 install -Dm644 src-tauri/icons/icon.png "$package/share/icons/hicolor/512x512/apps/xchplot2.png"
 "$package/bin/xchplot2-gui"
@@ -37,10 +38,12 @@ folder. For a Finder app, the [macOS packaging steps](../guides/development/rele
 bundle the matching Apple Silicon executable and Metal runtime inside
 `xchplot2.app`.
 
-The `custom-protocol` feature loads the compiled site in the local
-window. `web` also embeds an optional browser client in the controller.
-Omit `web` to exclude browser access. To build only the controller for
-a headless machine, from `gui` run:
+Build the two programs separately so the controller works on a server
+without desktop libraries. The launcher uses `custom-protocol` to load the
+compiled site in the local window. The controller uses `web` to include
+the optional browser client.
+
+For just the controller without browser access, run this from `gui`.
 
 ```bash
 cargo build --manifest-path src-tauri/Cargo.toml --release --locked --no-default-features --bin xchplot2-controller
