@@ -20,7 +20,7 @@
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tauri-apps/cli": "^2.13.1",
     "svelte-check": "^4",
-    "typescript": "^6",
+    "typescript": "^7",
     "vite": "^8.4.6"
   }
 }
