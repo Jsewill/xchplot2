@@ -101,6 +101,99 @@ def check_desktop_help(binary, root):
     assert f"Example: {program} market estimate " in estimate, estimate
 
 
+def check_browser_worker(request, root, path, session):
+    # Use the embedded WebAssembly, a real enrollment and the normal
+    # remote-only check. Keep this fixture small enough for host CI.
+    assert b"sendFrame" in request(path + "producer.js")
+    request(path + "lend/status", code=403, data=b"")
+    token = json.loads(request(path + "lend/small", data=b""))["token"]
+    request(path + "lend/small", code=409, data=b"")
+    request(path + "lend/status", code=403, data=b"", token=token + "1")
+
+    def wait(condition, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            worker = json.loads(request(path + "lend/status", data=b"", token=token))
+            assert not worker["full"] and "code" not in worker, worker
+            view = json.loads(request("/state"))
+            assert view["result"].get("stage") != "failed", view["result"]
+            if condition(worker, view):
+                return worker, view
+            assert worker["active"], worker
+            time.sleep(.1)
+        raise AssertionError((worker, view))
+
+    worker, view = wait(lambda w, v: w["request"] in v["pending"])
+    assert worker["pool"] == view["pool"]
+    request("/deny/" + worker["request"], data=b"", session=session)
+    declined, _ = wait(lambda w, v: not w["active"])
+    assert "declined" in declined["error"], declined
+    previous = token
+    token = json.loads(request(path + "lend/small", data=b""))["token"]
+    request(path + "lend/status", code=403, data=b"", token=previous)
+    worker, view = wait(lambda w, v: w["request"] in v["pending"])
+    request("/approve/" + worker["request"], data=b"", session=session)
+    wait(lambda w, v: w["connected"] and v["accepting"] and v["browser_worker"])
+    assert b"Allow k28" in request("/test/28", data=b"", session=session, code=409)
+    request("/test/18", data=b"", session=session)
+
+    # The real page streams each frame from a dedicated Worker. Use
+    # stdout as the pipe here so the CLI test needs no browser install.
+    loader = root / "worker.cjs"
+    loader.write_bytes(request(path + "plotter.js"))
+    wasm = root / "plotter.wasm"
+    wasm.write_bytes(request(path + "plotter.wasm"))
+    script = r'''
+globalThis.self = globalThis;
+self.location = {href:"file:///worker.js"};
+const plotter = require(process.argv[2]);
+const wasmBinary = require("fs").readFileSync(process.argv[3]);
+const instantiateWasm = (imports, ready) => {
+    const wasm = new WebAssembly.Module(wasmBinary);
+    ready(new WebAssembly.Instance(wasm, imports), wasm);
+};
+plotter({instantiateWasm, sendFrame(frame) {
+    const prefix = Buffer.alloc(4);
+    prefix.writeUInt32LE(frame.length);
+    process.stdout.write(prefix);
+    process.stdout.write(Buffer.from(frame));
+}}).then(m => { process.exitCode = m.callMain(["lend","18","2",process.argv[4]]); });
+'''
+    for serial in range(1, 4):
+        worker, view = wait(lambda w, v: w.get("task", {}).get("id") == serial)
+        task = worker["task"]
+        assert task["k"] == 18 and task["strength"] == 2
+        assert "plot" not in view["lender"].get("task", {})
+        result = subprocess.run(["node", "-", loader, wasm, task["plot"]], input=script.encode(),
+                                stdout=subprocess.PIPE, check=True, timeout=30)
+        data = result.stdout
+        upload = path + f"lend/{serial}/"
+        request(upload + "1", data=bytes(12), code=409, token=token)
+        seq = 0
+        while data:
+            size = int.from_bytes(data[:4], "little")
+            assert 12 <= size <= len(data) - 4
+            request(upload + str(seq), data=data[4:4 + size], token=token)
+            seq += 1
+            data = data[4 + size:]
+        assert seq
+    _, view = wait(lambda w, v: w["sent"] == 3 and v["result"].get("stage") == "verified", 60)
+    assert view["result"]["members"] == 3 and view["result"]["proofs"] and not view["large"]
+    # A guided check has no alternate worker. Closing its tab should
+    # release the check without waiting for the compute timeout.
+    request("/test/18", data=b"", session=session)
+    wait(lambda w, v: "task" in w)
+    request("/disconnect", data=b"", session=session)
+    assert not json.loads(request(path + "lend/status", data=b"", token=token))["active"]
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = json.loads(request("/state"))["result"]
+        if result.get("stage") == "failed":
+            break
+        time.sleep(.1)
+    assert result["stage"] == "failed" and "Start lending" in result["error"], result
+
+
 def check_practice(binary, root):
     # The fixed sample must match the file offered by the browser demo.
     target = root / "practice.gplot"
@@ -118,10 +211,12 @@ def check_practice(binary, root):
     apk.write_bytes(b"PK\x03\x04AndroidManifest.xml")
     phone = pool.Process([binary, "phone", "--address", "127.0.0.1", "--port", port, "--apk", apk], root / "phone.log")
 
-    def request(path, code=200, data=None, session=None):
+    def request(path, code=200, data=None, session=None, token=None):
         headers = {"Origin": origin, "Content-Type": "application/octet-stream"}
         if session:
             headers["X-Switchboard"] = session
+        if token:
+            headers["X-Lending"] = token
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         try:
             connection.request("GET" if data is None else "POST", path, data, headers)
@@ -153,17 +248,29 @@ def check_practice(binary, root):
 const assert = require("assert");
 setup.android = {broker:"", note:"Test pool unavailable"};
 const navigator = {userAgent:"Android"}, window = {Worker:true, WebAssembly:true};
-const fields = {pool:{hidden:true}, install:{hidden:true}, message:{classList:{toggle(){}}}};
+const fields = {pool:{hidden:true}, lending:{hidden:true}, install:{hidden:true}, message:{classList:{toggle(){}}}};
 const document = {addEventListener(){}, getElementById:id => fields[id] ||= {},
     querySelectorAll:() => [], querySelector:() => ({value:18})};
 const fetch = async path => path === "jobs" ? {ok:true, json:async () => setup} : new Promise(() => {});
 let deadline;
 const setTimeout = (_, ms) => { deadline = ms; };
-''' + request(path + "app.js").decode() + r'''
-setImmediate(() => {
+''' + request(path + "lending.js").decode() + request(path + "app.js").decode() + r'''
+setImmediate(async () => {
     assert(!fields.pool.hidden && !fields.install.hidden && fields.pair.hidden);
     verify({k:18, worker:{terminate(){}}, upload:{}}, {file:{byteLength:setup.jobs[18].bytes}});
     assert.strictEqual(deadline, setup.check_timeout_ms);
+    // An existing pool can have an app-only host and no practice files.
+    navigator.userAgent = "iPhone";
+    fields.pool.hidden = true;
+    setup.android = {broker:"192.168.1.20:18444", managed:false, lending:false};
+    setup.jobs = {};
+    await connect();
+    assert(fields.practice.hidden && fields.lending.hidden);
+    assert(fields.intro.textContent.includes("phone --broker " + setup.android.broker));
+    setup.android.lending = true;
+    window.WebAssembly = false;
+    await connect();
+    assert(fields.intro.textContent.includes("WebAssembly"));
 });
 '''
             subprocess.run(["node", "-"], input=script, text=True, check=True, timeout=5)
@@ -182,6 +289,9 @@ setImmediate(() => {
         error = request(path + "verify/18", code=422, data=bytes(sample["bytes"]))
         failed = json.loads(request("/state"))
         assert failed["browser"] is None and failed["browser_error"] == error.decode()
+        if shutil.which("node"):
+            assert setup["android"]["lending"]
+            check_browser_worker(request, root, path, state["url"])
         request("/stop", data=b"", session=state["url"])
         phone.finish(timeout=30)
     finally:

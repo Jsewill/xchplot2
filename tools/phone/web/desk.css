@@ -17,7 +17,10 @@ article {background:var(--card); border:1px solid var(--line); border-radius:22p
 #install {grid-row:span 2}
 article small,a,.ok,#details strong {color:var(--mint)}
 #install img {display:block; width:230px; max-width:100%; margin:15px 0; border-radius:10px}
-#android {margin-top:18px; padding-top:12px; border-top:1px solid var(--line)}
+#checks {margin-top:18px; padding-top:12px; border-top:1px solid var(--line)}
+#tab {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:12px}
+#activity {color:var(--mint); font-size:15px; font-weight:600}
+#disconnect {font-size:14px; padding:7px 12px}
 #install p {font-size:15px}
 #broker {display:block; font-size:18px; margin:6px 0; color:#faf8ef}
 #details {margin-top:16px; border-top:1px solid var(--line); padding-top:12px; font-variant-numeric:tabular-nums}

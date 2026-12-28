@@ -7,8 +7,12 @@ source build, separate from the desktop releases.
 
 **On iPhone or iPad**, [make a practice plot in Safari](../phone.md).
 An iPhone 12 generated complete k18 and k20 files. Both matched independent
-desktop runs byte for byte and passed full-proof checks. This test runs a
-single CPU worker in the browser. It covers neither k28 nor pool lending.
+desktop runs byte for byte and passed full-proof checks. That result
+covers practice on the physical phone. [Browser lending](../phone.md#test-a-browser-worker)
+is a separate experiment. It uses one foreground WebAssembly worker and
+streams sorted fragments to a Linux or Windows computer. The computer
+joins the pool and returns the packed member. A successful small plot
+does not establish that Safari can keep a full k28 member in memory.
 
 On Android or iPhone, you can also [check a fill over SSH](../dashboard.md#check-a-fill-from-a-phone).
 For a full job dashboard, use the plotting computer. The Chia farmer and

@@ -60,6 +60,22 @@ pub struct MarketLanEntry {
     pub port: u16,
 }
 
+// Shared with tools/xchplot2/browser_worker.hpp. The native service joins
+// all callback threads before returning to the foreground session.
+#[repr(C)]
+pub struct BrowserCallbacks {
+    pub context: *mut c_void,
+    pub active: unsafe extern "C" fn(*mut c_void) -> bool,
+    pub pending: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char),
+    pub progress: unsafe extern "C" fn(*mut c_void, *const c_char, bool, u64, u64, *const c_char),
+    pub begin: unsafe extern "C" fn(*mut c_void, u8, u8, *const u8) -> bool,
+    pub read: unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> usize,
+    pub finish: unsafe extern "C" fn(*mut c_void, bool),
+    pub error: unsafe extern "C" fn(*mut c_void, *const c_char),
+}
+pub type BrowserWorker =
+    unsafe extern "C" fn(&BrowserCallbacks, *const c_char, *const c_char, *const c_char, bool);
+
 // Keep this layout in sync with DesktopHost in tools/xchplot2/cli.cpp.
 // Directory checks use the same filesystem and volume IDs as fill.
 #[repr(C)]
@@ -78,6 +94,7 @@ pub struct DesktopHost {
     pub lan_read: extern "C" fn(*mut c_void, *mut MarketLanEntry, usize) -> usize,
     pub lan_stop: extern "C" fn(*mut c_void),
     pub shell_path: extern "C" fn(*const c_char, *mut c_char, usize) -> usize,
+    pub browser_worker: Option<BrowserWorker>,
 }
 
 pub(crate) const MIB: u64 = 1 << 20;
@@ -270,6 +287,7 @@ pub unsafe extern "C" fn xchplot2_desktop_command(
                 groups,
                 host.cancelled,
                 host.available,
+                host.browser_worker,
             ),
             #[cfg(feature = "market")]
             "market" => crate::market::run(&program, rest, groups, *host)

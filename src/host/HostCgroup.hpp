@@ -170,8 +170,10 @@ struct CgroupCpuWindow
     {
         seen = now;
         auto const elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - at).count();
+        // Stacked cgroup mounts can expose the same directory twice in
+        // one scan. Keep the first observation for the whole sample period.
         bool const continuous = quota.quota_us == limit.quota_us && quota.period_us == limit.period_us &&
-            elapsed_ns > 0 && elapsed_ns <= 5000000000LL;
+            elapsed_ns >= 0 && elapsed_ns <= 5000000000LL;
         if (continuous && uint64_t(elapsed_ns) / 1000 < std::max<uint64_t>(50000, limit.period_us)) return;
         lanes = 0; busy_permille.reset();
         auto const rate = static_cast<long double>(limit.quota_us) / limit.period_us;

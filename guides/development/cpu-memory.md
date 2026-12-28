@@ -1,7 +1,7 @@
 # How CPU plotting uses less RAM
 
-A k28 CPU worker can generate, sort and write a member with a
-**3 GiB worker allowance**. More RAM lets it skip work and often use
+For a standalone k28 strength-2 plot, **3 GiB** is enough to generate,
+sort and write one member. More RAM lets the CPU skip work and often use
 more threads. Leave RAM management on automatic unless you need to
 reserve memory for another application.
 
@@ -11,7 +11,9 @@ For GPU workers, see [reducing memory use in GPU plotting](gpu-memory.md).
 
 ## How much memory to allow
 
-These are k28 strength-2 allowances per worker in MiB, rounded up. The direct layout
+These k28 strength-2 allowances cover generation and are shared across
+the threads of one worker. A [compute pool offer](../compute.md#limit-the-resources-a-worker-lends)
+also has to cover the worker service and transfers. The direct layout
 stores the match values alongside each row. The dense layout groups
 rows that share part of a match value. Packing takes CPU time, but
 smaller rows can let more threads work at the same time.
@@ -31,7 +33,7 @@ It works for standalone files, compact groups and compute pool workers.
 A consumer that requests a complete array of raw fragments still needs
 the dense or direct layout.
 
-| Minimum worker allowance | Maximum threads | Passes per member |
+| Minimum generation allowance | Maximum threads | Passes per member |
 |---|---:|---:|
 | 3,052 MiB | 16 | 3 |
 | 3,456 MiB | 16 | 2 |

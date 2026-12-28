@@ -54,6 +54,11 @@ struct WorkerChunkInput
     std::span<std::span<uint64_t const> const> new_members;
 };
 using WorkerPackedSink = std::function<void(PackedFragmentTile const&, uint64_t total_count)>;
+// An embedded CPU producer can stream sorted rows into this worker's
+// normal compact member builder. It sees only the assigned plot ID.
+using WorkerFragmentSink = std::function<void(uint32_t total, std::span<uint64_t const>)>;
+using WorkerFragmentProducer = std::function<void(uint8_t k, uint8_t strength, std::array<uint8_t, 32> const&,
+    WorkerCancellation const&, WorkerFragmentSink const&)>;
 // A private singleton receiver can discard every tile of its current attempt.
 using WorkerPackedReset = std::function<void()>;
 using WorkerFreshManifest = std::function<void(uint64_t payload_bound, uint64_t largest_chunk,
@@ -351,6 +356,10 @@ struct WorkerConfig
     // Embedded workers can supply a stable label when the OS hostname is
     // shared across devices. It never changes routing or authentication.
     std::string host_label;
+    // External producers lend generation only. Never schedule unrelated
+    // packing on the receiving computer, or a size the producer declined.
+    WorkerFragmentProducer fragment_producer;
+    uint8_t max_k = pos2gpu::plot_format::largest_k;
 };
 
 enum class WorkerControl : uint8_t { Pause = 1, Drain, Resume };

@@ -34,7 +34,7 @@ substitute `xchplot2-cuda`.
 | [`compute`](guides/compute.md) | Join, use or manage a compute pool | A [compute subcommand](#shared-compute). A worker needs no plotting keys. |
 | [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
 | [`practice`](guides/first-plot.md) | Make and check one small CPU plot offline | Optional `--keep FILE.gplot` saves a new file. |
-| [`phone`](guides/phone.md) | Connect a phone by QR code | Trusted LAN. Optional `--address IP`, `--port PORT`, `--broker IP:PORT` and `--apk FILE`. |
+| [`phone`](guides/phone.md) | Check a phone or lend its CPU | Trusted LAN. `--address IP` selects the page address (automatic), `--port PORT` its port (18447 if available). `--broker IP:PORT` selects an existing pool. Omit it for a temporary test. `--apk FILE` offers your Android app. Browser lending requires a Linux or Windows source build. |
 | [`market`](#paid-compute) | Buy or offer plotting time with test coins | The [local demo](guides/paid-compute.md) needs no wallet or keys. |
 | [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
 | [`verify`](#verification) | Check a file or scan a directory | A plot file, or a directory with `--recursive`. |

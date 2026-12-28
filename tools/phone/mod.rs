@@ -1,10 +1,11 @@
 //! The foreground phone command. One executable owns the temporary lab,
 //! the plotting subprocesses and the browser application.
-mod android;
 mod checks;
 mod http;
+mod lending;
+mod pool;
 
-use crate::desktop::{Available, Cancelled, MIB};
+use crate::desktop::{Available, BrowserWorker, Cancelled, MIB};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
@@ -18,16 +19,17 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 const USAGE: &str = "phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE]
 
-Scan the QR code on a trusted network. Make a practice plot in your
-browser, or pair the experimental Android app. No farm keys needed.
+Scan the QR code on a trusted network. Make a practice plot, lend a
+browser CPU or pair the Android app. Plotting keys stay on the computer.
 
   --address IP      private IPv4 address of this computer (automatic)
   --port PORT       page port (default 18447, or another available port)
-  --broker IP:PORT  pair Android with an existing pool
+  --broker IP:PORT  lend to an existing pool instead of testing
   --apk FILE        offer your Android test APK to phones with the link
 
-Linux and Windows can host a temporary test pool. Approve its workers
-on this computer. On macOS, use --broker to pair with an existing pool.
+Linux and Windows host the browser worker and temporary test pool.
+On macOS use --broker to pair the Android app. Full-size k28 work can
+use over 3 GiB in the browser. Use a trusted device and unmetered Wi-Fi.
 The temporary link uses local HTTP. Keep it private. Close with Ctrl+C.";
 
 #[derive(Default)]
@@ -220,6 +222,7 @@ pub(crate) fn run(
     groups: bool,
     cancelled: Cancelled,
     available: Available,
+    browser_worker: Option<BrowserWorker>,
 ) -> Result<()> {
     if command == "practice" {
         return checks::offline(program, args, cancelled, available);
@@ -240,7 +243,7 @@ pub(crate) fn run(
     eprintln!("[phone] Preparing practice files on this computer…");
     let engine = checks::Engine::new(cancelled, available, "phone")?;
     let lab = checks::Practice::prepare(&engine, opts.broker.is_some())?;
-    let android = android::Pool::start(&engine, ip, opts.broker, groups);
+    let pool = pool::Pool::start(&engine, ip, opts.broker, groups, browser_worker);
     if ip != LOCAL && io::stdout().is_terminal() {
         let color = std::env::var_os("NO_COLOR").is_none()
             && std::env::var("TERM").as_deref() != Ok("dumb");
@@ -255,13 +258,15 @@ pub(crate) fn run(
         "On this computer     http://{}/",
         http::authority(&local_host)
     );
-    if let Some(note) = android.forwarding {
+    if let Some(note) = pool.forwarding {
         println!("{note}");
     }
     if ip == LOCAL {
         println!("Local test only. Omit --address to open the page over Wi-Fi.");
     } else {
-        if opts.broker.is_some() && android.forwarding.is_none() {
+        if opts.broker.is_some() && pool.can_lend() {
+            println!("Use the same trusted Wi-Fi. Tap Start lending, then match the request on the pool owner’s computer.");
+        } else if opts.broker.is_some() && pool.forwarding.is_none() {
             println!("Use the same trusted Wi-Fi. Tap Open the Android app to pair.");
         } else if lab.size(18).is_some() {
             println!(
@@ -274,7 +279,7 @@ pub(crate) fn run(
     }
     println!("Keep the link private. Ctrl+C ends this session.");
     io::stdout().flush().map_err(|e| e.to_string())?;
-    let app = http::App::new(engine, lab, android, apk, prefix, url, svg);
+    let app = http::App::new(engine, lab, pool, apk, prefix, url, svg);
     http::serve(lan, local, app)
 }
 

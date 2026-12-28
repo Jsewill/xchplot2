@@ -1,14 +1,15 @@
 # Connect a phone
 
-To try the plotter on the phone alone, [open the browser demo](https://jsewill.github.io/xchplot2/#try).
+To try one small plot without a computer, [open the browser demo](https://jsewill.github.io/xchplot2/#try).
+To help a job that's already plotting, [connect to its pool](#help-a-running-fill).
 
-To check the phone's work on your computer or pair an Android worker, use
-[xchplot2 0.18.0 or later](../INSTALL.md#binary-archives). If you installed native CUDA
-with Cargo or CMake, use `xchplot2-cuda` in place of `xchplot2` throughout
-this guide.
+Use the same trusted Wi-Fi on both devices. The [0.18.0 release](../INSTALL.md#binary-archives)
+supports practice in a browser and lending with the Android app.
+**Browser lending is experimental and requires a newer [source build](../INSTALL.md#build-from-source)
+on Linux or Windows.** With native CUDA installed through Cargo or CMake,
+replace `xchplot2` with `xchplot2-cuda`.
 
-Connect both devices to the same trusted private network. In a terminal
-on the computer, run the following command and leave it running.
+For a test without keys or farm drives, run this on the computer and leave it running.
 
 ```bash
 xchplot2 phone
@@ -40,67 +41,95 @@ is available. To retry larger sizes, check the terminal, free up RAM or
 temporary space if needed and restart the phone session.
 These are practice files. Only k28 represents farming size.
 
+## Test a browser worker
+
+Use unmetered Wi-Fi and plug in the phone. Keep its screen on and the tab
+visible. Stop if the phone gets hot. No app or wallet is required.
+
+1. On the phone, tap **Start lending**. Leave full-size plots off for a small test.
+2. On the computer, open the link labeled **On this computer**. Compare
+   the pool and request IDs with the phone. Select **Approve** only if both match.
+3. Choose **Run k18 check**. The browser makes three members. The computer
+   assembles the group, compares it byte for byte with a known result and
+   checks proofs. Look for **k18 plot verified**. The computer removes
+   the test file.
+
+To try a farming-size member, select **Allow full-size k28 plots** before
+starting the worker. Run the small check in that session, then choose
+**Try k28**. Allow roughly 1 GB of traffic and up to 3.5 GiB of WebAssembly
+memory, plus the browser itself. The computer needs 6.5 GiB of available
+RAM and 1.5 GiB of temporary space for this check. The transfer can take
+tens of minutes to start while the browser generates the member. The test
+pool allows an hour for generation and delivery, then checks the file and
+discards it. If the phone closes the tab, try a smaller check or use the
+native plotter on a computer.
+
 ## Lend CPU time from Android
 
-The temporary test pool requires **Linux or Windows**. On Apple Silicon,
-you can still run browser practice or [pair Android with an existing pool](#help-a-running-fill)
-using `--broker IP:PORT`.
+To use the [experimental Android app](../contrib/android/README.md) instead,
+host the test pool on Linux or Windows. Tap **Open the Android app**, then
+**Pair phone**. Match the pool and request IDs before selecting **Approve**
+on the computer. Leave **512 MiB** selected, plug in and tap **Start lending**.
+Select **Run k18 check** on the computer. Keep the app open until you see
+**k18 plot verified**. Each app session lasts up to 15 minutes.
 
-Use unmetered Wi-Fi, plug in the phone and keep the app in the foreground.
-Each session lasts up to 15 minutes.
-
-With the [experimental Android app](../contrib/android/README.md) installed,
-tap **Open the Android app**, then **Pair phone**. Match the pool and
-request IDs on both screens before selecting **Approve** on the computer.
-Leave **512 MiB** selected and tap **Start lending**.
-Select **Run k18 check** on the computer and wait for **k18 plot verified**.
-The temporary pool checks one phone at a time. To switch phones, stop
-lending on the first phone and wait for it to disconnect before pairing
-the next one.
+The test pool checks one worker at a time. Stop lending on the first device
+and wait for it to disconnect before changing workers.
 
 ## Help a running fill
 
-1. If you used the temporary pool, tap **Stop lending**, then **Forget
-   this pool** on the phone. Choose **End session** on the computer.
-2. In the fill dashboard, select the pool in **3 Workers** and press
-   **Enter** to see the current broker port. It can change between fills.
-3. On the same computer or another on the LAN, run
-   `xchplot2 phone --broker 192.168.1.20:18444` in a separate terminal.
-   Use your broker's private IPv4 address and the port from the dashboard.
-4. Scan the new QR code, open the Android app and tap **Pair phone**.
-   Android requires approval even on an open pool. In the fill dashboard,
-   press **a** and select the Android request. Check the pool ID, then
-   press **Enter**. If the request IDs match, press **y** to approve.
-   If prompted for a code, enter the phone's code and press **Enter**.
-5. To generate full-size members, choose **Auto k28**. Check the memory
-   and CPU allowance. Use unmetered Wi-Fi, plug in and tap **Start lending**.
-   Leave the app open. Tap **Start lending** again for another 15-minute session.
+Use a trusted device. A worker produces members for your real job.
+The plotting computer assembles and saves the groups. The current format
+is for [testnet11](../README.md), so keep your mainnet plots.
 
-With `--broker`, Android pairing still works if the computer can't prepare
-a browser practice plot. You can also enter the broker's address and port
-directly in the app. To reconnect, compare the saved pool ID, address and
-port with the current fill. If any changed, tap **Forget this pool** and
-open the new link to pair again.
+1. If you're running a test pool, stop lending and choose **End session**.
+   In the Android app, also tap **Forget this pool**.
+2. In the `fill` dashboard, select the pool in **3 Workers** and press
+   **Enter** for the current broker address. The port can change between fills.
+3. In a separate terminal on the plotting computer, substitute the
+   broker's private IPv4 address and port in this example.
 
-`--address` selects the phone page. `--broker` tells the Android app
-where to connect. A page can work over Wi-Fi even when the broker
-address is `127.0.0.1`, which points to the phone itself. Use that
-address only with [port forwarding](../contrib/android/README.md#build-the-apk).
-For direct Wi-Fi, restart the phone session with the broker’s LAN
-address and port, then scan the new code.
+   ```bash
+   xchplot2 phone --broker 192.168.1.20:18444
+   ```
+
+4. Scan the new QR code. Choose how to lend.
+
+   - **Browser** — Select **Allow full-size k28 plots** and tap **Start lending**.
+     Keep this tab visible. Your computer handles the pool connection.
+     The browser receives a plot ID, size and strength. Keys stay on the computer.
+   - **Android app** — Tap **Open the Android app**, then **Pair phone**.
+     This also works with a phone page hosted on Apple Silicon.
+
+5. On the broker computer, press **a** in the dashboard. Select the
+   matching request, check the pool ID and press **Enter**. Compare the
+   request ID, then press **y** to approve. If the pool asks for a code,
+   find it on the computer's phone dashboard for a browser worker or in
+   the Android app for an app worker. Both require approval even on an open pool.
+6. In the Android app, choose **Auto k28** and tap **Start lending**.
+   In a browser, look for **Ready for work**. The scheduler assigns work
+   when it can help. Watch **Members sent to pool** on the phone or
+   **3 Workers** in `fill`.
 
 For a separate broker, [approve on the machine that created the pool](compute.md#set-enrollment-policy).
-The broker must allow pairing. Android can't use invitation files.
+The broker must allow pairing. Neither phone method accepts invitation files.
 
-The default **512 MiB** setting is for small checks and encoding. The
-browser can make practice plots. Lending to a pool requires the Android app.
+**Waiting for the computer** means the browser is connected. Check the
+message on the phone. The computer needs CPU time and free RAM to receive
+and pack the member. Leave the tab visible and the worker will check
+again automatically. If the broker disappears, check whether `fill`
+finished. A new job can start its broker on a different port.
 
 ## End the session
 
-If you're lending, tap **Stop lending** in the Android app. Select
-**End session** on the computer's page or press **Ctrl+C** in its
-terminal. The phone link expires and the temporary pool closes. An
-existing pool selected with `--broker` keeps running.
+Tap **Stop lending**. Leaving the browser tab stops its worker and cancels
+its test. A running `fill` can reassign unfinished work. If a browser
+disappears, use **Disconnect browser** on the computer or wait 30 seconds
+for the connection to expire. A new tab needs fresh approval.
+
+Select **End session** on the computer or press **Ctrl+C** in its terminal.
+The temporary link and test pool close. An existing pool selected with
+`--broker` keeps running.
 
 ## If the page won't open
 
@@ -112,5 +141,12 @@ existing pool selected with `--broker` keeps running.
 - Allow the phone to reach the printed TCP port on the private LAN.
   The page uses 18447 if available. To choose a port, add `--port PORT`.
   Keep the computer's control page on loopback.
+- If Android pairing fails, check the broker address. `--address` selects
+  the phone page. `--broker` selects the pool. For the app, use the
+  broker's LAN address. On the phone, `127.0.0.1` requires
+  [port forwarding](../contrib/android/README.md#build-the-apk).
+  A browser uses the computer's connection to the broker.
+- If the current address, port or pool ID differs from a saved Android
+  pool, tap **Forget this pool** and open the new link.
 - For app installation, worker ports, memory limits or an interrupted
   check, see [Android troubleshooting](../contrib/android/README.md#if-something-stops).

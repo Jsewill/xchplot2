@@ -32,6 +32,7 @@
 #include "host/NumaTopology.hpp"  // available_numa_nodes() — one `devices` row per CPU node
 #include "host/Cancel.hpp"
 #ifdef XCHPLOT2_DESKTOP_COMMANDS
+#include "browser_worker.hpp"
 #include "host/GroupFarmMetadata.hpp"
 #include "host/GroupHarvesterProfile.hpp"
 #include "host/HostMemory.hpp"
@@ -60,6 +61,7 @@ struct DesktopHost {
     size_t (*lan_read)(void*, MarketLanEntry*, size_t);
     void (*lan_stop)(void*);
     size_t (*shell_path)(char const*, char*, size_t);
+    BrowserWorker* browser_worker;
 };
 extern "C" int xchplot2_desktop_command(int, char* const*, char const*, bool, DesktopHost const*);
 #endif
@@ -285,7 +287,7 @@ void print_commands(char const* prog, std::ostream& out = std::cerr)
         << "  grow FILE         Append members to a plot group\n"
 #endif
 #ifdef XCHPLOT2_DESKTOP_COMMANDS
-        << "  phone             Try plotting on a phone over the local network\n"
+        << "  phone             Connect a phone for practice or pool work\n"
         << "  market            Explore paid compute with test coins only\n"
 #endif
         << "\nTools             completions, parity-check, test\n"
@@ -2013,12 +2015,14 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                      std::string_view(argv[1]) == "market")) {
 #ifdef XCHPLOT2_GROUP_COMMANDS
         constexpr bool groups = true;
+        constexpr auto browser = run_browser_worker;
 #else
         constexpr bool groups = false;
+        constexpr auto browser = nullptr;
 #endif
         DesktopHost const host{[] { return pos2gpu::cancel_requested(); }, desktop_available, desktop_path,
             market_plot_name, check_market_resources, market_directory_id, desktop_line_ready, market_file_bytes, market_running_fill,
-            market_lan_start, market_lan_read, market_lan_stop, desktop_shell_path};
+            market_lan_start, market_lan_read, market_lan_stop, desktop_shell_path, browser};
         auto const program = pos2gpu::shell_program(argv[0]);
         return xchplot2_desktop_command(argc - 1, argv + 1, program.c_str(), groups, &host);
     }
@@ -4430,7 +4434,7 @@ _xchplot2() {
     fi
     if [[ "${words[2]}" == phone ]]; then
         _arguments '--address[Private address]:address:' '--port[Page port]:port:' \
-            '--broker[Existing Android pool]:address:' '--apk[Test APK]:file:_files' '--help[Show help]'
+            '--broker[Existing compute pool]:address:' '--apk[Test APK]:file:_files' '--help[Show help]'
         return
     fi
     if [[ "${words[2]}" == doctor ]]; then
@@ -4804,10 +4808,10 @@ complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_sub
 complete -c xchplot2 -n '__fish_seen_subcommand_from market; and __fish_seen_subcommand_from pool' -l relay-limit -x -a '0 unlimited'
 complete -c xchplot2 -n '__fish_use_subcommand' -a 'practice' -d 'Make and check a test plot offline'
 complete -c xchplot2 -n '__fish_seen_subcommand_from practice' -l keep -r -d 'Save the practice plot'
-complete -c xchplot2 -n '__fish_use_subcommand' -a 'phone' -d 'Scan to try a practice plot or pair Android'
+complete -c xchplot2 -n '__fish_use_subcommand' -a 'phone' -d 'Connect a phone for practice or pool work'
 complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l address -x -d 'Private address'
 complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l port -x -d 'Page port'
-complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l broker -x -d 'Existing Android pool'
+complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l broker -x -d 'Existing compute pool'
 complete -c xchplot2 -n '__fish_seen_subcommand_from phone' -l apk -r -d 'Test APK'
 complete -c xchplot2 -n '__fish_seen_subcommand_from compute; and not __fish_seen_subcommand_from create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker' -a 'create invite join leave plotting discover approve deny configure firewall members revoke renew-request renew-sign renew-import policy-export policy-import status pause drain resume service broker'
 complete -c xchplot2 -n '__fish_seen_subcommand_from plan plot fill grow batch' -l compute -x -a 'auto off' -d 'Shared compute auto or off'

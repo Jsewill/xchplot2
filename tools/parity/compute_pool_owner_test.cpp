@@ -3314,14 +3314,16 @@ void dashboard_activity_headline()
         return frame.state;
     };
     client.generation_capacity_changed(18, 2, capacity);
-    require(headline("Now generating members", true) == "No eligible worker for this member" &&
+    require(args.dashboard_job->generation_wait() == "No eligible worker for this member" &&
+        headline("Now generating members", true) == "No eligible worker for this member" &&
         headline("2 stages active", false) == "2 stages active", "pool admission hid active I/O or claimed generation on an ineligible worker");
     admission.eligible = 1;
     client.generation_capacity_changed(18, 2, capacity);
     require(headline("Now generating members", true) == "Eligible worker slots are busy", "occupied slots were attributed to this job");
     admission.available_slots = 1;
     client.generation_capacity_changed(18, 2, capacity);
-    require(headline("Now generating members", true) == "Now generating members", "a freed slot retained a stale admission headline");
+    require(args.dashboard_job->generation_wait().empty() &&
+        headline("Now generating members", true) == "Now generating members", "a freed slot retained a stale admission headline");
     auto topology = std::make_shared<pool::GenerationRoster>();
     topology->routes.push_back({"id", "process", {"worker", 18445}, "worker", "GPU", 1, 1});
     capacity.roster = topology;
@@ -4209,16 +4211,20 @@ void owner_dashboard_feed()
         auto waiting = [&](std::string detail) {
             return farm.roster(28, 2, 0, true, true, true, {}, 1, {}, {"No eligible worker", std::move(detail)});
         };
-        require(!waiting("Format mismatch").empty() && waiting("Format mismatch").empty() &&
+        farm.roster(28, 2, 0, true, true, true, {}, 0, {}, {"No registered workers", "Join the broker"});
+        require(waiting("Format mismatch") == "Worker registered. No eligible worker. Format mismatch" &&
+            waiting("Format mismatch").empty() &&
             waiting("Worker paused").find("Worker paused") != std::string::npos,
             "a new reason for a blocked lease was hidden or an unchanged reason was repeated");
         farm.roster(28, 2, 0, true, true, true, {}, 0, {}, {"No registered workers", "Join the broker"});
         auto busy = farm.hired_member("ab0123456789", 3);
         DashboardFrame working, stopped;
         farm.fill(working, true, 0, false, {}, true);
+        require(farm.generation_wait().empty(), "the progress line reported a pool wait during hired generation");
         busy.reset();
         farm.fill(stopped, true, 0, false, {}, true);
-        require(working.state == "Hired work in progress" && stopped.state == "No registered workers",
+        require(working.state == "Hired work in progress" && stopped.state == "No registered workers" &&
+            farm.generation_wait() == stopped.state,
             "volunteer admission masked active hired work or a stopped order stayed active");
         auto deliver = [&] { return farm.delivery("ab0123456789", "market", 1, 1024, 1000000000,
             0, 0, 0, 0, {}, {}, true); };

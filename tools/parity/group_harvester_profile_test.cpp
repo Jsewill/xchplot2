@@ -113,6 +113,8 @@ void memory_bound_tests()
     check(!cpu.lanes && cpu.busy_permille == 1000, "another process consuming the quota left an available CPU");
     observe(200, 100000, 101000000, {}, 0);
     check(cpu.lanes == 1 && cpu.busy_permille == 10, "service overhead hid an idle CPU");
+    observe(200, 100000, 101000000, {}, 0);
+    check(cpu.lanes == 1 && cpu.busy_permille == 10, "a second mount of the same quota erased available CPU");
     observe(300, 200000, 102000000, 0, 1);
     check(!cpu.lanes && !cpu.busy_permille, "new quota reused usage from a different limit");
     observe(400, 200000, 302000000, 100000000, 1);

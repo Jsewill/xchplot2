@@ -39,5 +39,6 @@ files by default.
 ## Ready for more?
 
 - [Measure full-size k28 performance](verify-and-bench.md) with `xchplot2 bench` for the default GPU or `xchplot2 bench --devices cpu` for the CPU.
-- [Connect a phone](phone.md) to check its results on your computer.
+- [Connect a phone](phone.md) for a local test. A Linux or Windows source build can also
+  [use your browser to generate k28 members](phone.md#help-a-running-fill) for a running job (experimental).
 - [Fill your drives](../README.md#fill-drives-with-one-remote-worker) on testnet11. You can skip practice entirely.

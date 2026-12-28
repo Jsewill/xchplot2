@@ -1,7 +1,8 @@
 //! A disposable, approval-only broker. All requests that change its state
 //! come from the loopback dashboard. External pools keep their own policies.
 use super::checks::{manifest, Engine, Process};
-use super::{Result, MIB};
+use super::lending::{Lending, Session};
+use super::{BrowserWorker, Result, MIB};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -9,7 +10,7 @@ use std::fs::File;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ pub(super) struct Pool {
     // A process handle belongs only to an isolated broker we launched.
     process: Option<Mutex<Process>>,
     state: Mutex<State>,
-    pub cancel: AtomicBool,
+    pub lending: Lending,
 }
 struct State {
     verified: BTreeSet<String>,
@@ -29,6 +30,13 @@ struct State {
     result: Value,
     started: Instant,
     approved: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+pub(super) struct Trial {
+    before: Value,
+    browser: Option<Arc<Session>>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl State {
@@ -154,6 +162,7 @@ impl Pool {
         ip: Ipv4Addr,
         existing: Option<SocketAddrV4>,
         groups: bool,
+        worker: Option<BrowserWorker>,
     ) -> Self {
         let mut pool = Self {
             broker: String::new(),
@@ -167,24 +176,25 @@ impl Pool {
                 result: json!({}),
                 started: Instant::now(),
                 approved: false,
+                cancel: Arc::default(),
             }),
-            cancel: AtomicBool::new(false),
+            lending: Lending::new(worker),
         };
         if let Some(address) = existing {
             pool.broker = address.to_string();
             pool.note="Use the existing pool's approval screen. Closing this page leaves that pool running.".into();
             // The phone page can be on Wi-Fi even when the broker is local.
             if *address.ip() == super::LOCAL {
-                pool.forwarding = Some("127.0.0.1 refers to the Android device. Pairing requires USB or emulator port forwarding. For direct Wi-Fi, restart the phone session with --broker set to the pool's LAN address and port.");
+                pool.forwarding = Some("Android app only: 127.0.0.1 refers to the phone. Pairing the app requires USB or emulator port forwarding. For direct Wi-Fi, restart the phone session with --broker set to the pool's LAN address and port.");
             }
         } else if !groups {
             pool.note =
-                "Practice plots are available. This build does not host Android workers.".into();
+                "Practice plots are available. To pair the Android app with a running pool, use --broker.".into();
         } else if let Err(e) = pool.launch(engine, ip) {
             pool.process = None;
             pool.broker.clear();
-            eprintln!("[phone] Android test pool unavailable. {e} Browser practice still works.");
-            pool.note="The Android test pool could not start. Check the terminal. You can still make a browser plot.".into();
+            eprintln!("[phone] Test pool unavailable. {e} Browser practice still works.");
+            pool.note="The test pool could not start. Check the terminal. You can still make a browser plot.".into();
         }
         pool
     }
@@ -258,7 +268,7 @@ impl Pool {
                     .ok_or("The broker did not report a pool ID.")?;
                 self.id = id.into();
                 println!(
-                    "[phone] Android pool {} at {}. Approve matching requests on this computer.",
+                    "[phone] Test pool {} at {}. Approve matching requests on this computer.",
                     &id[..12],
                     self.broker
                 );
@@ -276,9 +286,23 @@ impl Pool {
             .is_some_and(|p| matches!(p.lock().unwrap().0.try_wait(), Ok(None)))
     }
 
+    pub fn can_lend(&self) -> bool {
+        !self.broker.is_empty() && self.lending.enabled()
+    }
+
+    pub fn lend(&self, engine: &Engine, full: bool) -> Result<String> {
+        if !self.can_lend() || (self.process.is_some() && !self.alive()) {
+            return Err("Browser lending is unavailable. Check the computer’s terminal.".into());
+        }
+        if self.process.is_none() && !full {
+            return Err("Allow full-size work to join an existing pool.".into());
+        }
+        self.lending.start(engine, &self.broker, &self.id, full)
+    }
+
     pub fn info(&self) -> Value {
         json!({"broker":self.broker,"pool":self.id.get(..12).unwrap_or(""),"identity":self.id,
-            "note":self.note,"managed":self.process.is_some(),"forwarding":self.forwarding})
+            "note":self.note,"lending":self.can_lend(),"managed":self.process.is_some(),"forwarding":self.forwarding})
     }
 
     fn compute(&self, engine: &Engine, args: &[&str]) -> Result<Value> {
@@ -309,12 +333,19 @@ impl Pool {
     }
     fn pending(&self, engine: &Engine) -> Result<Vec<String>> {
         let waiting = self.compute(engine, &["approve"])?;
+        let browser = self.lending.dashboard();
         Ok(waiting["pending"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|v| {
-                v["purpose"] == "worker" && v["name"] == "Android" && v["policy"] == "approve"
+                v["purpose"] == "worker"
+                    && (v["name"] == "Android"
+                        || (v["name"] == "Browser"
+                            && browser.as_ref().is_some_and(|tab| {
+                                tab["active"] == true && tab["request"] == v["request"]
+                            })))
+                    && v["policy"] == "approve"
             })
             .filter_map(|v| {
                 v["request"]
@@ -327,6 +358,7 @@ impl Pool {
 
     pub fn dashboard(&self, engine: &Engine) -> Value {
         let mut info = self.info();
+        info["lender"] = json!(self.lending.dashboard());
         if self.process.is_some() {
             if let Err(error) = self.status(engine, &mut info) {
                 // The lab still owns its broker and can cancel the local
@@ -348,6 +380,10 @@ impl Pool {
         };
         let one = if let [one] = workers { Some(one) } else { None };
         let phone = one.and_then(|w| w["identity"].as_str());
+        let browser = one
+            .and_then(|w| w["instance"].as_str())
+            .is_some_and(|id| self.lending.for_worker(id).is_some());
+        info["browser_worker"] = json!(browser);
         let state = self.state.lock().unwrap();
         let mut result = state.result_for(phone);
         if result["stage"] == "working" {
@@ -368,7 +404,18 @@ impl Pool {
         info["pending"] = json!(pending);
         info["delivered"] = snapshot["validated_deliveries"]["generation_members"].clone();
         info["checked"] = json!(checked);
-        info["large"] = json!(one.is_some_and(|w| ready(w, checked)));
+        let full_browser =
+            browser && info["lender"]["active"] == true && info["lender"]["full"] == true;
+        let mut large = one.is_some_and(|w| ready(w, checked));
+        if checked && one.is_some_and(accepting) && (full_browser || large) {
+            if let Err(reason) = engine.room(28) {
+                info["large_note"] = json!(reason);
+                large = false;
+            } else if !large {
+                info["large_note"] = json!("Waiting for the worker’s full RAM allowance. Leave the phone connected and try again when memory is available.");
+            }
+        }
+        info["large"] = json!(large);
         info["incompatible"] = json!(one.is_some_and(|w| w["generation_compatible"] != true));
         info["busy"] = json!(one.is_some_and(busy));
         info["accepting"] = json!(one.is_some_and(accepting));
@@ -380,7 +427,9 @@ impl Pool {
             || !valid_request(request)
             || !self.pending(engine)?.iter().any(|s| s == request)
         {
-            return Err("This request expired. Tap Pair phone again.".into());
+            return Err(
+                "This request expired. Reconnect the browser or tap Pair phone in the app.".into(),
+            );
         }
         if decision == "approve" && !workers(&self.snapshot(engine)?)?.is_empty() {
             return Err("One phone is still registered. Stop lending there first. If it disconnected, wait for it to disappear and try again.".into());
@@ -392,7 +441,15 @@ impl Pool {
         Ok(())
     }
 
-    pub fn begin(&self, engine: &Engine, k: u8) -> Result<Value> {
+    pub fn cancel(&self) {
+        self.state
+            .lock()
+            .unwrap()
+            .cancel
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub fn begin(&self, engine: &Engine, k: u8) -> Result<Trial> {
         if !matches!(k, 18 | 22 | 28) {
             return Err("Choose k18, k22 or k28.".into());
         }
@@ -401,7 +458,7 @@ impl Pool {
             return Err("Start lending on just one phone first.".into());
         };
         if w["generation_compatible"] != true {
-            return Err("The phone and computer use different plotters. Install the matching Android app and start lending again.".into());
+            return Err("The phone and computer use different plotters. Reload this page or install the matching Android app and start lending again.".into());
         }
         if busy(w) {
             return Err("The phone is finishing another task. Wait for it to become ready.".into());
@@ -409,45 +466,63 @@ impl Pool {
         if !accepting(w) {
             return Err("Wait for the phone to be ready.".into());
         }
-        engine.room(k)?;
-        let state = self.state.lock().unwrap();
         let id = w["identity"].as_str().ok_or("Cannot identify the phone.")?;
-        if w["instance"].as_str().is_none() {
-            return Err("Reconnect the Android worker.".into());
+        let instance = w["instance"].as_str().ok_or("Reconnect the worker.")?;
+        if k == 28 && !ready(w, self.state.lock().unwrap().verified.contains(id)) {
+            return Err(
+                "Allow k28 when starting the worker. Pass a small check in that session before trying k28."
+                    .into(),
+            );
         }
-        if k == 28 && !ready(w, state.verified.contains(id)) {
-            return Err("Pass a small check first. Then stop lending, choose Auto k28 and start lending again.".into());
-        }
+        engine.room(k)?;
         // A cancellation after launch must survive until the check thread runs.
-        self.cancel.store(false, Ordering::Relaxed);
-        Ok(snapshot)
+        let tab = self.lending.for_worker(instance);
+        let cancel = match &tab {
+            Some(session) => session.start_check()?,
+            None => Arc::default(),
+        };
+        self.state.lock().unwrap().cancel = cancel.clone();
+        Ok(Trial {
+            before: snapshot,
+            browser: tab,
+            cancel,
+        })
     }
 
-    pub fn complete(&self, engine: &Engine, k: u8, before: Value) {
+    pub fn complete(&self, engine: &Engine, k: u8, trial: Trial) {
         // Only publish a running check once the thread has actually started.
         {
             let mut state = self.state.lock().unwrap();
             state.started = Instant::now();
             state.result = json!({"stage":"working","k":k});
         }
-        let result = self.test(engine, k, &before);
+        let result = self.test(engine, k, &trial);
         let mut state = self.state.lock().unwrap();
         match result {
             Ok(test) => {
-                let phone = before["workers"][0]["identity"].as_str().unwrap();
+                let phone = trial.before["workers"][0]["identity"].as_str().unwrap();
                 state.verified.insert(phone.into());
                 state.last_verified = phone.into();
                 println!(
-                    "[phone] Android k{k} matched. {} full proofs verified.",
+                    "[phone] Worker k{k} matched. {} full proofs verified.",
                     test["proofs"]
                 );
                 state.result = test;
             }
-            Err(e) => state.result = json!({"stage":"failed","error":e}),
+            Err(e) => {
+                let message = if trial.cancel.load(Ordering::Relaxed)
+                    && trial.browser.as_ref().is_some_and(|tab| !tab.active())
+                {
+                    "The browser disconnected. Reopen the phone link, tap Start lending and approve the new request."
+                } else {
+                    &e
+                };
+                state.result = json!({"stage":"failed","error":message});
+            }
         }
     }
 
-    fn test(&self, engine: &Engine, k: u8, before: &Value) -> Result<Value> {
+    fn test(&self, engine: &Engine, k: u8, trial: &Trial) -> Result<Value> {
         // The same independent CPU fixtures used for the Android device checks.
         let (count, digest) = match k {
             18 => (
@@ -467,7 +542,13 @@ impl Pool {
         let work = engine.work()?;
         let path = work.path();
         manifest(path, k, &"ab".repeat(32), Some(count))?;
-        let timeout = if k == 28 { 720 } else { 60 };
+        // WebAssembly has a single CPU lane and no hardware AES instructions.
+        let timeout = match (trial.browser.is_some(), k) {
+            (true, 28) => 3600,
+            (true, 22) => 300,
+            (false, 28) => 720,
+            _ => 60,
+        };
         let start = Instant::now();
         engine.run(
             path,
@@ -495,17 +576,17 @@ impl Pool {
                 &(timeout * 1000).to_string(),
             ],
             timeout + 20,
-            Some(&self.cancel),
+            Some(&trial.cancel),
         )?;
         let seconds = (start.elapsed().as_secs_f64() * 100.).round() / 100.;
         self.state.lock().unwrap().result = json!({"stage":"checking","k":k});
         let after = self.snapshot(engine)?;
-        let transferred = delivery_bytes(before, &after, k, count)?;
+        let transferred = delivery_bytes(&trial.before, &after, k, count)?;
         let mut file = File::open(path.join("out/member.gplot")).map_err(|e| e.to_string())?;
         let mut hash = Sha256::new();
         let mut block = vec![0; 1024 * 1024];
         loop {
-            if engine.closing() || self.cancel.load(Ordering::Relaxed) {
+            if engine.closing() || trial.cancel.load(Ordering::Relaxed) {
                 return Err("Check cancelled.".into());
             }
             let n = file.read(&mut block).map_err(|e| e.to_string())?;
@@ -520,7 +601,7 @@ impl Pool {
             );
         }
         drop(file);
-        let proofs = engine.verify(path, Some(&self.cancel))?;
+        let proofs = engine.verify(path, Some(&trial.cancel))?;
         Ok(
             json!({"stage":"verified","k":k,"members":count,"size":transferred,"proofs":proofs,"seconds":seconds}),
         )
@@ -542,7 +623,14 @@ mod tests {
         let lan = Ipv4Addr::new(192, 168, 1, 20);
         let local = Ipv4Addr::LOCALHOST;
         let info = |page, broker| {
-            Pool::start(&engine, page, Some(SocketAddrV4::new(broker, 18444)), true).info()
+            Pool::start(
+                &engine,
+                page,
+                Some(SocketAddrV4::new(broker, 18444)),
+                true,
+                None,
+            )
+            .info()
         };
         let forwarded = info(lan, local);
         assert_eq!(forwarded["broker"], "127.0.0.1:18444");
@@ -561,6 +649,7 @@ mod tests {
             result: json!({"stage":"verified","k":18}),
             started: Instant::now(),
             approved: true,
+            cancel: Arc::default(),
         };
         assert_eq!(state.result_for(Some("first")), json!({}));
         assert_eq!(state.result_for(None), state.result);

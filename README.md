@@ -183,7 +183,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 | Give HDDs longer quiet periods or shorten peak lookups | [Choose a farming policy](guides/farm-layout.md#choose-a-farming-policy) |
 | Add storage, pause work or recover a drive | [Manage a saved fill](guides/manage-a-fill.md) |
 | Check a running fill from a phone | [Watch from Android or iPhone](guides/dashboard.md#check-a-fill-from-a-phone) |
-| Lend an Android phone’s CPU over Wi-Fi | [Try the experimental Android worker](contrib/android/README.md) |
+| Lend a phone’s CPU over Wi-Fi | [Help a running fill](guides/phone.md#help-a-running-fill) with the Android app or an experimental browser worker (source build) |
 | Try the plotter without keys | [Make one practice plot](guides/first-plot.md) in your browser or offline |
 | Connect an iPhone or Android device | [Run `xchplot2 phone` and scan the QR code](guides/phone.md) |
 | <a name="shared-compute"></a>Use multiple pools or lend only when idle | [Manage compute](guides/compute.md) · [Network and firewall checks](guides/compute-network.md) |

@@ -28,7 +28,9 @@ target_compile_options(plotter PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fwasm-excepti
 target_link_options(plotter PRIVATE -fwasm-exceptions
     -sENVIRONMENT=worker -sMODULARIZE=1 -sEXPORT_NAME=BrowserPlotter
     -sINVOKE_RUN=0 -sEXPORTED_RUNTIME_METHODS=FS,callMain
-    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=256MB -sSTACK_SIZE=1MB)
+    # Small practice jobs still start with a small heap. k28 uses the
+    # three-pass CPU layout and never puts a full output file in MEMFS.
+    -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=3584MB -sSTACK_SIZE=1MB)
 
 file(READ "${repo}/LICENSE" license)
 file(READ "${repo}/NOTICE" notice)

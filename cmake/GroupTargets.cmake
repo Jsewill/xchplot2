@@ -31,6 +31,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Windows)$")
     target_link_libraries(xchplot2_groups PUBLIC xchplot2_compute_worker_host pos2_gpu_host pos2_keygen Threads::Threads)
     pos2_grow_identity(xchplot2_groups "${POS2_CHIP_DIR}" GPU NETWORK)
     target_sources(xchplot2_cli PRIVATE tools/xchplot2/group_options.cpp tools/xchplot2/group_commands.cpp
+        tools/xchplot2/browser_worker.cpp
         tools/xchplot2/compute_broker.cpp tools/xchplot2/compute_worker.cpp tools/xchplot2/compute_commands.cpp
         tools/xchplot2/compute_membership.cpp tools/xchplot2/compute_status.cpp tools/xchplot2/compute_pairing.cpp)
     if(WIN32)

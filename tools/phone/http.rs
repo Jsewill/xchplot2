@@ -1,8 +1,9 @@
-//! Serve only embedded assets and a bounded, same-origin practice upload.
+//! Serve embedded assets and bounded, same-origin practice and worker uploads.
 //! The operator's controls exist exclusively on the loopback listener.
 use super::{
-    android::Pool,
     checks::{Engine, Practice, VERIFY_SECONDS},
+    lending::MAX_FRAME,
+    pool::Pool,
     AppFile, Result, LOCAL,
 };
 use serde_json::{json, Value};
@@ -85,7 +86,11 @@ impl App {
             return Ok(());
         }
         if action == "cancel" {
-            self.pool.cancel.store(true, Ordering::Relaxed);
+            self.pool.cancel();
+            return Ok(());
+        }
+        if action == "disconnect" {
+            self.pool.lending.stop();
             return Ok(());
         }
         let check = self.reserve()?;
@@ -94,12 +99,12 @@ impl App {
             "approve" | "deny" => self.pool.decide(&self.engine, name, id),
             "test" => {
                 let k = id.parse().map_err(|_| "Choose k18, k22 or k28.")?;
-                let before = self.pool.begin(&self.engine, k)?;
+                let trial = self.pool.begin(&self.engine, k)?;
                 let mut current = self.task.lock().unwrap();
                 let task = thread::Builder::new()
                     .spawn(move || {
                         let app = &check.0;
-                        app.pool.complete(&app.engine, k, before);
+                        app.pool.complete(&app.engine, k, trial);
                         drop(check);
                     })
                     .map_err(|e| format!("Could not start the phone check. {e}"))?;
@@ -197,6 +202,8 @@ fn page(stream: &mut TcpStream, app: &App, path: &str) -> io::Result<()> {
     let (mime, data): (&str, &[u8]) = match path {
         "" => (HTML, include_bytes!("web/index.html")),
         "app.js" => (SCRIPT, include_bytes!("web/app.js")),
+        "lending.js" => (SCRIPT, include_bytes!("web/lending.js")),
+        "producer.js" => (SCRIPT, include_bytes!("web/producer.js")),
         "worker.js" => (SCRIPT, include_bytes!("web/worker.js")),
         "style.css" => ("text/css", include_bytes!("web/style.css")),
         "plotter.js" => (SCRIPT, include_bytes!("web/plotter.js")),
@@ -274,6 +281,68 @@ fn read(
     }
 }
 
+fn upload(stream: &mut TcpStream, app: &App, initial: &[u8], len: usize) -> io::Result<Vec<u8>> {
+    let mut data = vec![0; len];
+    data[..initial.len()].copy_from_slice(initial);
+    let mut offset = initial.len();
+    let deadline = Instant::now() + Duration::from_secs(UPLOAD_SECONDS);
+    while offset < len {
+        offset += read(stream, app, deadline, &mut data[offset..])?;
+    }
+    Ok(data)
+}
+
+fn lend(
+    stream: &mut TcpStream,
+    app: &App,
+    action: &str,
+    headers: &[httparse::Header<'_>],
+    initial: &[u8],
+) -> io::Result<()> {
+    // Check the exact length and the live assignment before allocating
+    // a body. Only a desktop-selected broker can receive work.
+    let Some(len) = one(headers, "Content-Length")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| initial.len() <= *n && *n <= MAX_FRAME)
+    else {
+        return reply(stream, 400, TEXT, b"Unexpected upload size.");
+    };
+    if len == 0 && matches!(action, "small" | "full") {
+        return match app.pool.lend(&app.engine, action == "full") {
+            Ok(token) => send(stream, &json!({"token":token})),
+            Err(e) => reply(stream, 409, TEXT, e.as_bytes()),
+        };
+    }
+    let session = match app.pool.lending.client(one(headers, "X-Lending")) {
+        Ok(session) => session,
+        Err(e) => return reply(stream, 403, TEXT, e.as_bytes()),
+    };
+    if len == 0 {
+        return match action {
+            "status" => send(stream, &session.status(false)),
+            "stop" => {
+                session.stop(None);
+                reply(stream, 200, TEXT, b"")
+            }
+            _ => reply(stream, 404, TEXT, b"Unknown browser action."),
+        };
+    }
+    let Some((job, seq)) = action
+        .split_once('/')
+        .and_then(|(job, seq)| Some((job.parse::<u64>().ok()?, seq.parse::<u32>().ok()?)))
+    else {
+        return reply(stream, 400, TEXT, b"Invalid browser transfer.");
+    };
+    if len < 12 || !len.is_multiple_of(4) || !session.accepts(job, seq) {
+        return reply(stream, 409, TEXT, b"Check the current browser assignment.");
+    }
+    let packet = upload(stream, app, initial, len)?;
+    match session.upload(job, seq, packet) {
+        Ok(()) => reply(stream, 200, TEXT, b""),
+        Err(e) => reply(stream, 409, TEXT, e.as_bytes()),
+    }
+}
+
 fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
@@ -322,6 +391,9 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
     if method != "POST" || one(req.headers, "Content-Type") != Some("application/octet-stream") {
         return reply(&mut stream, 403, TEXT, b"");
     }
+    if let Some(action) = route.strip_prefix("lend/") {
+        return lend(&mut stream, app, action, req.headers, &head[end..used]);
+    }
     let Some(k) = route
         .strip_prefix("verify/")
         .and_then(|v| v.parse::<u8>().ok())
@@ -347,17 +419,11 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
     let elapsed = one(req.headers, "X-Plot-Ms")
         .and_then(|ms| ms.parse::<u32>().ok())
         .filter(|n| *n <= 900000);
-    let mut data = vec![0; len];
-    data[..used - end].copy_from_slice(&head[end..used]);
-    let mut offset = used - end;
-    let deadline = Instant::now() + Duration::from_secs(UPLOAD_SECONDS);
-    while offset < len {
-        offset += read(&mut stream, app, deadline, &mut data[offset..]).inspect_err(|_| {
-            *app.browser.lock().unwrap() = BrowserCheck::Failed(
-                "Upload stopped. Check Wi-Fi and keep the tab visible when you retry.".into(),
-            );
-        })?;
-    }
+    let data = upload(&mut stream, app, &head[end..used], len).inspect_err(|_| {
+        *app.browser.lock().unwrap() = BrowserCheck::Failed(
+            "Upload stopped. Check Wi-Fi and keep the tab visible when you retry.".into(),
+        );
+    })?;
     match app.practice.verify(&app.engine, k, &data, elapsed) {
         Ok(done) => {
             *app.browser.lock().unwrap() = BrowserCheck::Verified(done.clone());
@@ -414,6 +480,7 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
         }
         Ok(())
     });
+    app.pool.lending.shutdown();
     let task = app.task.lock().unwrap().take();
     if let Some(task) = task {
         let _ = task.join();

@@ -324,8 +324,15 @@ inline size_t save_fragments(Layout const& layout, Work& work, Fragments const& 
     // pages instead of stranding thousands of buffers in thread arenas.
     uint64_t reserved = bins.capacity() * sizeof(bins.front());
     if (reserved > allowance) throw std::length_error("CPU replay fragments exceed the table budget");
+#ifdef __EMSCRIPTEN__
+    // A WebAssembly heap cannot return idle slabs to the OS. Store each
+    // bin separately so it can reuse a hole left by the previous pass
+    // instead of growing the heap by another contiguous half-member.
+    constexpr unsigned region_bins = 1, alignment = 1;
+#else
     const auto region_bins = layout.buckets / layout.fragment_regions();
     const auto alignment = layout.slab_bytes / sizeof(uint32_t);
+#endif
     size_t largest = 0;
     for (unsigned first = 0; first < layout.buckets; first += region_bins) {
         size_t count = 0;

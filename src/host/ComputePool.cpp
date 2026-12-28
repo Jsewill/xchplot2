@@ -926,7 +926,7 @@ char const* wait_reason_detail(WaitReason value)
     case WaitReason::HostCapacity: return "The task needs more host RAM than the worker offers.";
     case WaitReason::GpuCapacity: return "The task needs more GPU memory than the worker offers.";
     case WaitReason::SlotCapacity: return "The task needs more concurrent slots than the worker offers.";
-    case WaitReason::WorkerPaused: return "The worker is paused. Run xchplot2 compute status --verbose on it to see why.";
+    case WaitReason::WorkerPaused: return "The worker is paused. Check its screen or run xchplot2 compute status --verbose on the worker computer.";
     case WaitReason::WorkerDraining: return "The worker has stopped accepting new tasks.";
     case WaitReason::ResourcesReserved: return "Another task is using the resources this task needs.";
     case WaitReason::FairQueue: return "Another plotting job has the next turn.";

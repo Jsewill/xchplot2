@@ -1,13 +1,13 @@
 "use strict";
 
 const element = id => document.getElementById(id);
-const size = () => Number(document.querySelector("input:checked").value);
+const size = () => Number(document.querySelector("#sizes input:checked").value);
 const seconds = ms => (ms / 1000).toFixed(2) + " s";
 function guidance(k) {
     return k === 18 ? "Keep this tab visible and the screen on. Use the same Wi-Fi as your computer." :
         "This can take several minutes. Keep the screen on and this tab visible. Stop if the phone gets hot.";
 }
-let jobs, checkTimeout, current;
+let jobs, checkTimeout, current, updateLending;
 
 function message(text, failed = false) {
     element("message").textContent = text;
@@ -28,6 +28,7 @@ function stop(text, failed = false) {
     const run = current;
     if (!run) return;
     current = null;
+    updateLending?.();
     run.worker?.terminate();
     run.upload.abort();
     clearTimeout(run.uploadDeadline);
@@ -77,9 +78,10 @@ async function verify(run, {file, elapsed}) {
 }
 
 function start() {
-    if (current || !jobs || document.hidden) return;
+    if (current || !jobs || document.hidden || element("start").disabled) return;
     const run = {k: size(), upload: new AbortController(), start: performance.now()};
     current = run;
+    updateLending?.();
     element("sizes").disabled = true;
     element("start").hidden = true;
     element("stop").hidden = false;
@@ -164,14 +166,22 @@ async function connect() {
         if (!response.ok) throw new Error();
         const setup = await response.json();
         pairing(setup);
-        if (!setup.jobs[18]) {
-            element("practice").hidden = true;
-            if (element("pool").hidden) {
-                element("heading").textContent = "Practice is unavailable.";
-                element("intro").textContent = "The computer couldn’t prepare a test file. Check its terminal for the reason, restart the phone session and scan the new code.";
+        updateLending = enableLending(setup.android);
+        const noWorker = element("pool").hidden && element("lending").hidden;
+        element("practice").hidden = !setup.jobs[18];
+        if (setup.android.broker && !setup.android.managed) {
+            element("file-note").textContent = "The plotting computer saves the finished plots for testnet11. Practice files are discarded.";
+            if (noWorker) {
+                element("heading").textContent = "Browser lending is unavailable.";
+                element("intro").textContent = setup.android.lending ?
+                    "Open the link in an updated browser with WebAssembly enabled." :
+                    "On Linux or Windows with browser lending, run xchplot2 phone --broker " + setup.android.broker + " and scan the new code.";
             }
-            return;
+        } else if (!setup.jobs[18] && noWorker) {
+            element("heading").textContent = "Practice is unavailable.";
+            element("intro").textContent = "The computer couldn’t prepare a test file. Check its terminal for the reason, restart the phone session and scan the new code.";
         }
+        if (!setup.jobs[18]) return;
         if (!window.Worker || !window.WebAssembly) {
             message("Open this link in an updated browser with WebAssembly enabled.", true);
             return;

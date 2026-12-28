@@ -953,6 +953,12 @@ class DashboardJob
         return deliveries_.emplace_back(Delivery{id, instance, std::move(local_device)});
     }
 
+    size_t active_hired_workers() const
+    {
+        return std::count_if(deliveries_.begin(), deliveries_.end(),
+            [](auto const& d) { return !d.hired_member.expired(); });
+    }
+
   public:
     // A saved job can supply its daily allowance before the reporter or
     // writers start. They all share this budget for the rest of the run.
@@ -1463,13 +1469,14 @@ class DashboardJob
                           (left == 1 ? " worker left the eligible pool" : " workers left the eligible pool");
         }
         if (changed_supply) reset_supply_estimates();
-        if (change.empty() && registered && registered_ && *registered > *registered_)
-            change = "Worker registered. Waiting for an eligible assignment.";
-        if (!wait.value.empty() && (wait.value != pool_wait_.value || wait.detail != pool_wait_.detail))
+        bool const new_registration = change.empty() && registered && registered_ && *registered > *registered_;
+        if (!wait.value.empty() && (new_registration || wait.value != pool_wait_.value || wait.detail != pool_wait_.detail))
         {
+            if (new_registration) change = "Worker registered";
             if (!change.empty()) change += ". ";
             change += wait.value + ". " + wait.detail;
         }
+        else if (new_registration) change = "Worker registered. Waiting for an eligible assignment.";
         pool_wait_ = std::move(wait);
         registered_ = registered;
         admission_rows_ = std::move(admission);
@@ -1493,6 +1500,14 @@ class DashboardJob
             decisions_.push_back({"Worker availability", change + "   Existing grants finish. The owner re-evaluates remaining work.", DashboardFrame::Section::choices});
         }
         return change;
+    }
+    // The progress reporter starts the generation clock when it requests a
+    // member. Waiting for a pool slot need not mean any worker is plotting.
+    std::string generation_wait() const
+    {
+        std::lock_guard lock(mutex_);
+        if (pool_wait_.value.empty() || active_hired_workers()) return {};
+        return pool_wait_.value;
     }
     void failed_delivery(std::string const& id, std::string const& instance, std::string_view cause)
     {
@@ -1564,8 +1579,7 @@ class DashboardJob
             if (planned && *planned && files <= *planned) frame.metrics[2].detail += " / " + std::to_string(*planned);
         }
         auto& compute = frame.panels[0]; compute.heading = "Compute";
-        auto const hired_active = std::count_if(deliveries_.begin(), deliveries_.end(),
-            [](auto const& d) { return !d.hired_member.expired(); });
+        auto const hired_active = active_hired_workers();
         if (hired_active) compute.rows[0] = {"Hired workers", std::to_string(hired_active) + " active"};
         else if (shared && roster_complete_ && previous_routes_.size() == 1)
         {

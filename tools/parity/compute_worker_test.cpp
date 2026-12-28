@@ -4,6 +4,7 @@
 #define GROW_TEST_WORKER_GPU 1
 #endif
 #include "host/ComputeWorker.cpp"
+#include "host/BrowserFragments.hpp"
 #include "host/MatchSizing.hpp"
 #include "host/WorkerGpuProcess.hpp"
 #include "compute_pool_fixture.hpp"
@@ -24,6 +25,44 @@ template <typename Operation> void rejects(Operation&& operation)
     bool rejected = false;
     try { operation(); } catch (std::exception const&) { rejected = true; }
     require(rejected, "worker accepted an invalid or over-budget operation");
+}
+
+void browser_fragments()
+{
+    using namespace pos2gpu::browser;
+    constexpr uint32_t count = uint32_t(frame_rows) + 2;
+    constexpr uint64_t limit = uint64_t{1} << 56;
+    std::vector<uint64_t> rows(count, UINT32_MAX);
+    rows[0] = 0;
+    rows[frame_rows - 1] += UINT32_MAX;
+    rows[frame_rows] = rows[frame_rows - 1] + 1;
+    rows.back() = limit - 1;
+
+    Encoder encoder(count);
+    Decoder decoder;
+    size_t offset = 0;
+    auto receive = [&](auto frame)
+    {
+        require(!decoder.complete(), "premature browser member completion");
+        auto const result = decoder.read(frame, count, limit);
+        require(std::equal(result.begin(), result.end(), rows.begin() + offset), "browser member changed across frames");
+        offset += result.size();
+    };
+    encoder.append(std::span(rows).first(7), receive);
+    encoder.append(std::span(rows).subspan(7, frame_rows - 6), receive);
+    require(offset == frame_rows, "browser did not stream the first frame");
+    rejects([&] { decoder.read(std::array{count - 1, 1u, 0u}, count, limit); });
+    encoder.append(std::span(rows).last(1), receive);
+    require(offset == rows.size() && decoder.complete(), "truncated browser member");
+    rejects([&] { decoder.read(std::array{count, 1u, 0u}, count, limit); });
+    rejects([&] { encoder.append(std::span(rows).last(1), receive); });
+
+    Decoder invalid;
+    for (auto const& frame : std::vector<std::vector<uint32_t>>{
+        {}, {0, 0, 0}, {count + 1, 1, 1}, {2, 1, 1}, {1, 1, 1, 2},
+        {1, 1, UINT32_MAX}, {1, 1, UINT32_MAX, 1, 0}, {1, 1, UINT32_MAX, 0, 1u << 24}})
+        rejects([&] { invalid.read(frame, count, limit); });
+    require(!invalid.total(), "rejected browser frame advanced the decoder");
 }
 
 void packed_word_validation()
@@ -121,10 +160,10 @@ void generation()
     std::array<uint8_t, 32> id{}; std::iota(id.begin(), id.end(), uint8_t(0));
     worker_detail::CpuLimit limit(1);
     auto expected = worker_original_reference(18, 2, id);
-    auto collect = [&]
+    auto collect = [&](WorkerService& source)
     {
         std::unique_ptr<CompactMemberReceiver> receiver;
-        service.generate_local(18, 2, id, [&](PackedFragmentTile const& tile, uint64_t count)
+        source.generate_local(18, 2, id, [&](PackedFragmentTile const& tile, uint64_t count)
         {
             if (!receiver) receiver = std::make_unique<CompactMemberReceiver>(18, size_t(count));
             require(tile.words.size_bytes() <= options.tls.max_frame_bytes, "worker tile exceeded transport window");
@@ -149,7 +188,7 @@ void generation()
     while (!ready.load()) std::this_thread::yield(); auto const baseline = process_threads();
     peak.store(baseline); measure.store(true);
     std::vector<uint64_t> actual;
-    try { actual = collect(); }
+    try { actual = collect(service); }
     catch (...) { sampling.store(false); sampler.join(); throw; }
     sampling.store(false); sampler.join();
     require(actual == expected, "worker CPU compact stream differs from original reference TU");
@@ -161,7 +200,25 @@ void generation()
         if (!tile.words.empty() && ++tiles == 4) throw std::runtime_error("receiver disconnected mid-member");
     }); });
     require(tiles == 4, "worker did not stop at the failed output window");
-    require(collect() == expected, "worker could not be reused after a failed consumer");
+    require(collect(service) == expected, "worker could not be reused after a failed consumer");
+    {
+        auto tab = options;
+        tab.max_k = 22;
+        tab.max_batch_members = tab.capacity.cpu_threads = tab.capacity.slots = 1;
+        tab.available_resources = pool_test::fixed_resources(tab.capacity);
+        unsigned calls = 0;
+        tab.fragment_producer = [&](auto k, auto strength, auto const& plot, auto const&, auto const& send)
+        {
+            ++calls;
+            require(k == 18 && strength == 2 && plot == id, "streaming producer received the wrong assignment");
+            send(uint32_t(expected.size()), std::span(expected).first(7));
+            send(uint32_t(expected.size()), std::span(expected).subspan(7));
+        };
+        WorkerService browser(tab);
+        require(!browser.local_generation_offer(24, 2, 1).demand.slots, "worker offered a declined plot size");
+        rejects([&] { browser.generate_local(24, 2, id, [](auto const&, uint64_t) {}); });
+        require(collect(browser) == expected && calls == 1, "streamed CPU result differs from the reference");
+    }
     Member interrupted{std::vector<uint64_t>(expected)};
     interrupted.compact(18);
     rejects([&] { std::move(interrupted).drain_packed(1, [](auto const& tile, uint64_t)
@@ -1647,7 +1704,7 @@ int main(int argc, char** argv)
         catch (std::exception const& error) { std::cerr << error.what() << '\n'; return 1; }
     }
 #endif
-    try { scoped_threads(); packed_word_validation(); budget(); refresh_fairness(); fitted_broker_budget(); cpu_replay(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
+    try { scoped_threads(); browser_fragments(); packed_word_validation(); budget(); refresh_fairness(); fitted_broker_budget(); cpu_replay(); transport_limits(); retained_budget(); chunk_headers(); renewal_errors(); offered_cpus(); generation(); if (argc == 4) network(argv[1], argv[2], argv[3]);
         else if (argc == 2 && std::string_view(argv[1]) == "--network")
         { pool_test::Directory directory; auto ca = pool_test::issue(directory.path, "worker-ca");
           auto identity = pool_test::issue(directory.path, "worker-host", &ca);

@@ -81,12 +81,12 @@ That takes about 4.50 GiB for four threads or 4.63 GiB for 16.
 The plotter chooses the layout automatically. Leave the RAM limit
 unset unless you need to protect other work.
 
-**Short on RAM?** A k28 CPU worker can generate a member with **3 GiB**
+**Short on RAM?** A CPU can generate a k28 strength-2 member with **3 GiB**
 by rebuilding parts of the plot. Giving it 3,456 MiB saves one of the
 three passes. At 3,720 MiB it can finish in one pass with up to 12
-threads. At 3,808 MiB it can use up to 16 threads in one pass. This works for
-single files, groups using compact members and compute pool workers.
-Groups that keep raw members need the larger tables.
+threads. At 3,808 MiB it can use up to 16 threads in one pass.
+Groups that keep raw members need the larger tables. Allow extra RAM for
+group assembly and [compute pool transfers](compute.md#limit-the-resources-a-worker-lends).
 
 To try it without plotting keys, replace `/mnt/plots` with an existing
 directory. The benchmark writes one synthetic member there and removes
@@ -96,12 +96,17 @@ it afterward.
 xchplot2 bench -d cpu --cpu-workers 1 -k 28 -s 2 --max-host-ram 3GiB --warmup 0 -n 1 -o /mnt/plots
 ```
 
-For CPU-only `bench` or `batch`, `--max-host-ram min` selects a single
-worker with the smallest supported allowance. Add `--phase-timing on`
-to see the thread count and, for replay, the number of passes.
+For CPU-only `bench` or `batch`, `--max-host-ram min` gives one worker
+the smallest supported allowance. At k28 strength 2 that's **3,052 MiB**
+for one member, shared across the worker's threads. Actual usage can be
+lower. A [3 GiB CPU run](measurements/processors.md#cpu-plotting-with-a-3-to-4-gib-allowance)
+peaked at 2,870 MiB. With tables in VRAM, an
+[RTX 4090 run](measurements/gpus.md#plotting-with-less-than-1-gib-of-host-ram)
+peaked at 214 MiB of host RAM with a 4,352 MiB plotting VRAM limit.
+Add `--phase-timing on` to see the thread count and, for replay,
+the number of passes.
 
-The allowance covers the worker. Leave extra room for the OS, group
-assembly, compute pool transfers and files on a RAM drive. A machine
+Leave extra room for the OS and files on a RAM drive. A machine
 with 4 GiB of installed RAM will have less than 4 GiB available.
 If a service or container also limits the process, leave room above
 the worker allowance for the runtime and memory allocator.

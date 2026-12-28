@@ -9,6 +9,7 @@ two. An ordinary `fill` can run its own broker on the plotting machine.
 | Speed up a fill with a second machine | [Join a running fill](#start-the-pool-and-join-a-worker) |
 | Hire another worker using test coins | [Set a spending limit for a running fill](paid-compute.md#hire-a-worker-for-a-running-fill) (experimental) |
 | Try an Android phone on the LAN | [Pair a phone and verify a test file](../contrib/android/README.md) (experimental) |
+| Lend one browser CPU thread from a phone | [Connect to fill](phone.md#help-a-running-fill) (experimental, Linux or Windows source build) |
 | Try a phone without joining a pool | [Connect a phone and make a practice plot](phone.md) |
 | Use another pool's workers for your plots | [Add a pool on the plotting machine](#add-pools-to-a-plotting-machine) |
 | Lend only when idle or reserve RAM | [Limit the worker](#limit-the-resources-a-worker-lends) |
@@ -299,13 +300,17 @@ On a worker, `compute join --offer-ram 8G` caps that launch. A background join
 remembers its launch options across service restarts. A later join can change
 the offer within the machine-wide ceilings set by `compute configure`.
 
-A k28 CPU worker can finish in one pass with 3,720 MiB for generation
-on up to 12 threads, or 3,808 MiB on up to 16 threads.
-When RAM is tight it automatically switches to two or three passes. Allow at least
-[3,052 MiB for generation](development/cpu-memory.md#can-one-k28-member-fit-in-3-gib)
-plus room for the worker service, transfers and any other members held
-for group encoding. Leave `--offer-ram` unset to let the worker use
-available memory.
+**Why does a 3 GiB CPU benchmark work when a 3 GiB pool offer doesn't?**
+At k28 strength 2, the CPU needs at least
+[3,052 MiB for generation](development/cpu-memory.md#can-one-k28-member-fit-in-3-gib).
+The pool offer also covers the worker service and transfers. For example,
+one CPU slot connected to one broker on Linux needs about **3,168 MiB**
+with the default transfer settings. Keeping extra members for group
+encoding takes more RAM. Leave `--offer-ram` unset to use available memory.
+
+With more RAM, generation can finish in one pass with 3,720 MiB on up to
+12 threads or 3,808 MiB on up to 16 threads. The worker automatically
+switches to two or three passes when RAM is tight.
 
 Use `compute join --lend-when idle` to admit new work after five seconds
 with CPU activity at or below 10%. A worker lending a GPU also measures that

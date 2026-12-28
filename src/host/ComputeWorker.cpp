@@ -1279,6 +1279,10 @@ static uint64_t validated_worker_baseline(WorkerConfig const& config)
         "worker requires bounded offered CPUs and slots");
     require(config.generation_threads <= config.capacity.cpu_threads,
         "worker generation threads exceed offered CPUs");
+    require(pos2gpu::supported_plot_k(config.max_k), "invalid maximum worker plot size");
+    require(!config.fragment_producer || (config.backend == "cpu" && config.capacity.slots == 1 &&
+        config.capacity.cpu_threads == 1 && config.max_batch_members == 1),
+        "a streaming CPU producer handles one member at a time");
     require(config.max_batch_members && config.max_batch_members <= pool::max_generation_batch_members &&
         config.max_window_chunks && config.max_task_bytes && config.max_task_bytes <= UINT32_MAX &&
         config.task_timeout_ms,
@@ -2355,7 +2359,7 @@ struct WorkerService::Impl
         std::vector<pool::GenerationProfile> result;
         auto const retained = standing - service_baseline;
         for (auto k : pos2gpu::plot_format::sizes)
-            for (uint8_t strength = STRENGTH_MIN; pos2gpu::supported_plot_strength(k, strength); ++strength)
+            for (uint8_t strength = STRENGTH_MIN; k <= config.max_k && pos2gpu::supported_plot_strength(k, strength); ++strength)
             {
                 auto const cpu = cpu_generation_profile(config, capacity, k, strength);
                 result.push_back(cpu);
@@ -2686,6 +2690,7 @@ struct WorkerService::Impl
         bool independent = false)
     {
         cancel = cancellation(cancel); cancel.check();
+        if (k > config.max_k) throw pool::UnsupportedResources("the worker did not offer this plot size");
         require(!ids.empty() && ids.size() <= config.max_batch_members &&
             (bool(packed_sink) != bool(contribution_sink)), "worker generation batch exceeds configured limit");
         require(!independent || (use_gpu && contribution_sink && !manifest), "invalid independent contribution task");
@@ -3143,6 +3148,26 @@ struct WorkerService::Impl
                     auto const params = parameters(k, strength, id);
                     try
                     {
+                        if (config.fragment_producer)
+                        {
+                            std::optional<CompactMemberBuilder> builder;
+                            uint32_t expected = 0;
+                            config.fragment_producer(k, strength, id, cancel, [&](uint32_t total, auto rows)
+                            {
+                                check();
+                                require(total && total <= bound && !rows.empty() && (!builder || total == expected),
+                                    "streamed CPU member count changed or exceeded the admitted bound");
+                                if (!builder)
+                                {
+                                    expected = total;
+                                    builder.emplace(k, total, hash.get());
+                                }
+                                builder->append(rows);
+                            });
+                            check();
+                            require(builder.has_value(), "no rows from streaming CPU producer");
+                            return builder->finish();
+                        }
                         auto buckets = pos2gpu::cpu::generate_streaming(params, compute.threads(), bytes, check,
                             config.fixed_generation_threads);
                         require(buckets.size() <= bound, "worker CPU output exceeds admitted fragment bound");
@@ -3403,6 +3428,8 @@ struct WorkerService::Impl
             auto const operation = Operation(in.u8()); uint8_t const k = in.u8(), strength = in.u8();
             require(generation_output(operation) == lease->task.generation_output, "worker generation output differs from lease");
             require(k == lease->task.k && strength == lease->task.strength, "worker parameters differ from lease");
+            if (k > config.max_k || (config.fragment_producer && operation == Operation::Encode))
+                throw pool::UnsupportedResources("the worker did not offer this operation or plot size");
             if (operation == Operation::Packed || operation == Operation::Contributions || operation == Operation::Fresh)
             {
                 require(lease->task.kind != pool::Kind::Pack, "packing lease cannot generate members");
@@ -3639,7 +3666,9 @@ struct WorkerService::Impl
           if (!value.capacity.gpu_bytes) value.gpu_recovery = gpu_pause_reason();
 #endif
         }
-        value.capabilities = pool::capability(pool::Kind::Pack) | pool::capability(pool::Kind::GenerateCpu);
+        value.max_k = config.max_k;
+        value.capabilities = pool::capability(pool::Kind::GenerateCpu);
+        if (!config.fragment_producer) value.capabilities |= pool::capability(pool::Kind::Pack);
         value.generation_threads = std::min(config.generation_threads, std::max(1u, value.capacity.cpu_threads));
         value.codec_limits = {config.max_window_chunks, config.max_task_bytes};
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
@@ -3926,6 +3955,8 @@ unsigned WorkerService::generate_assigned(pool::Lease const& lease,
 void WorkerService::encode_assigned(pool::Lease const& lease, std::span<uint8_t const> payload,
     uint64_t maximum, std::function<void(size_t, std::span<uint8_t const>)> const& sink, WorkerCancellation cancel)
 {
+    if (impl_->config.fragment_producer || lease.task.k > impl_->config.max_k)
+        throw pool::UnsupportedResources("the worker did not offer packing for this plot size");
     require(owns(lease) && lease.task.kind == pool::Kind::Pack &&
         lease.task.chunk_count && lease.task.chunk_count <= impl_->config.max_window_chunks &&
         payload.size() == lease.task.work_units && maximum == lease.task.max_output_bytes &&
@@ -3966,7 +3997,8 @@ WorkerLocalOffer WorkerService::local_generation_offer(uint8_t k, uint8_t streng
     std::lock_guard lock(impl_->advertisement_mutex);
     auto const sampled = impl_->current_capacity();
     result.capacity = sampled.capacity; result.standing_host_bytes = sampled.standing;
-    if (!members || members > impl_->config.max_batch_members || !pos2gpu::supported_plot_parameters(k, strength)) return result;
+    if (!members || members > impl_->config.max_batch_members || k > impl_->config.max_k ||
+        !pos2gpu::supported_plot_parameters(k, strength)) return result;
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     result.gpu_recovery = impl_->gpu_pause_reason();
     if (!result.gpu_recovery.empty()) return result;

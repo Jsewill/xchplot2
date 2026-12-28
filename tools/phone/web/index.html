@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#0c1224">
   <title>Plot on this phone · xchplot2</title>
   <link rel="stylesheet" href="style.css">
+  <script src="lending.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -50,8 +51,39 @@
       <details><summary>File details</summary><p id="file-size"></p><code id="digest"></code></details>
     </div>
   </section>
+  <section id="lending" hidden aria-labelledby="lend-title">
+    <small id="lend-address"></small>
+    <h2 id="lend-title">Test a browser worker</h2>
+    <div id="offer">
+      <p id="offer-note">Start with small checks. The computer chooses the next test after you approve the connection.</p>
+      <label for="allow-full">
+        <input type="checkbox" id="allow-full">
+        <span><b>Allow full-size k28 plots</b>
+        <small>Up to 3.5 GiB of RAM plus browser overhead and about 1 GB of Wi-Fi traffic per member. Your phone may close this tab.</small></span>
+      </label>
+      <p>Plug in, use trusted Wi-Fi and keep this tab visible. Stop if the device gets hot.</p>
+    </div>
+    <div id="live" hidden>
+      <div class="route" aria-hidden="true">
+        <span>Browser</span><i></i><span>Wi-Fi</span><i></i><span>Pool</span>
+      </div>
+      <strong id="lend-state" role="status"></strong>
+      <progress id="delivery" aria-label="Member sent to computer" hidden></progress>
+      <dl id="request" hidden>
+        <dt>Request ID</dt><dd id="request-id"></dd>
+        <dt>Pool ID</dt><dd id="pool-id"></dd>
+      </dl>
+      <dl>
+        <dt>Time lending</dt><dd id="lend-time"></dd>
+        <dt>Members sent to pool</dt><dd id="lend-count"></dd>
+      </dl>
+    </div>
+    <button id="lend">Start lending</button>
+    <button id="leave" hidden>Stop lending</button>
+    <p id="lend-status" role="status"></p>
+  </section>
   <aside id="pool" hidden>
-    <h2 id="pool-title">Lend this phone’s CPU</h2>
+    <h2 id="pool-title">Use the Android app</h2>
     <p id="pairing"></p>
     <a id="pair">Open the Android app</a>
     <details id="install" hidden>
@@ -61,7 +93,7 @@
     </details>
     <p><small id="broker"></small></p>
   </aside>
-  <footer>No installation or keys needed for practice. Test files are discarded and cannot be farmed. <a href="licenses.txt">Licenses</a></footer>
+  <footer><span id="file-note">No installation or keys needed here. Practice files are discarded.</span> <a href="licenses.txt">Licenses</a></footer>
 </main>
 </body>
 </html>

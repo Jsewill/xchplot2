@@ -576,6 +576,10 @@ public:
                 bool const active = first_active != counts.end();
                 auto const now = std::chrono::steady_clock::now();
                 bool const in_place = progress_in_place(args_);
+                bool const shared = args_.compute_session || args_.automatic_compute || !args_.pool_broker.empty();
+                auto const generating = counts[size_t(Phase::generate)];
+                auto const generation_wait = generating && shared && args_.dashboard_job
+                    ? args_.dashboard_job->generation_wait() : std::string{};
                 if ((drawn || observing) && args_.dashboard_job)
                 {
                     frame = {};
@@ -583,16 +587,22 @@ public:
                     using Frame = group_grow::DashboardFrame;
                     auto const generated = state->generated.load(), assembled = state->members.load(), received = state->received_bytes.load();
                     auto const waits = state->waits.load();
-                    bool const shared = args_.compute_session || args_.automatic_compute || !args_.pool_broker.empty();
                     frame.add(Frame::stages, "Generate", std::to_string(generated) + (generated == 1 ? " member   " : " members   ") +
-                        std::to_string(counts[size_t(Phase::generate)]) + " active");
+                        (generation_wait.empty() ? std::to_string(generating) + " active" : generation_wait));
                     frame.add(Frame::stages, "Transfer", shared || received ? group_grow::dashboard_bytes(received) + " received" : "Local only");
                     frame.add(Frame::stages, "Assembly", std::to_string(assembled) + (assembled == 1 ? " member" : " members"));
                     std::array<Frame::Row, size_t(Phase::count) - 1> phases;
                     size_t phase_count = 0;
                     for (size_t i = 1; i < counts.size(); ++i) if (counts[i])
+                    {
+                        if (i == size_t(Phase::generate) && !generation_wait.empty())
+                        {
+                            phases[phase_count++] = {"Generation requested " + std::to_string(elapsed[i]) + " s ago", generation_wait};
+                            continue;
+                        }
                         phases[phase_count++] = {std::string(names[i]) + "   " + std::to_string(counts[i]) + " active   " + std::to_string(elapsed[i]) + " s",
                             "Phase I/O   " + group_grow::dashboard_bytes(read[i]) + " read   " + group_grow::dashboard_bytes(written[i]) + " written"};
+                    }
                     auto const phase_readings = std::span(phases).first(phase_count);
                     if (phase_count > 1) frame.state = std::to_string(phase_count) + " stages active";
                     else if (active) frame.state = std::string("Now ") + names[first_active - counts.begin()];
@@ -685,7 +695,9 @@ public:
                     if (received) out << "; " << received / mib << " MiB received";
                     for (size_t i = 1; i < counts.size(); ++i) if (counts[i])
                     {
-                        out << "; " << names[i];
+                        out << "; ";
+                        if (i == size_t(Phase::generate) && !generation_wait.empty()) out << generation_wait;
+                        else out << names[i];
                         if (i != size_t(Phase::generate)) out << ' ' << counts[i] << (counts[i] == 1 ? " file" : " files");
                         out << " (" << elapsed[i] << "s";
                         if (read[i] || written[i]) out << ", " << read[i] / mib << " MiB read, " << written[i] / mib << " MiB written";
