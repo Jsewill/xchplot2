@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -73,17 +73,16 @@ fn display_name(s: &str) -> Result<String> {
     }
     Ok(s.trim().into())
 }
-fn local_ip() -> Ipv4Addr {
-    // Route selection without sending any packets, as in the phone server.
-    let addr = || {
-        let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-        s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-        match s.local_addr().ok()?.ip() {
-            IpAddr::V4(ip) if ip.is_private() => Some(ip),
-            _ => None,
-        }
-    };
-    addr().unwrap_or(Ipv4Addr::LOCALHOST)
+fn network_choices(
+    default: Option<Ipv4Addr>,
+    shared: Option<Ipv4Addr>,
+) -> (String, Option<Ipv4Addr>) {
+    let lan = default
+        .filter(Ipv4Addr::is_private)
+        .unwrap_or(Ipv4Addr::LOCALHOST);
+    // Don't suggest an ISP's shared address on the default route.
+    let vpn = shared.filter(|ip| Some(*ip) != default && crate::shared_address((*ip).into()));
+    (format!("{lan}:18462"), vpn)
 }
 impl Sharing {
     pub(super) fn online(&self) -> bool {
@@ -116,13 +115,19 @@ impl Sharing {
             .ok_or_else(|| "Remote access is off on this computer.".to_owned())
     }
     pub(super) fn overview(&self) -> Value {
+        // Use the OS route to Tailscale's internal address as a suggestion
+        // only. Owners can always supply another private address by hand.
+        let (suggested, vpn) = network_choices(
+            crate::route_source(Ipv4Addr::new(192, 0, 2, 1)),
+            crate::route_source(Ipv4Addr::new(100, 100, 100, 100)),
+        );
         let Some(a) = self.live.as_ref() else {
-            return json!({"online":false,"suggested":format!("{}:18462",local_ip()),"canWeb":cfg!(feature="web")});
+            return json!({"online":false,"suggested":suggested,"vpn":vpn,"canWeb":cfg!(feature="web")});
         };
-        json!({"online":true,"name":a.name,"origin":a.origin,"web":a.web,"scope":a.scope,"prepared":a.prepared,"until":a.until,
-        "watch":a.watch.as_ref().map(|w| &w.id),
-        "canInvite":!a.token.is_empty() && a.until>now(),
-        "devices":a.devices.iter().map(|d|json!({"name":d.name,"id":d.id,"role":d.role,"approved":d.approved,"expires":d.expires})).collect::<Vec<_>>()})
+        let devices = a.devices.iter().map(|d|json!({"name":d.name,"id":d.id,"role":d.role,"approved":d.approved,"expires":d.expires})).collect::<Vec<_>>();
+        json!({"online":true,"name":a.name,"origin":a.origin,"web":a.web,"scope":a.scope,"vpn":vpn,
+            "prepared":a.prepared,"until":a.until,"watch":a.watch.as_ref().map(|w| &w.id),
+            "canInvite":!a.token.is_empty() && a.until>now(),"devices":devices})
     }
 }
 impl Access {
@@ -145,7 +150,7 @@ impl Controller {
         let name = display_name(&config.name)?;
         let addr = config.address;
         if !crate::private_address(addr.ip()) {
-            return Err("Choose this computer’s private LAN address. Use a private network to reach a remote farm.".into());
+            return Err("Choose this computer’s private LAN or VPN address. Public addresses cannot share a farm.".into());
         }
         if config.web && (!cfg!(feature = "web") || config.certificate.is_none()) {
             return Err("Browser access requires a web-enabled package and an HTTPS certificate trusted by the browser.".into());
@@ -154,7 +159,11 @@ impl Controller {
             return Err("Turn off the current connection before sharing a different farm.".into());
         }
         let (tls, certificate) = http::tls(&config)?;
-        let listener=TcpListener::bind(addr).await.map_err(|e|format!("Cannot listen on {addr}. Check this computer’s address or choose another port. {e}"))?;
+        let listener = TcpListener::bind(addr).await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => format!("TCP port {} is in use. Choose a different port and create a new invitation.", addr.port()),
+            std::io::ErrorKind::AddrNotAvailable => format!("{} is not available on this computer. Check the LAN or connect the private VPN and try again.", addr.ip()),
+            _ => format!("Cannot listen on {addr}. Check this computer’s address or choose another port. {e}"),
+        })?;
         let origin = format!(
             "https://{}",
             listener.local_addr().map_err(|e| e.to_string())?

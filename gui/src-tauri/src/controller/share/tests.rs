@@ -3,6 +3,20 @@ use crate::{
     controller::Form,
     peer::{PeerAction, Peers},
 };
+
+#[test]
+fn a_private_vpn_is_a_choice_and_never_the_default_lan_address() {
+    let lan = Some(Ipv4Addr::new(192, 168, 1, 2));
+    let vpn = Some(Ipv4Addr::new(100, 91, 2, 3));
+    assert_eq!(network_choices(lan, vpn), ("192.168.1.2:18462".into(), vpn));
+    assert_eq!(network_choices(vpn, vpn), ("127.0.0.1:18462".into(), None));
+    assert_eq!(network_choices(None, vpn), ("127.0.0.1:18462".into(), vpn));
+    assert_eq!(network_choices(lan, lan).1, None);
+    assert_eq!(
+        network_choices(lan, Some(Ipv4Addr::new(100, 128, 1, 1))).1,
+        None
+    );
+}
 pub(super) fn controller(root: &std::path::Path) -> Arc<Controller> {
     // Model a controller with group support. Supply status samples directly.
     // The command runner must never find or execute an installed plotter here.

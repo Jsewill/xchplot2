@@ -94,6 +94,12 @@ def check_desktop_help(binary, root):
     assert "Usage:" in pool.run([binary, "practice", "--keep", target, "-h"]).stdout
     assert not target.exists()
     assert "Usage:" in pool.run([binary, "phone", "--address", "127.0.0.1", "--help"]).stdout
+    for args in ([], ["--address", "127.0.0.1"], ["--address", "192.168.1.20"]):
+        error = pool.run([binary, "phone", *args, "--broker", "100.64.0.1:18444"], code=1).stderr
+        assert "--address" in error and "VPN" in error, error
+    for address in ("100.63.255.255", "100.128.0.0", "203.0.113.1"):
+        error = pool.run([binary, "phone", "--address", address], code=1).stderr
+        assert "private IPv4" in error, error
     assert f"{program} market demo" in pool.run([binary, "market"]).stdout
     estimate = pool.run([binary, "market", "estimate", "--help"]).stdout
     assert pool.run([binary, "market", "estimate", "--help-all"]).stdout == estimate
@@ -159,8 +165,12 @@ plotter({instantiateWasm, sendFrame(frame) {
     process.stdout.write(Buffer.from(frame));
 }}).then(m => { process.exitCode = m.callMain(["lend","18","2",process.argv[4]]); });
 '''
+    uploaded = 0
     for serial in range(1, 4):
         worker, view = wait(lambda w, v: w.get("task", {}).get("id") == serial)
+        progress = view["result"]
+        assert progress["stage"] == "working" and progress["members"] == 3 and progress["elapsed"] >= 0
+        assert 0 <= progress["accepted"] < serial
         task = worker["task"]
         assert task["k"] == 18 and task["strength"] == 2
         assert "plot" not in view["lender"].get("task", {})
@@ -174,15 +184,18 @@ plotter({instantiateWasm, sendFrame(frame) {
             size = int.from_bytes(data[:4], "little")
             assert 12 <= size <= len(data) - 4
             request(upload + str(seq), data=data[4:4 + size], token=token)
+            uploaded += size
             seq += 1
             data = data[4 + size:]
         assert seq
-    _, view = wait(lambda w, v: w["sent"] == 3 and v["result"].get("stage") == "verified", 60)
+    worker, view = wait(lambda w, v: w["sent"] == 3 and v["result"].get("stage") == "verified", 60)
+    assert worker["uploaded_bytes"] == view["lender"]["uploaded_bytes"] == uploaded > 0
     assert view["result"]["members"] == 3 and view["result"]["proofs"] and not view["large"]
     # A guided check has no alternate worker. Closing its tab should
     # release the check without waiting for the compute timeout.
     request("/test/18", data=b"", session=session)
-    wait(lambda w, v: "task" in w)
+    _, again = wait(lambda w, v: "task" in w)
+    assert again["result"]["accepted"] == 0 and again["delivered"] == 3
     request("/disconnect", data=b"", session=session)
     assert not json.loads(request(path + "lend/status", data=b"", token=token))["active"]
     deadline = time.monotonic() + 10
@@ -192,6 +205,34 @@ plotter({instantiateWasm, sendFrame(frame) {
             break
         time.sleep(.1)
     assert result["stage"] == "failed" and "Start lending" in result["error"], result
+
+
+def check_session_firewall(run):
+    """An active phone or controller listener need not have a saved pool."""
+    local = "100.88.1.1"
+    peer = "100.88.1.2"
+    ports = ("--listen", f"{local}:18448", "--listen", f"{local}:18449")
+    args = ("--from", peer, *ports)
+    def preview(*options, code=0):
+        return run("authority", "firewall", *options, code=code).stdout
+
+    text = preview("--firewall", "ufw", *args)
+    for port in (18448, 18449):
+        rule = f"allow in proto tcp from {peer} to {local} port {port}"
+        assert f"sudo ufw {rule}\n" in text and f"sudo ufw delete {rule}" in text
+    assert "5353" not in text and "any" not in text
+    text = preview("--firewall", "windows", *args)
+    assert text.count("New-NetFirewallRule -Name") == 2 and text.count("Remove-NetFirewallRule -Name") == 2
+    assert f"-RemoteAddress '{peer}' -LocalAddress '{local}'" in text
+    text = preview("--firewall", "firewalld", "--zone", "home", "--listen", "[fd42::1]:18462", "--from", "fd42::2")
+    assert 'source address="fd42::2" destination address="fd42::1" port port="18462"' in text
+    assert "--remove-rich-rule" in text and "--permanent" not in text
+    for invalid in (("--role", "both", *args), ("--discovery", "on", *args),
+                    ("--from", "10.2.3.4/24", *ports), ("--from", "fd42::1", *ports),
+                    ("--from", "100.128.0.1", *ports), ("--from", peer, "--listen", "0.0.0.0:18462"),
+                    ("--from", peer, "--listen", "100.63.0.1:18462"), ("--from", peer, "--listen", "example.org:80"),
+                    ("--from", peer, "--listen", "192.168.1.2:0")):
+        assert not preview("--firewall", "ufw", *invalid, code=1)
 
 
 def check_practice(binary, root):
@@ -209,7 +250,8 @@ def check_practice(binary, root):
     origin = f"http://127.0.0.1:{port}"
     apk = root / "test.apk"
     apk.write_bytes(b"PK\x03\x04AndroidManifest.xml")
-    phone = pool.Process([binary, "phone", "--address", "127.0.0.1", "--port", port, "--apk", apk], root / "phone.log")
+    phone = pool.Process([binary, "phone", "--address", "127.0.0.1", "--port", port, "--apk", apk, "--json"],
+                         root / "phone.log", separate_stdout=True)
 
     def request(path, code=200, data=None, session=None, token=None):
         headers = {"Origin": origin, "Content-Type": "application/octet-stream"}
@@ -222,6 +264,7 @@ def check_practice(binary, root):
             connection.request("GET" if data is None else "POST", path, data, headers)
             response = connection.getresponse()
             assert response.status == code, (path, response.status)
+            assert response.getheader("Referrer-Policy") == "no-referrer"
             return response.read()
         finally:
             connection.close()
@@ -232,6 +275,9 @@ def check_practice(binary, root):
         assert state["managed"] and state["count"] == 0 and state["url"].startswith(origin + "/")
         path = state["url"][len(origin):]
         assert path != "/" and path.endswith("/")
+        page = request(path)
+        assert b'rel="noopener noreferrer"' in page and b'referrerpolicy="no-referrer"' in page
+        assert b"github.com" not in page
         assert b"<svg" in request("/qr.svg")
         assert request(path + "plotter.wasm").startswith(b"\x00asm")
         request("/jobs", code=404)
@@ -239,6 +285,9 @@ def check_practice(binary, root):
         request("/stop", code=404, data=b"")
         request("/stop", code=404, data=b"", session=origin + "/previous/")
         setup = json.loads(request(path + "jobs"))
+        for section in (setup, setup["android"]):
+            assert "listener" not in section and "local_broker" not in section
+        assert setup["android"]["version"] == json.loads(pool.run([binary, "--version", "--json"]).stdout)["version"]
         assert setup["check_timeout_ms"] > (60 + 240) * 1000  # upload and proof verification
         assert setup["apk"] == state["digest"] == pool.digest(apk)
         assert request(path + "xchplot2-android.apk") == apk.read_bytes()
@@ -246,31 +295,69 @@ def check_practice(binary, root):
             # Exercise the embedded phone page even when the test broker could not start.
             script = "const setup = " + json.dumps(setup) + ";\n" + r'''
 const assert = require("assert");
-setup.android = {broker:"", note:"Test pool unavailable"};
+const version = setup.android.version;
+setup.android = {version, broker:"", note:"Test pool unavailable"};
 const navigator = {userAgent:"Android"}, window = {Worker:true, WebAssembly:true};
 const fields = {pool:{hidden:true}, lending:{hidden:true}, install:{hidden:true}, message:{classList:{toggle(){}}}};
 const document = {addEventListener(){}, getElementById:id => fields[id] ||= {},
     querySelectorAll:() => [], querySelector:() => ({value:18})};
-const fetch = async path => path === "jobs" ? {ok:true, json:async () => setup} : new Promise(() => {});
+const external = [];
+const fetch = async path => {
+    if (path === "jobs") return {ok:true, json:async () => setup};
+    if (!path.startsWith("verify/")) external.push(path);
+    return new Promise(() => {});
+};
 let deadline;
 const setTimeout = (_, ms) => { deadline = ms; };
 ''' + request(path + "lending.js").decode() + request(path + "app.js").decode() + r'''
 setImmediate(async () => {
     assert(!fields.pool.hidden && !fields.install.hidden && fields.pair.hidden);
+    assert(!fields["local-apk"].hidden && fields["worker-apk"].hidden);
+    setup.android.broker = "192.168.1.20:18444";
+    setup.android.managed = true;
+    await connect();
+    assert(!fields.pair.hidden && !fields["local-apk"].hidden && fields["worker-apk"].hidden);
+    setup.android.broker = "";
+    setup.apk = null;
+    await connect();
+    assert(fields.pool.hidden && fields.install.hidden);
     verify({k:18, worker:{terminate(){}}, upload:{}}, {file:{byteLength:setup.jobs[18].bytes}});
     assert.strictEqual(deadline, setup.check_timeout_ms);
     // An existing pool can have an app-only host and no practice files.
     navigator.userAgent = "iPhone";
-    fields.pool.hidden = true;
-    setup.android = {broker:"192.168.1.20:18444", managed:false, lending:false};
+    setup.android = {version, broker:"192.168.1.20:18444", managed:false, lending:false};
     setup.jobs = {};
     await connect();
-    assert(fields.practice.hidden && fields.lending.hidden);
+    assert(fields.practice.hidden && fields.lending.hidden && fields.install.hidden);
     assert(fields.intro.textContent.includes("phone --broker " + setup.android.broker));
+    setup.android = {version, broker:"100.80.0.21:18444", shared:true, managed:false, lending:false};
+    await connect();
+    assert(fields.intro.textContent.includes("--address YOUR_VPN_IP --broker " + setup.android.broker));
     setup.android.lending = true;
     window.WebAssembly = false;
     await connect();
     assert(fields.intro.textContent.includes("WebAssembly"));
+    fields.practice.before = () => {};
+    for (const device of ["Android 9; arm64", "Android 12; x86_64", "Android 11; armv7l"]) {
+        navigator.userAgent = device;
+        await connect();
+        assert(fields.install.hidden);
+    }
+    navigator.userAgent = "Android 10; K"; // Chrome's reduced user agent
+    setup.android.version = version + "/../other";
+    await connect();
+    assert(fields.install.hidden);
+    setup.android.version = version;
+    await connect();
+    assert(fields.pairing.textContent.includes("Use private VPN"));
+    assert(!fields.install.hidden && !fields["worker-apk"].hidden && fields["local-apk"].hidden);
+    assert(!fields["worker-download"]?.href);
+    fields.install.open = true;
+    fields.install.ontoggle();
+    assert.strictEqual(fields["worker-download"].href,
+        "https://github.com/Jsewill/xchplot2/releases/download/v" + version +
+        "/xchplot2-" + version + "-android-arm64-worker.apk");
+    assert.deepStrictEqual(external, []);
 });
 '''
             subprocess.run(["node", "-"], input=script, text=True, check=True, timeout=5)
@@ -293,7 +380,26 @@ setImmediate(async () => {
             assert setup["android"]["lending"]
             check_browser_worker(request, root, path, state["url"])
         request("/stop", data=b"", session=state["url"])
-        phone.finish(timeout=30)
+        record = json.loads(phone.finish(timeout=30))
+        assert record["listener"] == f"127.0.0.1:{port}" and record["url"] == state["url"]
+        assert record["local_broker"] == state["broker"] and state["broker"].startswith("127.0.0.1:")
+    finally:
+        phone.stop()
+
+    # An existing broker is just a pairing address until a phone asks to
+    # join it. The session neither contacts this address nor starts a broker.
+    port = pool.port()
+    origin = f"http://127.0.0.1:{port}"
+    broker = "192.168.1.20:18444"
+    phone = pool.Process([binary, "phone", "--address", "127.0.0.1", "--port", port, "--broker", broker, "--json"],
+                         root / "existing-phone.log", separate_stdout=True)
+    try:
+        pool.wait_listener(phone, port)
+        state = json.loads(request("/state"))
+        assert not state["managed"] and state["broker"] == broker
+        request("/stop", data=b"", session=state["url"])
+        record = json.loads(phone.finish(timeout=30))
+        assert record["listener"] == f"127.0.0.1:{port}" and "local_broker" not in record
     finally:
         phone.stop()
     print("PASS offline practice and isolated phone session", flush=True)
@@ -1005,6 +1111,8 @@ def check(binary, root, service_manager=False):
             common = run("authority", name, "--help").stdout
             detailed = run("authority", name, "--help-all").stdout
             assert "--verbose" in common and advanced not in common and advanced in detailed
+        assert not status("authority")["configured"]
+        check_session_firewall(run)
         assert not status("authority")["configured"]
         check_desktop_help(binary, root)
         check_practice(binary, root)

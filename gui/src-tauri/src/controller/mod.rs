@@ -2,6 +2,7 @@
 mod command;
 mod farm;
 mod jobs;
+mod phone;
 mod process;
 mod progress;
 mod share;
@@ -44,6 +45,10 @@ pub enum Request {
     },
     Detail {
         id: String,
+    },
+    Phone {
+        id: String,
+        action: phone::Action,
     },
     Progress {
         id: String,
@@ -168,6 +173,10 @@ impl Controller {
                 .unwrap_or(Value::Null)),
             Request::Stop { id } => self.stop(&id),
             Request::Detail { id } => self.details(&id),
+            Request::Phone { id, action } => {
+                let session = self.phone_session(&id)?;
+                session.run(action).await
+            }
             Request::Progress { id } => self.progress(&id),
             Request::Farm { id } => self.farm_detail(&id),
             Request::Forget { id } => self.forget(&id),

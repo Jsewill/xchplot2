@@ -269,8 +269,8 @@
         <div class="banner">
           <Icon name="wave" />
           <p>
-            Serve a private session on this LAN while the task runs. Only share the generated link with your
-            phone.
+            Start a private session on the selected network. Share the link only with your phone. Approve
+            lending only when both IDs match.
           </p>
         </div>
       {/if}

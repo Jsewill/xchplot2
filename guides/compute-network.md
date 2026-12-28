@@ -1,6 +1,7 @@
 # Connect workers across a network
 
-Use discovery for machines on the same LAN. Use a broker address when discovery cannot cross a subnet or you want to select a particular network link.
+Use discovery on the same LAN. Use a direct broker address across subnets
+or [over a private VPN](#connect-over-a-private-vpn).
 
 ## Discover a broker or connect by address
 
@@ -15,7 +16,7 @@ turning discovery on. For an invitation-only pool, replace `FILE` with the
 invitation from the pool operator.
 
 LAN discovery uses mDNS/DNS-SD on active multicast interfaces. It excludes
-loopback and point-to-point VPNs unless selected explicitly. Sharing listeners
+loopback and point-to-point VPNs unless selected explicitly. Wildcard listeners
 accept the selected networks plus loopback. Interface changes are refreshed
 automatically. IPv4 and IPv6 are supported. Write IPv6 endpoints as
 `[address]:port`, with a scope on link-local addresses such as
@@ -40,32 +41,74 @@ Discovery stays on the local link. If a worker cannot find a running
 the plotting machine's LAN address. Press **Enter** on the pool to check
 its port, which can change between jobs.
 
-For a dedicated broker, use `xchplot2 compute join --broker HOST:PORT`. When broker
-pairing is off, include a [private invitation](compute.md#set-enrollment-policy)
-on the first join. On a point-to-point VPN or an interface
-without multicast support, also select the worker interface so it can receive
-plotting requests, for example `xchplot2 compute join --broker HOST:PORT --interface wg0`.
+When broker pairing is off, include a
+[private invitation](compute.md#set-enrollment-policy) on the first join.
+
+### Connect over a private VPN
+
+Use a trusted VPN that routes traffic both ways. Substitute the VPN addresses
+assigned to the plotting host (`100.80.0.20`) and worker (`100.80.0.21`).
+Replace `wg0` with the VPN adapter name on each machine. `--interface`
+controls sharing and discovery. The operating system chooses the outgoing route.
+
+**On the plotting host**, create a pool before the first fill.
+
+```bash
+xchplot2 compute create --no-start --interface wg0 --broker-policy approve
+```
+
+For an existing per-job pool, check the [enrollment policy](compute.md#set-enrollment-policy)
+and run `xchplot2 compute configure --interface wg0 --discovery on` before
+the next fill. Repeat `--interface` to keep sharing on a LAN adapter too.
+
+Start `fill`. In **3 Workers**, select the pool and press **Enter** for
+this job's TCP port. Leave discovery on here for new pairing requests.
+Workers can use the address directly even if multicast cannot cross the VPN.
+
+**On the worker**, replace `PORT` with that port and leave the command running.
+
+```bash
+xchplot2 compute join --broker 100.80.0.20:PORT --interface wg0 --listen 100.80.0.21:18445 --discovery off
+```
+
+In **Workers**, press **a** and approve the matching request. Registration
+confirms that the worker reached the broker. For deliveries, the plotting
+host must [connect back](#check-the-firewall-and-return-path) on TCP 18445.
+Keep both ports private.
+
+- **Android worker app** — Select [Use private VPN](../contrib/android/README.md#use-a-private-vpn)
+  before pairing. Allow the same return connection to the phone on TCP 18445.
+- **Phone browser** — [Host the phone page](phone.md#use-a-private-vpn) on
+  the plotting computer. The phone connects to the printed page port.
+  The computer runs the worker and connects to the broker.
 
 ### Run a dedicated broker
 
 Run `xchplot2 compute broker` on the enrolled machine that will coordinate
 work. The default TCP port is 18444. Leave the broker running.
 
-On each participating machine, substitute the broker's address and port.
+For a fixed port on the VPN above, start this broker on the plotting host
+before the fill. This enables direct pairing without advertising the broker.
 
 ```bash
-xchplot2 compute configure --broker 192.168.1.10:18444
+xchplot2 compute broker --listen 100.80.0.20:18444 --interface wg0 --discovery off --pairing on
 ```
 
-To return a plotting host to automatic broker selection later, run
-`xchplot2 compute configure --broker auto` on that host.
+Add `--compute-broker 100.80.0.20:18444` to `fill` and use `18444` for
+`PORT` on the worker. To review pending requests, run
+`xchplot2 compute approve --broker 100.80.0.20:18444` on the pool creator's
+machine. Repeat with the matching request ID after `approve`.
+
+To save this broker for later, run `xchplot2 compute configure --broker 100.80.0.20:18444`
+on the plotting host. Add `--pool ID` to select a different enrollment.
+Restore automatic selection with `xchplot2 compute configure --broker auto`.
 
 `compute join --broker HOST:PORT` can repeat direct addresses and also
 browse discovered brokers. When IPv4 and IPv6 both reach the same broker,
 the worker counts it once and keeps its working plot-data address. A newly
 discovered broker can use the remaining capacity. With `--discovery off`,
-a standalone worker needs a direct broker. Broker and worker `--listen` / `--advertise`
-options override saved listener settings. Save predictable ports with
+a standalone worker needs a direct broker. Brokers and workers accept `--listen`.
+The worker also accepts `--advertise`. Save predictable ports with
 `compute configure --broker-port 18444 --worker-port 18445`, then restart
 the affected services. On a machine with no saved compute enrollment, a
 foreground join chooses an available port and a background join defaults to
@@ -76,8 +119,8 @@ worker listener. Changing a local dedicated broker port updates its matching sav
 loopback route. Update explicit routes on remote machines to use the new port.
 Older compute profiles default to TCP 18444 for the broker and an available
 port for the worker. Set `--worker-port 0` to select an available worker port.
-Embedded per-job brokers choose available ports. Use a persistent broker
-when a firewall rule requires a fixed port.
+Embedded brokers choose available ports. A plotting job's
+`--compute-listen` option sets the local worker listener only.
 The current build reads older compute profiles automatically. Newly saved
 profiles include listener ports and require a build that supports them.
 Pools created by a first fill record the local seed namespace and whether
@@ -133,8 +176,19 @@ LAN with older builds, supply an advertised address scoped for the plotting host
 
 ### Check the firewall and return path
 
-Firewalls must permit the chosen TCP listeners and UDP 5353 when discovery is
-enabled. On each machine, `compute firewall` prints commands for its saved
+Allow inbound TCP from the intended peers. Only multicast discovery needs
+UDP 5353. Preview [private VPN](#connect-over-a-private-vpn) rules without
+changing any settings.
+
+```bash
+# On the plotting host running the broker
+xchplot2 compute firewall --listen 100.80.0.20:18444 --from 100.80.0.21 --firewall ufw
+# On the worker
+xchplot2 compute firewall --listen 100.80.0.21:18445 --from 100.80.0.20 --firewall ufw
+```
+
+Use `--firewall windows` on Windows. For an embedded broker, substitute
+the current job's port. Without `--listen`, `compute firewall` uses its saved
 listeners, inbound role (`broker`, `worker`, or `both`) and the peer addresses
 or LAN subnet you permit. A worker's saved `compute join --listen HOST:PORT`
 takes precedence over `--worker-port` across restarts. To switch back to the

@@ -1,9 +1,9 @@
 # Use the xchplot2 app
 
 Open **xchplot2** to try a plot, fill drives or check a job from another
-device. The window works without a browser or an account. The app is in
-the [development build](../gui/README.md). The 0.18.0 downloads have the
-[terminal dashboard](dashboard.md) and CLI.
+device. The [desktop downloads](../INSTALL.md#open-the-app) include the
+window, CLI and [terminal dashboard](dashboard.md) starting with 0.19.0.
+You don’t need a browser or an account to open the window.
 
 > [!WARNING]
 > Use a **testnet11** farm. These plots won't work on mainnet. Keep your
@@ -123,12 +123,23 @@ It uses [test coins](#try-paid-compute). Searching won't list your computer.
 
 ![Lend this computer with separate volunteer and paid pool searches, a schedule and resource limits](images/app-lend.png)
 
-**To view or manage a farm**, use a separate invitation on a trusted LAN.
+### Connect a phone or tablet
+
+To **lend CPU time**, choose **Workers → Add worker → Connect a phone**
+on Linux or Windows. Choose **Show QR code**, then **Start phone session**.
+Scan the code on the phone. [Pair the worker](phone.md) and compare the
+two IDs on both screens before approving. Once the phone is lending,
+choose **Run k18 check** in the same window.
+Lending gives the device no control over your job.
+
+To **view or manage a farm**, use a farm invitation. Use a trusted LAN or
+connect both devices to the same private VPN.
 
 1. On the farm computer, open the saved job. Choose **My farms → Connect
-   another device**. Check the name and private network address, then
-   choose **Create invitation**. A loopback address works only on that
-   computer.
+   another device**. On Android, use **Need the Android app?** to
+   [install xchplot2](../INSTALL.md#android) before you create the invitation.
+   Check the network address. Choose **Private VPN** if both devices use
+   that network. Choose **Create invitation**.
 2. On the other device, choose **Connect to a farm**. Scan the QR code
    in the mobile app or paste the private link. Name the device, choose
    **Viewer** or **Operator**, then **Request access**. The invitation
@@ -142,7 +153,14 @@ On a paired device, select **Compute**, **Plotter** or the drive count
 to see totals. The owner’s computer keeps the worker names and drive
 paths private. The Android example shows a viewer checking a test farm.
 
-<img src="images/app-android.png" width="300" alt="Android farm overview with Viewer access, two published groups and no unavailable drives">
+![Android farm overview with Viewer access, two published groups and no unavailable drives](images/app-android.png)
+
+**If the phone can’t connect**, choose **Can’t connect?** under the
+invitation on the computer. Check local network permission on the phone.
+On Linux or Windows, **Show firewall steps** prepares commands for the
+phone’s private IP and the actual port. If your Wi-Fi prevents devices
+from communicating, use an approved [private VPN](phone.md#use-a-private-vpn)
+and create a new invitation with the computer’s VPN address.
 
 An operator can pause, drain or resume an ordinary fill. To let an operator
 start a new fill, the owner must first review it locally, select **Allow a
@@ -183,7 +201,8 @@ Live orders are experimental. Use a simulator or testnet11 funds only.
 
 ![Selecting Switchboard while preparing to hire for a running fill](images/app-hire.png)
 
-**Other paid compute tools**
+### Other paid compute tools
+
 - **Price calculator** estimates costs from a time you enter or measure.
   In **Sell → Offer this computer**, choose **Find paid pools** to list
   through a pool. Anyone on a public pool can see your provider ID, rate

@@ -267,6 +267,19 @@ def check_catalog(app, build):
                 current = check_setup()
                 assert ("payment" in current) == (mode == "Buy complete files")
                 controls.update(current)
+        elif name == "compute firewall":
+            controls = check_setup()
+            assert "role" in controls and "listen" not in controls
+            app.click("Specific ports")
+            exact = check_setup()
+            assert "listen" in exact and exact.isdisjoint({"directory", "role", "discovery"})
+            controls.update(exact)
+            listeners = "192.168.1.20:18448\n192.168.1.20:18449"
+            app.enter({"listen": listeners})
+            app.click("Saved pool")
+            assert "listen" not in field_names()
+            app.click("Specific ports")
+            assert app.js("return document.getElementById('field-listen').value") == listeners
         else:
             controls = check_setup()
         expected = set(operation["keys"] + operation.get("pos", []))
@@ -386,7 +399,7 @@ def check_replot(app, root):
     app.expect("1 / 1 members")
 
 
-def check_lending(app, directory, invitation, worker):
+def check_lending(app, directory, invitation, worker, pool):
     """Register a foreground CPU worker and check both directions over loopback."""
     with socket.socket() as server, socket.socket() as listener:
         server.bind(("127.0.0.1", 0))
@@ -410,10 +423,12 @@ def check_lending(app, directory, invitation, worker):
     app.enter({"directory": directory, "interface": "lo"})
     app.click("Find pools")
     app.expect("Search again")
+    # Other active pools can be advertising on the same test host.
     assert app.js("""
-        const row = document.querySelector('dialog form button.row[aria-pressed=false]');
-        return row && row.innerText.includes('Saved') && !document.getElementById('field-pool').value;
-    """)
+        const rows = document.querySelectorAll('dialog form button.row[aria-pressed=false]');
+        return [...rows].some(row => row.innerText.includes('Saved') && row.innerText.includes(arguments[0]))
+            && !document.getElementById('field-pool').value;
+    """, pool[:12])
     app.enter({"directory": worker, "listen": endpoint, "discovery": "off"})
     app.disclose("Enter a pool ID, address or invitation")
     app.enter({"invitation": invitation, "broker": broker})
@@ -461,12 +476,15 @@ def check_compute(app, binary, root):
     directory = root / "test pool"
     invitation = root / "worker.invite"
 
-    def worker():
+    def registry():
         output = subprocess.check_output([binary, "compute", "members", "--directory", directory, "--json"],
                                          timeout=20)
-        registry = json.loads(output)
-        member, = [row for row in registry["members"] if row["name"] == "spare machine"]
-        assert member["node_id"] != registry["node_id"]
+        return json.loads(output)
+
+    def worker():
+        current = registry()
+        member, = [row for row in current["members"] if row["name"] == "spare machine"]
+        assert member["node_id"] != current["node_id"]
         return member
 
     app.click("Workers", "nav")
@@ -490,7 +508,8 @@ def check_compute(app, binary, root):
     original = worker()
     assert not original["revoked"]
     app.click("Close dialog")
-    check_lending(app, directory, invitation, root / "temporary worker")
+    pool = registry()["pool_id"]
+    check_lending(app, directory, invitation, root / "temporary worker", pool)
 
     app.action("compute members")
     app.enter({"directory": directory})
@@ -510,7 +529,6 @@ def check_compute(app, binary, root):
     app.click("Close dialog")
     # Only a pool assigned to plotting belongs in Remove. An enrolled
     # pool becomes available to Add again once it has been removed.
-    pool = None
     for action, confirm, result in (
         ("remove-pool", "Remove a pool from plotting", "Removed pool "),
         ("add-pool", "Use a pool for plotting", "Using pool "),
@@ -520,19 +538,74 @@ def check_compute(app, binary, root):
         app.click("Find pools")
         app.expect("Search again")
         assert app.js("""
-            const rows = document.querySelectorAll('dialog form button.row[aria-pressed=false]');
+            const rows = [...document.querySelectorAll('dialog form button.row[aria-pressed=false]')]
+                .filter(row => row.innerText.includes(arguments[0]));
             if (rows.length !== 1 || rows[0].disabled) return false;
             rows[0].click();
             return true;
-        """)
+        """, pool[:12])
         selected = app.js("return document.getElementById('field-poolId').value")
-        assert selected and (not pool or selected == pool)
-        pool = selected
+        assert selected == pool
         app.click("Continue")
         app.click(confirm)
         app.expect(result + pool)
         app.click("Close dialog")
     print("Volunteer pool setup, registration, return path, stop, revocation and plotting selection passed")
+
+
+def check_phone(app):
+    """Start a browser worker and control its check entirely inside the app."""
+    with socket.socket() as available:
+        available.bind(("127.0.0.1", 0))
+        port = available.getsockname()[1]
+    app.action("phone")
+    app.enter({"address": "127.0.0.1", "port": port})
+    app.click("Show QR code")
+    app.click("Start phone session")
+    app.expect("Waiting for a request from the phone.")
+
+    origin = f"http://127.0.0.1:{port}"
+
+    def request(path, token=None):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+        try:
+            if path == "/state":
+                connection.request("GET", path)
+            else:
+                headers = {"Content-Type": "application/octet-stream", "Origin": origin}
+                if token:
+                    headers["X-Lending"] = token
+                connection.request("POST", path, b"", headers)
+            response = connection.getresponse()
+            assert response.status == 200, response.status
+            return json.loads(response.read())
+        finally:
+            connection.close()
+
+    state = request("/state")
+    assert state["managed"] and state["url"].startswith(origin + "/")
+    path = state["url"][len(origin):] + "lend/"
+    token = request(path + "small")["token"]
+    app.expect("Match the pool and request IDs")
+    app.expect("Request " + request(path + "status", token)["request"])
+    app.click("Approve")
+    app.click("Run k18 check")
+    app.expect("Plotting k18 on the phone")
+    app.expect("0 of 3 members received")
+    app.click("Cancel check")
+    app.expect("Check cancelled")
+    app.click("Disconnect browser")
+    app.click("Stop safely")
+    app.expect("Stop safely?")
+    app.click("Stop safely")
+
+    def closed():
+        with socket.socket() as connection:
+            connection.settimeout(1)
+            return connection.connect_ex(("127.0.0.1", port)) != 0
+
+    app.wait(closed)
+    print("Phone approval, live plotting status, cancellation and shutdown passed")
 
 
 def check_window_lifecycle(binaries, root):
@@ -609,6 +682,7 @@ def main():
             check_compute(app, binaries / "xchplot2", root)
             check_fill(app, root / "plots")
             check_replot(app, root)
+            check_phone(app)
         print("Drive review, live progress, scoped controls, fill, replot and saved jobs passed")
         session = root / "second install"
         session.mkdir()

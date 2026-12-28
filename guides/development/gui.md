@@ -1,6 +1,6 @@
 # xchplot2 GUI plan
 
-**Development build.** [Use the app](../app.md) or
+[Use the app](../app.md) or
 [build and test it](../../gui/README.md). The desktop window, local
 controller and opt-in remote access share a single interface. Android
 and iOS use it as companion clients. Phone compute has its own
@@ -8,7 +8,7 @@ and iOS use it as companion clients. Phone compute has its own
 
 This document records the design goals and acceptance checks. Its mockups
 use fictional data. They don't establish platform coverage or measured
-performance. For the 0.18.0 downloads, see the [terminal and browser
+performance. For CLI-only builds, see the [terminal and browser
 dashboards](../dashboard.md).
 
 A farmer should be able to open **xchplot2**, select a folder, review the

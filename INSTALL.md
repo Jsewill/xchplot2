@@ -42,10 +42,9 @@ the one you want. [CMake installs](#cmake) use distinct command names.
 
 ### Open the app
 
-The graphical launcher is in [development builds](gui/README.md). The
-0.18.0 archives, CLI-only builds and containers still use the command line.
-If you have a launcher, extract the whole package first. You don't need
-a terminal, Node.js or an external browser to use it.
+Extract the whole desktop archive. Starting with 0.19.0, you can use
+the app without opening a terminal or a browser. CLI-only builds and
+containers keep the command-line interface.
 
 | System | What to open | What the window needs |
 |---|---|---|
@@ -61,6 +60,26 @@ plotter and runtime from that build together.
 
 [Try the app](guides/app.md) or [start the CLI](#verify-the-download-and-start-the-cli).
 
+### Android
+
+Choose the app for the job. Both are experimental and require a 64-bit Arm device.
+You can install either or both. Each has its own pairing and permissions.
+
+| I want to… | Start on the farm computer | Install on the phone |
+|---|---|---|
+| [Watch a job or request controls](guides/app.md#connect-a-phone-or-tablet) | Open the job, then **My farms → Connect another device → Need the Android app?** | **xchplot2** · Android 7 or later · file ending in `-android-arm64.apk` |
+| [Lend CPU time](guides/phone.md#lend-cpu-time-from-android) | **Workers → Add worker → Connect a phone**. Choose **Show QR code → Start phone session** or run `xchplot2 phone`. | **xchplot2 Worker** · Android 11 or later · file ending in `-android-arm64-worker.apk` |
+
+Scan the code with your camera. On the lending page, choose **Need the app?**.
+Check the download against the matching `.sha256` on the
+[release page](https://github.com/Jsewill/xchplot2/releases). Open the APK.
+If Android asks to allow installs from that source, turn that permission off
+again afterwards. Return to xchplot2 to pair. Installing alone grants no access.
+
+If Android reports a conflict with a **local test build** of the same app,
+it has a different signature. Removing that test build clears its settings
+and pairings. You can then install the release and pair again.
+
 ### Apple Silicon
 
 Download the files ending in `macos-aarch64-metal.zip` and
@@ -73,7 +92,7 @@ In Terminal, open the download directory. If you chose a newer version,
 change the filename below. Keep the extracted `bin` and `lib` folders together.
 
 ```zsh
-archive=xchplot2-0.18.0-macos-aarch64-metal.zip
+archive=xchplot2-0.19.0-macos-aarch64-metal.zip
 shasum -a 256 -c "$archive.sha256" && unzip -q "$archive" &&
   cd "${archive%.zip}" && ./bin/xchplot2 --version
 ```
@@ -264,8 +283,8 @@ docker run --rm ghcr.io/jsewill/xchplot2:latest --version
 
 | Choose | Latest stable | Pin to a release |
 |---|---|---|
-| SYCL for AMD, Intel, NVIDIA or mixed GPUs | `latest` | `0.18.0` |
-| Native CUDA for NVIDIA | `cuda` | `0.18.0-cuda` |
+| SYCL for AMD, Intel, NVIDIA or mixed GPUs | `latest` | `0.19.0` |
+| Native CUDA for NVIDIA | `cuda` | `0.19.0-cuda` |
 
 Both include the CPU plotter. Pin a version for long jobs so a restart uses
 the same release. To preview a layout without a GPU or plotting keys,
@@ -278,7 +297,7 @@ mkdir -p -m 700 "$state"
 docker run --rm --hostname "$(hostname)" --user "$(id -u):$(id -g)" \
   --mount type=bind,src="$state",dst=/home/ubuntu \
   --mount type=bind,src=/mnt/farm,dst=/farm \
-  ghcr.io/jsewill/xchplot2:0.18.0 plan /farm --devices cpu
+  ghcr.io/jsewill/xchplot2:0.19.0 plan /farm --devices cpu
 ```
 
 Check the listed destinations before [starting a fill](guides/fill.md).
@@ -665,7 +684,7 @@ one target at a time. For example, `cargo build --workspace --release --locked -
 builds both packages in sequence.
 
 **From Git**, name the package after the repository URL. Run either line
-or both. Add `--tag v0.18.0` to install this release.
+or both. Add `--tag v0.19.0` to install this release.
 
 ```bash
 cargo install --locked --git https://github.com/Jsewill/xchplot2 xchplot2
@@ -933,10 +952,12 @@ Windows release builds use CMake 4.4. Cargo installation is Linux-only.
 
 ### Windows release packaging
 
-With the toolchain above installed, build the combined archive:
+Install the [desktop prerequisites](guides/development/releases.md#stage-the-desktop-app)
+alongside the toolchain above. To package the app and plotter together, run
 
 ```powershell
 cargo install --locked --features cli cargo-about --version 0.9.2
+python ci/release/build-gui.py
 ./scripts/build-release.ps1
 ```
 

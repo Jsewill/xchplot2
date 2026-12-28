@@ -23,6 +23,7 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -48,6 +49,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
     private LinearLayout metrics, choices, connect, approval;
     private RouteView route;
     private EditText address;
+    private CheckBox vpn;
     private TextView state, headline, summary, footnote, request, requestLabel, elapsed, info, poolId, hardware;
     private final TextView[] readings = new TextView[3], names = new TextView[3], health = new TextView[3];
     private Button main, watch, forget, small, large, automatic;
@@ -67,7 +69,6 @@ public final class MainActivity extends Activity implements Worker.Listener {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         conditions = new Conditions(this);
-        directory = new File(getNoBackupFilesDir(), "session/pool").getPath();
         buildScreen();
         try (InputStream file = getAssets().open("broker")) {
             address.setText(new java.io.BufferedReader(new java.io.InputStreamReader(file, StandardCharsets.US_ASCII)).readLine());
@@ -99,8 +100,9 @@ public final class MainActivity extends Activity implements Worker.Listener {
     private void applyPairingLink(String link) {
         var match = java.util.regex.Pattern.compile(
             "xchplot2://pair/([0-9.]+:[0-9]{1,5})(?:\\?pool=([0-9a-f]{64}))?").matcher(link);
-        if (!match.matches() || validAddress(match.group(1)) == null) {
-            failure = "This link has no valid local pool. Scan the code on your computer again.";
+        if (!match.matches() || (BrokerRoute.address(match.group(1), false) == null &&
+                BrokerRoute.address(match.group(1), true) == null)) {
+            failure = "This link has no valid private pool. Scan the code on your computer again.";
         } else if (identity != null) {
             if (!broker.equals(match.group(1)) || (match.group(2) != null && !identity.equals(match.group(2))))
                 failure = "Paired with a different pool. To switch, forget this pool first and reopen the link.";
@@ -281,7 +283,18 @@ public final class MainActivity extends Activity implements Worker.Listener {
         address.setPadding(dp(14), dp(14), dp(14), dp(14));
         address.setBackground(surface(SURFACE, BORDER, 12));
         address.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        text(connect, "Use the computer’s LAN address and broker port.", 14, MUTED, false, 7);
+        vpn = add(connect, new CheckBox(this), AUTO, 7);
+        vpn.setText("Use private VPN");
+        vpn.setTextColor(TEXT);
+        vpn.setMinHeight(dp(48));
+        TextView guidance = text(connect, "Use the computer’s LAN address and broker port.", 14, MUTED, false, 0);
+        vpn.setOnCheckedChangeListener((button, checked) -> {
+            address.setError(null);
+            address.setHint(checked ? "100.100.10.20:18444" : "192.168.1.20:18444");
+            guidance.setText(checked ? "Use the broker’s address on your trusted VPN over unmetered Wi-Fi. This pairing will require the VPN." :
+                "Use the computer’s LAN address and broker port.");
+            if (worker == null && identity == null && visible) refresh();
+        });
         poolId = text(body, "", 11, MUTED, false, 15);
 
         choices = row(body, false, 20);
@@ -401,6 +414,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
                     // A new pool can reuse the same address after a lab restart.
                     linkedAddress = null;
                     linkedPool = "";
+                    vpn.setChecked(false);
                     idle(null);
                 } catch (IOException e) { idle("Couldn’t clear the pairing. Clear this app’s storage in Android settings."); }
             }).show();
@@ -413,17 +427,30 @@ public final class MainActivity extends Activity implements Worker.Listener {
         summary.setText(description);
     }
 
+    // Keep the route with the membership. Existing LAN pairings retain
+    // their original directory. Forget removes both within session/.
+    private String poolDirectory(boolean privateVpn) {
+        return new File(getNoBackupFilesDir(), privateVpn ? "session/vpn" : "session/pool").getPath();
+    }
+
     private void idle(String message) {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON | WindowManager.LayoutParams.FLAG_SECURE);
         identity = null;
         corrupt = false;
         try {
+            directory = poolDirectory(false);
             String saved = Worker.saved(directory);
+            boolean privateVpn = saved == null;
+            if (privateVpn) {
+                directory = poolDirectory(true);
+                saved = Worker.saved(directory);
+            }
             if (saved != null) {
                 String[] parts = saved.split(" ", 3);
                 broker = parts[0];
                 identity = parts[1];
                 workerName = parts[2];
+                vpn.setChecked(privateVpn);
                 address.setText(broker);
             }
         } catch (IOException ex) { corrupt = true; }
@@ -432,7 +459,8 @@ public final class MainActivity extends Activity implements Worker.Listener {
         state.setTextColor(MINT);
         elapsed.setText("");
         route.update(false, false);
-        poolId.setText(paired ? "POOL " + identity.substring(0, 12) + "   ·   " + broker : "");
+        poolId.setText(paired ? "POOL " + identity.substring(0, 12) + "   ·   " +
+            (vpn.isChecked() ? "VPN " : "") + broker : "");
         poolId.setVisibility(paired ? View.VISIBLE : View.GONE);
         connect.setVisibility(!paired && !corrupt ? View.VISIBLE : View.GONE);
         forget.setVisibility(paired ? View.VISIBLE : View.GONE);
@@ -455,33 +483,22 @@ public final class MainActivity extends Activity implements Worker.Listener {
         else status("GET STARTED", "Join your farm", "Pair with the computer running xchplot2. You decide when this phone works.", MINT);
     }
 
-    private static String validAddress(String value) {
-        if (!value.contains(":")) value += ":18444";
-        if (!value.matches("([0-9]{1,3}\\.){3}[0-9]{1,3}:[0-9]{1,5}")) return null;
-        String[] parts = value.split("[.:]");
-        for (int i = 0; i < 4; i++)
-            if (Integer.parseInt(parts[i]) > 255 || (parts[i].length() > 1 && parts[i].startsWith("0"))) return null;
-        int port = Integer.parseInt(parts[4]);
-        if (port == 0 || port > 65535) return null;
-        int a = Integer.parseInt(parts[0]), b = Integer.parseInt(parts[1]);
-        if (a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) ||
-            value.startsWith("127.0.0.1:")) return value;
-        return null;
-    }
-
     private void begin(Worker.Mode mode) {
         if (worker != null || !visible) return;
+        boolean privateVpn = vpn.isChecked();
         if (mode == Worker.Mode.PAIR) {
-            broker = validAddress(address.getText().toString().trim());
+            directory = poolDirectory(privateVpn);
+            broker = BrokerRoute.address(address.getText().toString().trim(), privateVpn);
             if (broker == null) {
-                address.setError("Enter a private IPv4 address and port, e.g. 192.168.1.20:18444");
+                address.setError(privateVpn ? "Enter the broker’s private VPN IPv4 address and port." :
+                    "Enter a LAN IPv4 address and port. For Tailscale, choose Use private VPN.");
                 return;
             }
         }
         conditions.read();
-        String problem = conditions.networkIssue(broker);
+        String problem = conditions.networkIssue(broker, privateVpn);
         if (problem != null) {
-            if (mode == Worker.Mode.PAIR && conditions.networkIssue(null) == null)
+            if (mode == Worker.Mode.PAIR && conditions.networkIssue(null, privateVpn) == null)
                 address.setError(problem);
             refresh();
             return;
@@ -492,7 +509,8 @@ public final class MainActivity extends Activity implements Worker.Listener {
         failure = null;
         activeNetwork = conditions.route;
         String expectedPool = broker.equals(linkedAddress) ? linkedPool : "";
-        worker = new Worker(this, mode, directory, broker, expectedPool, threadLimit(), budget, conditions.available);
+        worker = new Worker(this, mode, conditions.session(broker, privateVpn), directory, broker,
+            expectedPool, threadLimit(), budget, conditions.available);
         expiry = worker.started + SESSION_MS;
         failedTasks = sentAtFailure = 0;
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -539,7 +557,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
             long left = Math.max(0, (expiry - SystemClock.elapsedRealtime() + 999) / 1000);
             elapsed.setText(String.format(Locale.US, "%02d:%02d LEFT", left / 60, left % 60));
             if (left == 0) stop("Session ended. Start again when convenient.");
-            String problem = conditions.networkIssue(broker);
+            String problem = conditions.networkIssue(broker, vpn.isChecked());
             if (problem != null) stop(problem);
             else if (!conditions.route.equals(activeNetwork))
                 stop("The network changed. Check the computer’s address and try again.");
@@ -556,7 +574,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
             if (worker.stopReason != null) hint = worker.stopReason.isEmpty() ?
                 "Finishing the current operation…" : worker.stopReason;
         } else {
-            String problem = corrupt ? null : conditions.networkIssue(identity == null ? null : broker);
+            String problem = corrupt ? null : conditions.networkIssue(identity == null ? null : broker, vpn.isChecked());
             String hold = identity == null ? null : lendingHold();
             large.setEnabled(conditions.cores > 0);
             automatic.setEnabled(conditions.cores > 0);
@@ -565,7 +583,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
             main.setEnabled(problem == null && hold == null);
             main.setAlpha(main.isEnabled() ? 1f : 0.55f);
             if (problem != null) {
-                status("CHECK NETWORK", "Local link needed", problem, AMBER);
+                status("CHECK NETWORK", vpn.isChecked() ? "Check your VPN" : "Local link needed", problem, AMBER);
                 hint = "This screen updates when the connection changes.";
                 if (problem.equals(failure)) failure = null;
             } else if (hold != null) {
@@ -626,7 +644,7 @@ public final class MainActivity extends Activity implements Worker.Listener {
         else if (!accepting) status("WAITING", "On hold", "The pool is connected. Work is paused until resources return.", AMBER);
         else if (failed != 0 && sent == sentAtFailure) status("CHECK JOB", "A task stopped", "Check the computer for the retry or error. This worker is still connected.", AMBER);
         else if (sent > 0) status("CONNECTED", "Work delivered", "More work may arrive. For a test, keep lending until the computer verifies the file.", MINT);
-        else status("CONNECTED", "Ready for work", "Start a test on the computer. The broker can now assign this phone work.", MINT);
+        else status("CONNECTED", "Ready for work", "Keep the app open. Choose Run k18 check on the test computer or wait for your running fill to assign work.", MINT);
         metric(0, members == 1 ? "MEMBER" : "MEMBERS", Long.toString(members));
         metric(1, chunks == 1 ? "CHUNK" : "CHUNKS", Long.toString(chunks));
         metric(2, "SENT", volume(bytes));

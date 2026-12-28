@@ -135,6 +135,29 @@ version, CPU plots and Metal proofs. Publish only the ZIP and checksum from
 `macos-aarch64-metal`.
 Keep the [hardware tester](ci.md#apple-silicon) in Actions.
 
+## Package the two Android apps
+
+Build both from the release commit on Linux. The
+[mobile workflow](../../.github/workflows/mobile.yml) checks the farm client
+and iOS build. Its optional Android test APK has a disposable signature.
+Keep it in Actions.
+
+- [Build and sign the farm app](../../gui/README.md#sign-an-android-release)
+  with its release keystore. Use `--release` for the installable Arm64 APK.
+- [Build the Android worker](../../contrib/android/README.md#build-the-apk)
+  with its own release keystore and `--release`. Leave the broker unset.
+
+Keep signing credentials outside the repository and back them up securely.
+Compare each signing certificate’s SHA-256 with the previous release of the
+same app. A new key prevents an ordinary update. Check installation, pairing
+and revocation on the farm app, then the [phone worker flow](../phone.md#lend-cpu-time-from-android).
+Use `phone --apk FILE` to exercise the exact worker before publication.
+
+Include `xchplot2-VERSION-android-arm64.apk` and
+`xchplot2-VERSION-android-arm64-worker.apk` plus their `.sha256` files.
+The desktop and phone download links use those names. After publication,
+follow each link and check the download against its checksum.
+
 ## Publish container images
 
 Publishing a stable GitHub release triggers `Container images`. It checks the
@@ -156,8 +179,8 @@ copies the exact release digest to `latest` or `cuda` if the release is
 still the latest. To verify a published version, use the GitHub CLI.
 
 ```bash
-gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.18.0 --repo Jsewill/xchplot2
-gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.18.0-cuda --repo Jsewill/xchplot2
+gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.19.0 --repo Jsewill/xchplot2
+gh attestation verify oci://ghcr.io/jsewill/xchplot2:0.19.0-cuda --repo Jsewill/xchplot2
 ```
 
 ## Reissue a published version

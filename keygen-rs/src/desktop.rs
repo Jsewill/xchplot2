@@ -73,8 +73,14 @@ pub struct BrowserCallbacks {
     pub finish: unsafe extern "C" fn(*mut c_void, bool),
     pub error: unsafe extern "C" fn(*mut c_void, *const c_char),
 }
-pub type BrowserWorker =
-    unsafe extern "C" fn(&BrowserCallbacks, *const c_char, *const c_char, *const c_char, bool);
+pub type BrowserWorker = unsafe extern "C" fn(
+    &BrowserCallbacks,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    bool,
+);
 
 // Keep this layout in sync with DesktopHost in tools/xchplot2/cli.cpp.
 // Directory checks use the same filesystem and volume IDs as fill.
@@ -95,6 +101,7 @@ pub struct DesktopHost {
     pub lan_stop: extern "C" fn(*mut c_void),
     pub shell_path: extern "C" fn(*const c_char, *mut c_char, usize) -> usize,
     pub browser_worker: Option<BrowserWorker>,
+    pub version: extern "C" fn() -> *const c_char,
 }
 
 pub(crate) const MIB: u64 = 1 << 20;
@@ -253,7 +260,8 @@ impl Engine {
 
 /// # Safety
 /// The remaining arguments and shell-quoted program name are null-terminated
-/// strings valid for the call. The host supplies process-lifetime callbacks.
+/// strings valid for the call. The host supplies process-lifetime callbacks
+/// and its version callback returns a static null-terminated string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xchplot2_desktop_command(
     argc: c_int,
@@ -285,9 +293,8 @@ pub unsafe extern "C" fn xchplot2_desktop_command(
                 command,
                 rest,
                 groups,
-                host.cancelled,
-                host.available,
-                host.browser_worker,
+                *host,
+                &unsafe { CStr::from_ptr((host.version)()) }.to_string_lossy(),
             ),
             #[cfg(feature = "market")]
             "market" => crate::market::run(&program, rest, groups, *host)

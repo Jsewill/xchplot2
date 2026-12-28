@@ -12,7 +12,6 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
 
-import java.net.Inet4Address;
 import java.util.Locale;
 
 final class Conditions {
@@ -26,7 +25,8 @@ final class Conditions {
     private final PowerManager power;
     private final ActivityManager.MemoryInfo sample = new ActivityManager.MemoryInfo();
     Network route;
-    private boolean lan, metered, vpn, batterySaver;
+    private NetworkCapabilities caps;
+    private boolean metered, batterySaver;
     boolean pluggedIn;
     int heat, cores = -1;
     private long reserved;
@@ -59,11 +59,7 @@ final class Conditions {
 
     void read() {
         route = network.getActiveNetwork();
-        NetworkCapabilities caps = network.getNetworkCapabilities(route);
-        vpn = caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
-        lan = caps != null && !vpn &&
-            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+        caps = network.getNetworkCapabilities(route);
         metered = caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
         // Charge limits can pause charging while the phone still has external power.
         Intent status = context.registerReceiver(null, battery);
@@ -76,24 +72,16 @@ final class Conditions {
         available = Math.max(0, sample.availMem - reserved);
     }
 
-    String networkIssue(String broker) {
-        if (vpn) return "VPN active. This test needs a direct connection to the computer on a trusted local network.";
-        if (!lan) return "Connect to the same Wi-Fi or wired network as the computer.";
-        if (broker != null && !onLink(broker))
-            return "The computer’s address is outside this network. Check the broker address and Wi-Fi.";
-        return null;
+    String networkIssue(String broker, boolean vpn) {
+        if (broker != null && !vpn && caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+            return "This pairing needs a direct LAN connection. To switch to a trusted VPN, forget this pool and pair again.";
+        String problem = PoolNetwork.issue(vpn, caps);
+        if (problem != null || broker == null) return problem;
+        return PoolNetwork.routeIssue(broker, vpn, network.getLinkProperties(route), null);
     }
 
-    private boolean onLink(String broker) {
-        if (broker.startsWith("127.0.0.1:")) return true;
-        var properties = network.getLinkProperties(route);
-        if (properties == null) return false;
-        try {
-            var host = Inet4Address.getByName(broker.substring(0, broker.indexOf(':')));
-            return properties.getRoutes().stream().anyMatch(r -> !r.hasGateway() && r.matches(host));
-        } catch (Exception ignored) {
-            return false;
-        }
+    PoolNetwork session(String broker, boolean vpn) {
+        return new PoolNetwork(network, route, broker, vpn);
     }
 
     // A second sample at launch may reduce the offer. The approved cap

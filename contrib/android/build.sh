@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a locally signed foreground worker with Android's command-line tools.
+# Build the foreground worker with Android's command-line tools.
 set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
@@ -7,6 +7,12 @@ repo=$(cd "$here/../.." && pwd)
 out=$repo/build/android
 endpoint=
 archive=
+key=
+pass=
+release=false
+usage="Usage: bash contrib/android/build.sh [--output DIR] [--openssl-archive FILE]
+    [--broker IP:PORT] [--arm64-only]
+    or --release --keystore FILE --password-file FILE (arm64 only, no broker)"
 abis=(arm64-v8a x86_64)
 while (( $# )); do
     case "$1" in
@@ -14,10 +20,23 @@ while (( $# )); do
         --broker) endpoint=$2; shift 2 ;;
         --openssl-archive) archive=$(realpath "$2"); shift 2 ;;
         --arm64-only) abis=(arm64-v8a); shift ;;
-        --help) echo "Usage: bash contrib/android/build.sh [--broker IP:PORT] [--output DIR] [--openssl-archive FILE] [--arm64-only]"; exit ;;
+        --release) release=true; shift ;;
+        --keystore) key=$(realpath -m "${2:?Specify a keystore file}"); shift 2 ;;
+        --password-file) pass=$(realpath -m "${2:?Specify a password file}"); shift 2 ;;
+        --help) echo "$usage"; exit ;;
         *) echo "Unknown argument $1. Use --help." >&2; exit 2 ;;
     esac
 done
+if [[ $release == true ]]; then
+    if [[ -n $endpoint || ! -f $key || ! -s $key || ! -f $pass || ! -s $pass ]]; then
+        echo "$usage" >&2
+        exit 2
+    fi
+    abis=(arm64-v8a)
+elif [[ -n $key || -n $pass ]]; then
+    echo "Supply signing credentials only with --release." >&2
+    exit 2
+fi
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"
 export ANDROID_NDK_ROOT=${ANDROID_NDK_ROOT:-"$ANDROID_HOME/ndk/29.0.14206865"}
 platform=$ANDROID_HOME/platforms/android-36/android.jar
@@ -32,19 +51,30 @@ import ipaddress, sys
 try:
     address, port = sys.argv[1].split(':')
     ip = ipaddress.IPv4Address(address)
-    allowed = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.1/32")
+    # This only fills the address field. Shared addresses still require
+    # an explicit VPN choice and a matching route on the phone.
+    allowed = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.1/32", "100.64.0.0/10")
     if not any(ip in ipaddress.IPv4Network(net) for net in allowed) or not port.isdecimal() or not 0 < int(port) <= 65535:
         raise ValueError
 except ValueError:
-    sys.exit("The optional broker must be a private IPv4 address and port.")
+    sys.exit("The optional broker must be a LAN or private VPN IPv4 address and port.")
 PY
 fi
-mkdir -p "$out/artifacts" "$out/logs" "$out/signing"
+mkdir -p "$out/artifacts" "$out/logs"
 stage=$(mktemp -d "$out/pack.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage"/{classes,dex,assets,java,lib}
-printf '%s\n' "$endpoint" > "$stage/assets/broker"
+if [[ $release == true ]]; then
+    command -v cargo-about >/dev/null || { echo "Install cargo-about. See contrib/android/README.md." >&2; exit 1; }
+    rust_docs="$(rustc --print sysroot)/share/doc/rust"
+    mkdir -p "$stage/assets/rust-standard-library"
+    cp "$rust_docs/COPYRIGHT-library.html" "$stage/assets/rust-standard-library/"
+    cp -r "$rust_docs/licenses" "$stage/assets/rust-standard-library/"
+else
+    printf '%s\n' "$endpoint" > "$stage/assets/broker"
+fi
 cp "$repo"/{LICENSE,NOTICE} "$stage/assets/"
+cp "$ANDROID_NDK_ROOT/NOTICE.toolchain" "$stage/assets/NDK.txt"
 
 # Match ci/release/build-openssl-windows.ps1. Use a separate build per ABI.
 version=3.5.9
@@ -92,8 +122,14 @@ for abi in "${abis[@]}"; do
     cmake --build "$base/native" --target switchboard --parallel 2
     mkdir "$stage/lib/$abi"
     llvm-strip --strip-unneeded -o "$stage/lib/$abi/libswitchboard.so" "$base/native/libswitchboard.so"
-    cp "$base/native"/{PoS2,FSE}.txt "$stage/assets/"
+    cp "$base/native"/{PoS2,FSE,aes,mdns}.txt "$stage/assets/"
 done
+
+if [[ $release == true ]]; then
+    cargo about generate --locked --offline --fail --manifest-path "$repo/keygen-rs/Cargo.toml" \
+        --target aarch64-linux-android --output-file "$stage/assets/rust.txt" "$repo/ci/release/licenses.hbs"
+    test -s "$stage/assets/rust.txt"
+fi
 
 cd "$stage"
 aapt2 compile --dir "$here/res" -o res.zip
@@ -105,18 +141,26 @@ d8 --release --min-api 30 --lib "$platform" --output dex app.jar
 zip -q -0 worker.apk lib/*/libswitchboard.so
 zipalign -P 16 -f 4 worker.apk aligned.apk
 
-# Keep the local test key across rebuilds so Android will allow an update.
-key=$out/signing/debug.p12
-pass=$out/signing/password
-if [[ ! -f $key ]]; then
-    openssl rand -hex 24 > "$pass"
-    keytool -genkeypair -keystore "$key" -alias local -storetype PKCS12 -storepass:file "$pass" \
-        -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=xchplot2 local test"
+verify=()
+if [[ $release == true ]]; then
+    version=$(aapt2 dump badging aligned.apk | sed -n "s/^package: .*versionName='\\([^']*\\)'.*/\\1/p")
+    [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    apk=xchplot2-$version-android-arm64-worker.apk
+    verify+=(--release)
+else
+    # Keep the local test key across rebuilds so Android will allow an update.
+    mkdir -p "$out/signing"
+    key=$out/signing/debug.p12
+    pass=$out/signing/password
+    if [[ ! -f $key ]]; then
+        openssl rand -hex 24 > "$pass"
+        keytool -genkeypair -keystore "$key" -alias local -storetype PKCS12 -storepass:file "$pass" \
+            -keyalg RSA -keysize 3072 -validity 3650 -dname "CN=xchplot2 local test"
+    fi
+    apk=xchplot2-android.apk
 fi
-apk=xchplot2-android.apk
 apksigner sign --ks "$key" --ks-pass "file:$pass" --v4-signing-enabled false --out "$apk" aligned.apk
-apksigner verify --verbose "$apk"
-zipalign -c -P 16 4 "$apk"
-mv "$apk" "$out/artifacts/$apk"
-(cd "$out/artifacts" && sha256sum "$apk" | tee "$apk.sha256")
+bash "$repo/ci/release/check-android-apk.sh" "$stage/$apk" "${verify[@]}"
+sha256sum "$apk" | tee "$apk.sha256"
+mv "$apk" "$apk.sha256" "$out/artifacts/"
 echo "$out/artifacts/$apk"

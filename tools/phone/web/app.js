@@ -4,7 +4,7 @@ const element = id => document.getElementById(id);
 const size = () => Number(document.querySelector("#sizes input:checked").value);
 const seconds = ms => (ms / 1000).toFixed(2) + " s";
 function guidance(k) {
-    return k === 18 ? "Keep this tab visible and the screen on. Use the same Wi-Fi as your computer." :
+    return k === 18 ? "Keep this tab visible and the screen on. Use the same trusted LAN or private VPN as your computer." :
         "This can take several minutes. Keep the screen on and this tab visible. Stop if the phone gets hot.";
 }
 let jobs, checkTimeout, current, updateLending;
@@ -50,7 +50,7 @@ async function verify(run, {file, elapsed}) {
     const sent = performance.now();
     run.checking = true;
     run.uploadDeadline = setTimeout(() => {
-        if (current === run) stop("The computer took too long to reply. Check its test window and your Wi-Fi.", true);
+        if (current === run) stop("The computer took too long to reply. Check its test window and your connection.", true);
     }, checkTimeout);
     try {
         const response = await fetch("verify/" + run.k, {
@@ -73,7 +73,7 @@ async function verify(run, {file, elapsed}) {
         element("digest").textContent = result.digest;
         element("result").hidden = false;
     } catch {
-        if (current === run) stop("The phone finished plotting but lost the check. Reconnect to the computer’s Wi-Fi and try again.", true);
+        if (current === run) stop("The phone finished plotting but lost the check. Reconnect to the private network and try again.", true);
     }
 }
 
@@ -120,14 +120,42 @@ function start() {
     }
 }
 
+function supportsWorker() {
+    // Modern Chrome can report Android 10; K on newer devices. Avoid
+    // requesting identifying device details. State the requirements too.
+    const agent = navigator.userAgent;
+    const system = /Android[ /](\d+)/i.exec(agent);
+    if (system && Number(system[1]) < 11 && !/Android 10; K\b/i.test(agent)) return false;
+    return !/\b(x86(_64)?|i[3-6]86|amd64|armv[5-7]\w*)\b/i.test(agent + " " + navigator.platform);
+}
+
 function pairing({android, apk, jobs}) {
+    const install = element("install");
+    install.hidden = true;
+    element("pool").hidden = true;
     if ((!android.broker && !apk) || !/Android/i.test(navigator.userAgentData?.platform || navigator.userAgent)) return;
     element("pool").hidden = false;
-    element("install").hidden = !apk;
+    const {version} = android;
+    const release = !apk && supportsWorker() && typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version);
+    install.hidden = !apk && !release;
+    element("local-apk").hidden = !apk;
+    element("worker-apk").hidden = !release;
+    element("after-install").hidden = !android.broker;
+    element("manual").hidden = !android.broker || !!android.forwarding;
+    if (release) {
+        // No external requests or links until the user asks for the app.
+        install.ontoggle = () => {
+            if (!install.open) return;
+            const download = element("worker-download");
+            download.href = "https://github.com/Jsewill/xchplot2/releases/download/v" + version +
+                "/xchplot2-" + version + "-android-arm64-worker.apk";
+            download.textContent = "Download xchplot2 Worker " + version;
+        };
+    }
+    element("pair").hidden = !android.broker;
     if (!android.broker) {
         element("pool-title").textContent = "Android test app";
         element("pairing").textContent = android.note;
-        element("pair").hidden = true;
         return;
     }
     if (android.forwarding) {
@@ -142,12 +170,14 @@ function pairing({android, apk, jobs}) {
         element("heading").textContent = "Pair with your pool.";
         element("intro").textContent = "Check the pool address below. You choose when this phone starts lending.";
     }
-    element("pairing").textContent = android.forwarding || (android.managed ?
-        "In the Android app, tap Pair phone. Match the request on your computer before approving it." :
-        "Tap Pair phone in the app and ask the pool owner to approve your request.");
+    const pair = android.shared ? "In the app, select Use private VPN and tap Pair phone." :
+        "Check the broker address in the app and tap Pair phone.";
+    element("pairing").textContent = android.forwarding || pair + (android.managed ?
+        " Match the pool and request IDs on your computer before approving." :
+        " Match both IDs with the pool owner for approval.");
     element("pair").href = "xchplot2://pair/" + android.broker +
         (android.identity ? "?pool=" + android.identity : "");
-    element("broker").textContent = android.broker + (android.pool ? " · Pool " + android.pool : "");
+    element("broker").textContent = "Broker " + android.broker + (android.pool ? " · Pool " + android.pool : "");
 }
 
 element("sizes").onchange = choose;
@@ -175,7 +205,7 @@ async function connect() {
                 element("heading").textContent = "Browser lending is unavailable.";
                 element("intro").textContent = setup.android.lending ?
                     "Open the link in an updated browser with WebAssembly enabled." :
-                    "On Linux or Windows with browser lending, run xchplot2 phone --broker " + setup.android.broker + " and scan the new code.";
+                    "On Linux or Windows with browser lending, run xchplot2 phone " + (setup.android.shared ? "--address YOUR_VPN_IP " : "") + "--broker " + setup.android.broker + " and scan the new code.";
             }
         } else if (!setup.jobs[18] && noWorker) {
             element("heading").textContent = "Practice is unavailable.";
@@ -199,7 +229,7 @@ async function connect() {
         element("sizes").disabled = false;
         choose();
     } catch {
-        message("Open the current link from your computer. Use the same Wi-Fi and check that your VPN allows local connections.", true);
+        message("Open the current link from your computer. Check that both devices can reach each other on the same trusted LAN or private VPN.", true);
     }
 }
 

@@ -7,17 +7,23 @@ You need **no Chia installation, farm keys or plot drives**.
 
 This is an experimental foreground app. It runs the same CPU worker as
 the desktop build. The lab uses an isolated pool and synthetic test data.
-Use a trusted private network with a direct route to the computer.
-This is a local test build, separate from the desktop release.
+Use a trusted LAN or [a private VPN](#use-a-private-vpn) with a route
+to the computer. Choose **xchplot2 Worker** to lend CPU time. The
+[farm viewer](../../guides/app.md#connect-a-second-machine) is a separate app.
+
+The worker APK for 64-bit Arm phones running Android 11 or later is
+`xchplot2-0.19.0-android-arm64-worker.apk`. Check the SHA-256 against
+the release before installing. A previous local test installation has
+a different signing key. To switch to the release, uninstall the local
+worker and pair again.
 
 ## Connect your phone
 
 1. On the computer, [start the test pool](#start-the-test-pool). Open
    the local page printed by xchplot2.
-2. Scan the QR code on the same Wi-Fi. If needed, install your test APK
-   over USB or from **Need the app?** when offered. For HTTP downloads,
-   check the SHA-256 on the computer first. Turn off permission to install
-   from this source afterwards.
+2. Scan the QR code from the same trusted network. Choose **Need the app?**
+   to [install xchplot2 Worker](../../INSTALL.md#android) and return to the
+   phone page. For a locally supplied APK, check its SHA-256 on the computer.
 3. Plug in the phone and tap **Open the Android app**. Check the pool and
    address before tapping **Pair phone**.
 4. Match the **request ID** and **pool ID** on both screens. Select
@@ -87,7 +93,8 @@ before comparing it to a fill.
 
 | What you see | What to do |
 |---|---|
-| **Local link needed** | Check the Wi-Fi network and broker address. The test app waits while a VPN is active. Use a trusted direct connection when available. Existing pairing survives a network change. |
+| **Local link needed** | Check the Wi-Fi network and broker address. A LAN pairing waits while a VPN is active. To change routes, forget the pool and pair again. |
+| **Check your VPN** | Check that the VPN carries the broker’s private subnet. Android must report unmetered Wi-Fi and a private IPv4 address for this VPN. A default route alone is insufficient. |
 | The download or pairing times out | Check the computer’s LAN address, Wi-Fi client isolation and any VPN. Allow incoming TCP from the phone on the printed ports. The page normally uses 18447 and the temporary broker uses 18449. |
 | The phone connects but no results arrive | Check that the computer can connect back to the phone on TCP 18445. The pool needs a two-way connection. Keep one phone lending and the screen open. |
 | **Test pool unavailable** on the computer | Wait for the page to reconnect. **Cancel check** still stops a running test. If a request reappears, match the request and pool IDs again before approving. |
@@ -144,6 +151,7 @@ bash contrib/android/build.sh --broker 192.168.1.20:18449
 ```
 
 `--broker` prefills an editable address. Omit it for a blank address.
+An address never enables VPN access or starts a pairing.
 The APK contains no pool credentials. The build fetches pinned source
 dependencies if they are absent. Use `--openssl-archive FILE` for a
 local copy of the pinned OpenSSL source tarball. `--arm64-only` skips
@@ -160,6 +168,36 @@ requires Arm AES or x86 AES, SSSE3 and SSE4.1. An unsupported CPU can
 still watch. For an emulator, use `xchplot2 phone --address 127.0.0.1`. With
 only the test emulator selected, use `adb reverse tcp:18449 tcp:18449`
 and `adb forward tcp:18445 tcp:18445`, then enter `127.0.0.1:18449`.
+
+To check the address and network rules with just a JDK, run from the
+repository root.
+
+```bash
+mkdir -p build/android/route-tests
+javac --release 11 -encoding UTF-8 -d build/android/route-tests \
+  contrib/android/src/org/xchplot2/switchboard/BrokerRoute.java \
+  contrib/android/tests/BrokerRouteTest.java
+java -cp build/android/route-tests org.xchplot2.switchboard.BrokerRouteTest
+```
+
+### Sign a release
+
+Use a dedicated release keystore with one signing key. Keep the
+keystore and its password file private, outside the checkout. Use the
+same signing key for updates. Install the Rust standard library notices
+and the repository’s release notice generator before signing.
+
+```bash
+rustup component add rust-docs
+cargo install --locked --features cli cargo-about --version 0.9.2
+cargo fetch --locked --manifest-path keygen-rs/Cargo.toml
+bash contrib/android/build.sh --release \
+  --keystore /path/to/worker.p12 --password-file /path/to/password
+```
+
+Release mode builds only the Arm64 worker and rejects `--broker`. It
+bundles runtime notices and checks the signature and alignment. The APK
+and its SHA-256 file go to `build/android/artifacts/` by default.
 
 ## Use an existing pool
 
@@ -179,3 +217,33 @@ A worker may wait when no suitable work fits its allowance. A successful
 test does not establish a speedup on Wi-Fi or support for phone farming.
 
 [More about mobile testing and its limits](../../guides/development/mobile.md)
+
+## Use a private VPN
+
+For an existing pool on another trusted network, use an approved VPN
+such as Tailscale. The phone still needs unmetered Wi-Fi. No public port
+forwarding is needed. Your VPN must allow connections in both directions.
+
+1. Connect the phone, broker and plotting computer to the VPN. On the
+   broker, select the [VPN interface](../../guides/compute-network.md)
+   and allow pairing by approval or code. Check the broker’s VPN IPv4
+   address and current TCP port. The plotting computer needs a return
+   route to the phone’s VPN address on TCP 18445.
+2. In the Android worker, enter that address and port. Select **Use
+   private VPN**, then **Pair phone**. Check the pool and request IDs
+   on both devices before approving. To change a previous LAN pairing,
+   use **Forget this pool** first.
+3. Try **Watch pool** first, then **Stop watching** and **Start lending**.
+   Check the phone’s worker label and deliveries on the plotting computer.
+   If watching works but no work arrives, check the return route and
+   the VPN’s access rules.
+
+The VPN must have its own route to the broker within a private IPv4 block
+or the shared `100.64.0.0/10` block used by Tailscale. The app checks the
+phone’s VPN address before advertising it to the pool. A shared address
+alone does not enable access. A VPN pairing always requires a VPN.
+
+The worker binds its sockets to the selected network. It stops when
+Android reports a lost VPN or route, metering, or mobile data. It cannot
+control a VPN provider’s own network handover. If you need to prevent
+any mobile data usage, turn off mobile data before connecting.

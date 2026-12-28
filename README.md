@@ -21,10 +21,9 @@ the experimental **Metal** download supports single-member CPU and GPU plotting.
 
 ## Quick start
 
-**Using a development build with the app?** [Open xchplot2](INSTALL.md#open-the-app)
-and choose **Try a practice plot** or **Fill my farm**. The
-[illustrated app guide](guides/app.md) walks through both. For 0.18.0, use
-the commands below.
+**Prefer a window?** [Open xchplot2](INSTALL.md#open-the-app) and choose
+**Try a practice plot** or **Fill my farm**. The [illustrated guide](guides/app.md)
+walks through both. You can also [check a job from your phone](guides/app.md#connect-a-phone-or-tablet).
 
 To try xchplot2 without keys, [make a small practice plot](guides/first-plot.md)
 or [preview a farm layout](guides/first-plan.md).
@@ -181,7 +180,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 
 | Goal | Guide |
 |---|---|
-| Use the desktop app or check a farm from another device | [Open xchplot2 and fill a test drive](guides/app.md) (development builds) |
+| Use the desktop app or check a farm from another device | [Open xchplot2 and fill a test drive](guides/app.md) |
 | <a name="plotting-jobs"></a>Make one file or resume a batch | [Plot a fixed number of files](guides/plot.md) |
 | <a name="storage-planning-and-filling"></a>Fill one directory or several drives | [Choose destinations and limits](guides/fill.md) · [Size groups for your harvester](guides/farm-layout.md) |
 | Number files `m001` through `m050` on each drive | [Set a starting collection](guides/farm-layout.md#start-a-collection-sequence-on-each-drive) · [How members and collections work](guides/plot-groups.md) |
@@ -189,7 +188,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 | Give HDDs longer quiet periods or shorten peak lookups | [Choose a farming policy](guides/farm-layout.md#choose-a-farming-policy) |
 | Add storage, pause work or recover a drive | [Manage a saved fill](guides/manage-a-fill.md) |
 | Check a running fill from a phone | [Watch from Android or iPhone](guides/dashboard.md#check-a-fill-from-a-phone) |
-| Lend a phone’s CPU over Wi-Fi | [Help a running fill](guides/phone.md#help-a-running-fill) with the Android app or an experimental browser worker (source build) |
+| Lend a phone’s CPU over Wi-Fi | [Help a running fill](guides/phone.md#help-a-running-fill) with the Android app or an experimental browser worker |
 | Try the plotter without keys | [Make one practice plot](guides/first-plot.md) in your browser or offline |
 | Connect an iPhone or Android device | [Run `xchplot2 phone` and scan the QR code](guides/phone.md) |
 | <a name="shared-compute"></a>Use multiple pools or lend only when idle | [Manage compute](guides/compute.md) · [Network and firewall checks](guides/compute-network.md) |

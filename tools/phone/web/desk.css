@@ -17,13 +17,26 @@ article {background:var(--card); border:1px solid var(--line); border-radius:22p
 #install {grid-row:span 2}
 article small,a,.ok,#details strong {color:var(--mint)}
 #install img {display:block; width:230px; max-width:100%; margin:15px 0; border-radius:10px}
-#checks {margin-top:18px; padding-top:12px; border-top:1px solid var(--line)}
+#checks {margin-top:20px; border-color:#496282; padding:20px 24px}
+#checks[data-state=working],#checks[data-state=checking] {border-color:var(--mint)}
+#checks[data-state=failed],#checks[data-state=offline] {border-color:var(--yellow)}
+#checks[data-state=failed] small,#checks[data-state=offline] small {color:var(--yellow)}
+#phase {display:flex; align-items:center; gap:9px}
+#phase::before {content:""; width:8px; height:8px; border-radius:50%; background:currentColor}
+#checks[data-state=working] #phase::before,#checks[data-state=checking] #phase::before {
+  width:11px; height:11px; border:2px solid #396d70; border-top-color:currentColor; background:none
+}
+@media (prefers-reduced-motion:no-preference) {
+  #checks[data-state=working] #phase::before,#checks[data-state=checking] #phase::before {animation:turn 1s linear infinite}
+}
+@keyframes turn {to {transform:rotate(360deg)}}
+#progress {margin-top:8px; color:var(--mint); font-variant-numeric:tabular-nums}
 #tab {display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:12px}
 #activity {color:var(--mint); font-size:15px; font-weight:600}
 #disconnect {font-size:14px; padding:7px 12px}
 #install p {font-size:15px}
 #broker {display:block; font-size:18px; margin:6px 0; color:#faf8ef}
-#details {margin-top:16px; border-top:1px solid var(--line); padding-top:12px; font-variant-numeric:tabular-nums}
+#details {gap:20px 36px; margin-top:16px; border-top:1px solid var(--line); padding-top:12px; font-variant-numeric:tabular-nums}
 #details strong {font-size:23px; line-height:1; display:block}
 #link {overflow-wrap:anywhere}
 #requests>div,#tests {margin-top:16px}

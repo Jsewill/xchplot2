@@ -1,0 +1,62 @@
+// Use the generated app's resolved release graph, including plugin dependencies.
+// Gradle downloads Maven metadata at build time, but an offline artifact query
+// can miss POMs which were resolved as metadata rather than as artifacts.
+import groovy.xml.XmlSlurper
+import java.util.zip.ZipFile
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    project.tasks.register('androidNotices') {
+        doLast {
+            def runtime = project.configurations.getByName('universalReleaseRuntimeClasspath')
+            def graph = runtime.incoming.resolutionResult
+            graph.allDependencies.each { if (it instanceof UnresolvedDependencyResult) throw it.failure }
+            def modules = graph.allComponents.collect { it.id }
+                .findAll { it instanceof ModuleComponentIdentifier }.sort { it.displayName }
+            def cache = new File(gradle.gradleUserHomeDir, 'caches/modules-2/files-2.1')
+            def licenses = new File(project.property('noticesDir'), 'android.txt')
+            def texts = [:].withDefault { [] }
+            licenses.withWriter('UTF-8') { writer ->
+                modules.each { module ->
+                    writer.println(module.displayName)
+                    def path = new File(cache, "${module.group}/${module.module}/${module.version}")
+                    project.fileTree(path).matching {
+                        include '*/*.aar', '*/*.jar'
+                        exclude '*/*-sources.jar', '*/*-javadoc.jar'
+                    }.each { file ->
+                        new ZipFile(file).withCloseable { archive ->
+                            archive.entries().each { entry ->
+                                // Jackson also ships FastDoubleParser-NOTICE and bigint-LICENSE.
+                                if (entry.name ==~ /(?i)(.*[\/-])?(license|notice|third_party_licenses)(\.txt)?/) {
+                                    def text = archive.getInputStream(entry).getText('UTF-8')
+                                    texts[text] << "${module.displayName} (${entry.name})"
+                                }
+                            }
+                        }
+                    }
+                    // Some libraries inherit their license from a parent POM.
+                    while (true) {
+                        def pom = project.fileTree(path).matching { include '*/*.pom' }.singleFile
+                        def metadata = new XmlSlurper().parse(pom)
+                        if (metadata.licenses.license.size()) {
+                            metadata.licenses.license.each { entry ->
+                                writer.println("  ${entry.name} ${entry.url}")
+                            }
+                            break
+                        }
+                        def parent = metadata.parent
+                        if (!parent.size()) throw new GradleException("Missing license for ${module}")
+                        path = new File(cache, "${parent.groupId}/${parent.artifactId}/${parent.version}")
+                    }
+                    writer.println()
+                }
+                texts.each { text, owners ->
+                    writer.println(owners.join('\n'))
+                    writer.println(text)
+                }
+            }
+        }
+    }
+}

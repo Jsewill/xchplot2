@@ -22,6 +22,23 @@ mod window;
 #[cfg(feature = "app")]
 pub use window::run;
 
+// reqwest uses the explicit rustls provider even for a loopback HTTP
+// request. Keep both private clients independent of system proxies.
+fn private_client(roots: rustls::RootCertStore) -> Result<reqwest::ClientBuilder> {
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| e.to_string())?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .use_preconfigured_tls(tls))
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -195,12 +212,55 @@ fn reply_distinguishes_no_current_reading_from_a_missing_response() {
     assert!(serde_json::from_str::<Reply>(r#"{"version":1,"error":null}"#).is_err());
 }
 
+// Mesh VPNs can use RFC 6598 shared space. A shared address alone doesn't
+// identify a VPN. Never use one as the default LAN listener.
+fn shared_address(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v) if matches!(v.octets(), [100, 64..=127, _, _]))
+}
+
+fn route_source(target: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+    // Ask the OS which source it would use. No packets are sent.
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((target, 9)).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) => Some(ip),
+        _ => None,
+    }
+}
+
 fn private_address(ip: std::net::IpAddr) -> bool {
     ip.is_loopback()
+        || shared_address(ip)
         || match ip {
             std::net::IpAddr::V4(v) => v.is_private(),
             std::net::IpAddr::V6(v) => v.is_unique_local(),
         }
+}
+
+#[test]
+fn direct_invitations_only_accept_local_ranges() {
+    for ip in [
+        "127.0.0.1",
+        "::1",
+        "192.168.1.2",
+        "fd00::5",
+        "100.64.0.0",
+        "100.127.255.255",
+    ] {
+        assert!(private_address(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in [
+        "0.0.0.0",
+        "::",
+        "100.63.255.255",
+        "100.128.0.0",
+        "192.0.2.44",
+        "2001:db8::1",
+        "::ffff:100.64.0.1",
+    ] {
+        assert!(!private_address(ip.parse().unwrap()), "{ip}");
+    }
 }
 
 fn qr(text: &str) -> Result<String> {

@@ -15,6 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) struct Pool {
+    page: Ipv4Addr,
+    version: String,
     broker: String,
     id: String,
     note: String,
@@ -29,6 +31,7 @@ struct State {
     last_verified: String,
     result: Value,
     started: Instant,
+    delivered_before: Option<u64>,
     approved: bool,
     cancel: Arc<AtomicBool>,
 }
@@ -47,6 +50,31 @@ impl State {
             return json!({});
         }
         self.result.clone()
+    }
+
+    fn progress(&self, snapshot: &Value, result: &mut Value) {
+        if result["stage"] != "working" && result["stage"] != "checking" {
+            return;
+        }
+        result["elapsed"] = json!(self.started.elapsed().as_secs());
+        // The broker reports lifetime totals. Never count an earlier check
+        // towards the current one, even after a reconnect or a counter reset.
+        let accepted = snapshot["validated_deliveries"]["generation_members"]
+            .as_u64()
+            .zip(self.delivered_before)
+            .and_then(|(now, before)| now.checked_sub(before))
+            .filter(|&n| result["members"].as_u64().is_some_and(|limit| n <= limit));
+        result["accepted"] = json!(accepted);
+        if result["stage"] == "working" {
+            result["active"] =
+                json!(snapshot["jobs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|job| job["kind"] == "generate-cpu"
+                        && job["k"] == result["k"]
+                        && job["state"] == "running"));
+        }
     }
 }
 
@@ -163,8 +191,11 @@ impl Pool {
         existing: Option<SocketAddrV4>,
         groups: bool,
         worker: Option<BrowserWorker>,
+        version: &str,
     ) -> Self {
         let mut pool = Self {
+            page: ip,
+            version: version.into(),
             broker: String::new(),
             id: String::new(),
             note: String::new(),
@@ -175,6 +206,7 @@ impl Pool {
                 last_verified: String::new(),
                 result: json!({}),
                 started: Instant::now(),
+                delivered_before: None,
                 approved: false,
                 cancel: Arc::default(),
             }),
@@ -185,7 +217,7 @@ impl Pool {
             pool.note="Use the existing pool's approval screen. Closing this page leaves that pool running.".into();
             // The phone page can be on Wi-Fi even when the broker is local.
             if *address.ip() == super::LOCAL {
-                pool.forwarding = Some("Android app only: 127.0.0.1 refers to the phone. Pairing the app requires USB or emulator port forwarding. For direct Wi-Fi, restart the phone session with --broker set to the pool's LAN address and port.");
+                pool.forwarding = Some("Android app only: 127.0.0.1 refers to the phone. Pairing the app requires USB or emulator port forwarding. For a direct connection, restart the phone session with --broker set to the pool's private address and port.");
             }
         } else if !groups {
             pool.note =
@@ -267,7 +299,7 @@ impl Pool {
                     .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                     .ok_or("The broker did not report a pool ID.")?;
                 self.id = id.into();
-                println!(
+                eprintln!(
                     "[phone] Test pool {} at {}. Approve matching requests on this computer.",
                     &id[..12],
                     self.broker
@@ -290,6 +322,12 @@ impl Pool {
         !self.broker.is_empty() && self.lending.enabled()
     }
 
+    // An address supplied with --broker belongs to an existing pool.
+    // Only the child we launched adds a listener to this session.
+    pub fn local_broker(&self) -> Option<&str> {
+        self.process.as_ref().map(|_| self.broker.as_str())
+    }
+
     pub fn lend(&self, engine: &Engine, full: bool) -> Result<String> {
         if !self.can_lend() || (self.process.is_some() && !self.alive()) {
             return Err("Browser lending is unavailable. Check the computer’s terminal.".into());
@@ -297,12 +335,16 @@ impl Pool {
         if self.process.is_none() && !full {
             return Err("Allow full-size work to join an existing pool.".into());
         }
-        self.lending.start(engine, &self.broker, &self.id, full)
+        let broker = self.broker.parse().map_err(|_| "Check the pool address.")?;
+        let source = super::worker_source(self.page, broker)?;
+        self.lending
+            .start(engine, &self.broker, &self.id, source, full)
     }
 
     pub fn info(&self) -> Value {
         json!({"broker":self.broker,"pool":self.id.get(..12).unwrap_or(""),"identity":self.id,
-            "note":self.note,"lending":self.can_lend(),"managed":self.process.is_some(),"forwarding":self.forwarding})
+            "shared":super::shared(self.page),"version":self.version,"note":self.note,
+            "lending":self.can_lend(),"managed":self.process.is_some(),"forwarding":self.forwarding})
     }
 
     fn compute(&self, engine: &Engine, args: &[&str]) -> Result<Value> {
@@ -386,17 +428,7 @@ impl Pool {
         info["browser_worker"] = json!(browser);
         let state = self.state.lock().unwrap();
         let mut result = state.result_for(phone);
-        if result["stage"] == "working" {
-            result["elapsed"] = json!(state.started.elapsed().as_secs());
-            result["active"] =
-                json!(snapshot["jobs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|job| job["kind"] == "generate-cpu"
-                        && job["k"] == result["k"]
-                        && job["state"] == "running"));
-        }
+        state.progress(&snapshot, &mut result);
         let checked = phone.is_some_and(|id| state.verified.contains(id));
         info["count"] = json!(workers.len());
         info["approved"] = json!(state.approved);
@@ -490,30 +522,35 @@ impl Pool {
     }
 
     pub fn complete(&self, engine: &Engine, k: u8, trial: Trial) {
+        let count = if k == 28 { 1 } else { 3 };
         // Only publish a running check once the thread has actually started.
         {
             let mut state = self.state.lock().unwrap();
             state.started = Instant::now();
-            state.result = json!({"stage":"working","k":k});
+            state.delivered_before =
+                trial.before["validated_deliveries"]["generation_members"].as_u64();
+            state.result = json!({"stage":"working","k":k,"members":count});
         }
-        let result = self.test(engine, k, &trial);
+        let result = self.test(engine, k, count, &trial);
         let mut state = self.state.lock().unwrap();
         match result {
             Ok(test) => {
                 let phone = trial.before["workers"][0]["identity"].as_str().unwrap();
                 state.verified.insert(phone.into());
                 state.last_verified = phone.into();
-                println!(
+                eprintln!(
                     "[phone] Worker k{k} matched. {} full proofs verified.",
                     test["proofs"]
                 );
                 state.result = test;
             }
             Err(e) => {
-                let message = if trial.cancel.load(Ordering::Relaxed)
-                    && trial.browser.as_ref().is_some_and(|tab| !tab.active())
-                {
-                    "The browser disconnected. Reopen the phone link, tap Start lending and approve the new request."
+                let message = if trial.cancel.load(Ordering::Relaxed) {
+                    if trial.browser.as_ref().is_some_and(|tab| !tab.active()) {
+                        "The browser disconnected. Reopen the phone link, tap Start lending and approve the new request."
+                    } else {
+                        "Check cancelled."
+                    }
                 } else {
                     &e
                 };
@@ -522,21 +559,12 @@ impl Pool {
         }
     }
 
-    fn test(&self, engine: &Engine, k: u8, trial: &Trial) -> Result<Value> {
+    fn test(&self, engine: &Engine, k: u8, count: u32, trial: &Trial) -> Result<Value> {
         // The same independent CPU fixtures used for the Android device checks.
-        let (count, digest) = match k {
-            18 => (
-                3,
-                "e2237d6e77b42ffa86e6466cc91a2d15134798f6ad8658593e39c52cd0a2b4a3",
-            ),
-            22 => (
-                3,
-                "d620814b5051db78f6a27c8fa5f599e7e0e684310351c427ab36562addf8ddd9",
-            ),
-            28 => (
-                1,
-                "b9f895c47bd29855f47ec5d6668dfa035f5eefbb138fbe06cc089c86a42a1336",
-            ),
+        let digest = match k {
+            18 => "e2237d6e77b42ffa86e6466cc91a2d15134798f6ad8658593e39c52cd0a2b4a3",
+            22 => "d620814b5051db78f6a27c8fa5f599e7e0e684310351c427ab36562addf8ddd9",
+            28 => "b9f895c47bd29855f47ec5d6668dfa035f5eefbb138fbe06cc089c86a42a1336",
             _ => return Err("Unsupported check.".into()),
         };
         let work = engine.work()?;
@@ -579,7 +607,7 @@ impl Pool {
             Some(&trial.cancel),
         )?;
         let seconds = (start.elapsed().as_secs_f64() * 100.).round() / 100.;
-        self.state.lock().unwrap().result = json!({"stage":"checking","k":k});
+        self.state.lock().unwrap().result["stage"] = json!("checking");
         let after = self.snapshot(engine)?;
         let transferred = delivery_bytes(&trial.before, &after, k, count)?;
         let mut file = File::open(path.join("out/member.gplot")).map_err(|e| e.to_string())?;
@@ -623,17 +651,20 @@ mod tests {
         let lan = Ipv4Addr::new(192, 168, 1, 20);
         let local = Ipv4Addr::LOCALHOST;
         let info = |page, broker| {
-            Pool::start(
+            let pool = Pool::start(
                 &engine,
                 page,
                 Some(SocketAddrV4::new(broker, 18444)),
                 true,
                 None,
-            )
-            .info()
+                "1.2.3",
+            );
+            assert!(pool.local_broker().is_none());
+            pool.info()
         };
         let forwarded = info(lan, local);
         assert_eq!(forwarded["broker"], "127.0.0.1:18444");
+        assert_eq!(forwarded["version"], "1.2.3");
         let note = forwarded["forwarding"].as_str().unwrap();
         assert!(note.contains("port forwarding") && note.contains("--broker"));
         assert_eq!(info(local, local), forwarded);
@@ -648,12 +679,29 @@ mod tests {
             last_verified: "second".into(),
             result: json!({"stage":"verified","k":18}),
             started: Instant::now(),
+            delivered_before: Some(7),
             approved: true,
             cancel: Arc::default(),
         };
         assert_eq!(state.result_for(Some("first")), json!({}));
         assert_eq!(state.result_for(None), state.result);
         assert_eq!(state.result_for(Some("second")), state.result);
+        let mut live = json!({"stage":"working","k":18,"members":3});
+        for (now, accepted) in [
+            (7, Some(0)),
+            (8, Some(1)),
+            (10, Some(3)),
+            (6, None),
+            (11, None),
+        ] {
+            state.progress(
+                &json!({"validated_deliveries":{"generation_members":now},
+                "jobs":[{"kind":"generate-cpu","k":18,"state":"running"}]}),
+                &mut live,
+            );
+            assert_eq!(live["accepted"], json!(accepted));
+            assert_eq!(live["active"], true);
+        }
         for stage in ["working", "checking", "failed"] {
             state.result = json!({"stage":stage});
             assert_eq!(state.result_for(Some("first")), state.result);

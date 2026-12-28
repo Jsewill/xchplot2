@@ -85,9 +85,9 @@ function enableLending(pool) {
             worker.onmessage = ({data}) => {
                 if (run?.worker !== worker) return;
                 if (data.failed === "load") {
-                    end("The plotter couldn’t load. Check Wi-Fi, then reopen the computer’s link in an updated browser.", true);
+                    end("The plotter couldn’t load. Check your connection, then reopen the computer’s link in an updated browser.", true);
                 } else if (data.failed === "network") {
-                    end("The transfer stopped. Check Wi-Fi and reconnect to the pool.", true);
+                    end("The transfer stopped. Check your connection and reconnect to the pool.", true);
                 } else if (data.failed === "withdrawn" || data.done) {
                     run.withdrawn = data.failed === "withdrawn";
                     worker.terminate();
@@ -115,6 +115,7 @@ function enableLending(pool) {
             run.sent = state.sent;
         }
         el("lend-count").textContent = String(state.sent);
+        el("lend-bytes").textContent = (state.uploaded_bytes / 1048576).toFixed(1) + " MiB";
         el("request").hidden = !state.request;
         if (state.request) {
             el("request-id").textContent = state.request;
@@ -159,7 +160,7 @@ function enableLending(pool) {
             render(state);
         } catch {
             if (session !== run) return;
-            if (++session.misses >= 3) return end("Lost the computer. Check Wi-Fi, then reconnect.", true);
+            if (++session.misses >= 3) return end("Lost the computer. Check your connection, then reconnect.", true);
             tell("Waiting for the computer to reconnect…");
         }
         if (session === run) session.timer = setTimeout(() => poll(session), 1300);
@@ -172,6 +173,7 @@ function enableLending(pool) {
         el("request").hidden = true;
         delivery.hidden = true;
         el("lend-count").textContent = "0";
+        el("lend-bytes").textContent = "0 MiB";
         tell("Asking the computer to connect…");
         renderTime();
         session.clock = setInterval(renderTime, 1000);
@@ -182,7 +184,7 @@ function enableLending(pool) {
             poll(session);
         } catch (err) {
             if (session === run) end(err.name === "TypeError" || err.name === "AbortError" ?
-                "Check your Wi-Fi and open the current link from the computer." : err.message, true);
+                "Check your connection and open the current link from the computer." : err.message, true);
         }
     };
     full.onchange = controls;

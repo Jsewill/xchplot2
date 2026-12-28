@@ -271,9 +271,12 @@ pub(super) fn listen(
             r
         }));
     let permits = Arc::new(Semaphore::new(32));
+    let shared = listener
+        .local_addr()
+        .is_ok_and(|a| crate::shared_address(a.ip()));
     tokio::spawn(async move {
         loop {
-            let (socket, _) = tokio::select! {
+            let (socket, remote) = tokio::select! {
                 _=stopped.changed()=>break,
                 client=listener.accept()=>match client{
                     Ok(conn)=>conn,Err(_)=>{
@@ -282,6 +285,9 @@ pub(super) fn listen(
                     }
                 }
             };
+            if shared && !crate::shared_address(remote.ip()) {
+                continue;
+            }
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 continue;
             };

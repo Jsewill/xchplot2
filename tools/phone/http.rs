@@ -8,7 +8,7 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -421,7 +421,7 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
         .filter(|n| *n <= 900000);
     let data = upload(&mut stream, app, &head[end..used], len).inspect_err(|_| {
         *app.browser.lock().unwrap() = BrowserCheck::Failed(
-            "Upload stopped. Check Wi-Fi and keep the tab visible when you retry.".into(),
+            "Upload stopped. Check your connection and keep the tab visible when you retry.".into(),
         );
     })?;
     match app.practice.verify(&app.engine, k, &data, elapsed) {
@@ -433,6 +433,17 @@ fn serve_one(mut stream: TcpStream, app: &Arc<App>, local: bool, host: &str) -> 
             *app.browser.lock().unwrap() = BrowserCheck::Failed(error.clone());
             reply(&mut stream, 422, TEXT, error.as_bytes())
         }
+    }
+}
+
+fn accepts_peer(listener: IpAddr, peer: IpAddr) -> bool {
+    match (listener, peer) {
+        (IpAddr::V4(LOCAL), IpAddr::V4(LOCAL)) => true,
+        (IpAddr::V4(LOCAL), _) => false,
+        (IpAddr::V4(page), IpAddr::V4(ip)) => {
+            ip.is_private() || (super::shared(page) && super::shared(ip))
+        }
+        _ => false,
     }
 }
 
@@ -453,7 +464,7 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
                 if let Err(e) = thread::Builder::new().spawn_scoped(scope, move || {
                     while !app.engine.closing() {
                         match listener.accept() {
-                            Ok((stream, peer)) if !operator || peer.ip() == LOCAL => {
+                            Ok((stream, peer)) if accepts_peer(addr.ip(), peer.ip()) => {
                                 let _ = serve_one(stream, app, operator, &addr.to_string());
                             }
                             Ok(_) => (),
@@ -466,7 +477,7 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
                                     io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
                                 ) => {}
                             Err(e) => {
-                                eprintln!("[phone] Check your LAN connection. {e}");
+                                eprintln!("[phone] Check your private network connection. {e}");
                                 app.engine.stop.store(true, Ordering::Relaxed);
                             }
                         }
@@ -491,6 +502,25 @@ pub(super) fn serve(lan: TcpListener, local: Option<TcpListener>, app: Arc<App>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_peers_need_a_shared_page_and_cannot_use_the_owner_listener() {
+        let local = IpAddr::V4(LOCAL);
+        let vpn = "100.80.0.3".parse().unwrap();
+        let phone = "100.80.0.4".parse().unwrap();
+        let lan = "192.168.1.25".parse().unwrap();
+        let public = "203.0.113.1".parse().unwrap();
+        assert!(accepts_peer(local, local));
+        assert!(accepts_peer(vpn, phone));
+        assert!(accepts_peer(lan, lan));
+        assert!(!accepts_peer(lan, phone));
+        assert!(!accepts_peer(local, phone));
+        assert!(!accepts_peer(local, lan));
+        assert!(!accepts_peer(local, public));
+        assert!(!accepts_peer(vpn, public));
+        assert!(!accepts_peer(lan, public));
+    }
+
     #[test]
     fn rejection_reaches_client_with_unread_upload() -> io::Result<()> {
         let server = TcpListener::bind("127.0.0.1:0")?;

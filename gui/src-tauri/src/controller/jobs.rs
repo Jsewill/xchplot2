@@ -471,6 +471,14 @@ impl Registry {
 }
 
 impl Controller {
+    pub(super) fn phone_session(&self, id: &str) -> Result<super::phone::Session> {
+        let task = self.jobs.lock().unwrap().find(id)?.clone();
+        if task.command != "phone" || task.phase != Phase::Running || !task.json {
+            return Err("Open a running phone session first.".into());
+        }
+        super::phone::Session::from_messages(&task.output.messages())
+    }
+
     pub(super) fn progress(&self, id: &str) -> Result<Value> {
         let output = self.jobs.lock().unwrap().find(id)?.output.clone();
         let result = output.progress.lock().unwrap().view();

@@ -63,6 +63,7 @@ struct DesktopHost {
     void (*lan_stop)(void*);
     size_t (*shell_path)(char const*, char*, size_t);
     BrowserWorker* browser_worker;
+    char const* (*version)();
 };
 extern "C" int xchplot2_desktop_command(int, char* const*, char const*, bool, DesktopHost const*);
 #endif
@@ -2038,7 +2039,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #endif
         DesktopHost const host{[] { return pos2gpu::cancel_requested(); }, desktop_available, desktop_path,
             market_plot_name, check_market_resources, market_directory_id, desktop_line_ready, market_file_bytes, market_running_fill,
-            market_lan_start, market_lan_read, market_lan_stop, desktop_shell_path, browser};
+            market_lan_start, market_lan_read, market_lan_stop, desktop_shell_path, browser, [] { return XCHPLOT2_VERSION; }};
         auto const program = pos2gpu::shell_program(argv[0]);
         return xchplot2_desktop_command(argc - 1, argv + 1, program.c_str(), groups, &host);
     }

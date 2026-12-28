@@ -3,6 +3,7 @@
   import PaidPools from './PaidPools.svelte';
   import PaidSource from './PaidSource.svelte';
   import PoolChoice from './PoolChoice.svelte';
+  import PrivateRoute from './PrivateRoute.svelte';
   import { app } from './model.svelte';
   import {
     type Fields,
@@ -28,6 +29,9 @@
   let html = $derived(command === 'status' && (values.web?.[0] === 'yes' || values['web-dir']?.[0]));
   let isPlan = $derived(fill && values['plan-only']?.[0] === 'yes');
   let market = $derived(command.startsWith('market '));
+  let firewall = $derived(command === 'compute firewall');
+  let exactPorts = $derived(firewall && (app.preset === 'live' || !!values.listen));
+  const savedPorts = ['directory', 'discovery', 'role'];
   let hiredFiles = $derived(command === 'market hire' && app.preset === 'files');
   const fileOptions = [
     'out',
@@ -56,12 +60,24 @@
       (k) =>
         app.supportsOption(k, command) &&
         !(hardwareOnly && listingOptions.includes(k)) &&
+        !(firewall && (exactPorts ? savedPorts.includes(k) : k === 'listen')) &&
         (command !== 'market hire' || !(hiredFiles ? fillOptions : fileOptions).includes(k))
     )
   );
   // Keep the other delivery mode's fields for switching back, without
   // sending incompatible settings in the quote.
   const held: Fields = {};
+  function portMode(exact: boolean) {
+    if (exact === exactPorts) return;
+    for (const key of exact ? savedPorts : ['listen']) {
+      if (values[key]) held[key] = values[key];
+      else delete held[key];
+      delete values[key];
+    }
+    for (const key of exact ? ['listen'] : savedPorts) if (held[key]) values[key] = held[key];
+    app.alert = '';
+    app.preset = exact ? 'live' : '';
+  }
   function hireMode(files: boolean) {
     if (files === hiredFiles) return;
     for (const option of files ? fillOptions : fileOptions) {
@@ -117,6 +133,10 @@
         'budget',
         'refund',
       ];
+    }
+    if (firewall) {
+      list = ['firewall', 'from', exactPorts ? 'listen' : 'role'];
+      if (values.firewall?.[0] === 'firewalld') list.push('zone');
     }
     if (hardwareOnly) list = ['check', 'devices', 'temp-dir'];
     if (command === 'market estimate' && values.sample?.[0] === 'yes')
@@ -256,41 +276,45 @@
     void tick().then(() => findButton?.focus({ preventScroll: true }));
   }
   let action = $derived(
-    checkOnly
-      ? 'Check status'
-      : html
-        ? 'Review private page'
-        : (command === 'compute approve' || command === 'compute deny') && !values.request?.[0]
-          ? 'List pending requests'
-          : fill
-            ? isPlan
-              ? 'Preview only'
-              : replot
-                ? 'Rehearse replot'
-                : 'Review fill'
-            : command === 'market hire'
-              ? 'Review quote'
-              : command === 'market earn'
-                ? 'Check this device'
-                : payments.includes(command)
-                  ? 'Review transaction'
-                  : command === 'plan'
-                    ? 'Build plan'
-                    : command === 'status'
-                      ? app.preset === 'watch'
-                        ? 'Open job'
-                        : 'Check status'
-                      : command === 'verify'
-                        ? 'Run verification'
-                        : command === 'doctor'
-                          ? 'Run checks'
-                          : command === 'market estimate'
-                            ? 'Estimate rate'
-                            : command === 'market status'
-                              ? 'Read orders'
-                              : command === 'compute discover'
-                                ? 'Search for pools'
-                                : 'Continue'
+    command === 'phone'
+      ? 'Show QR code'
+      : firewall
+        ? 'Preview commands'
+        : checkOnly
+          ? 'Check status'
+          : html
+            ? 'Review private page'
+            : (command === 'compute approve' || command === 'compute deny') && !values.request?.[0]
+              ? 'List pending requests'
+              : fill
+                ? isPlan
+                  ? 'Preview only'
+                  : replot
+                    ? 'Rehearse replot'
+                    : 'Review fill'
+                : command === 'market hire'
+                  ? 'Review quote'
+                  : command === 'market earn'
+                    ? 'Check this device'
+                    : payments.includes(command)
+                      ? 'Review transaction'
+                      : command === 'plan'
+                        ? 'Build plan'
+                        : command === 'status'
+                          ? app.preset === 'watch'
+                            ? 'Open job'
+                            : 'Check status'
+                          : command === 'verify'
+                            ? 'Run verification'
+                            : command === 'doctor'
+                              ? 'Run checks'
+                              : command === 'market estimate'
+                                ? 'Estimate rate'
+                                : command === 'market status'
+                                  ? 'Read orders'
+                                  : command === 'compute discover'
+                                    ? 'Search for pools'
+                                    : 'Continue'
   );
   function mode(next: boolean) {
     if (next === replot) return;
@@ -508,13 +532,41 @@
             {/key}
           {/if}
         {:else if command === 'phone'}
-          <div class="banner">
-            <Icon name="phone" />
-            <p>
-              The phone session is for practice or lending. For viewing farm progress, use My farms and
-              connect a device.
-            </p>
+          <p>
+            {app.grouped
+              ? 'Try a practice plot or test lending with a temporary pool. To help your farm, enter its pool address below.'
+              : 'Try plotting in the browser, or enter a running pool address to pair the Android worker.'}
+          </p>
+          <PrivateRoute
+            selected={values.address?.[0] || ''}
+            choose={(ip) => {
+              if (ip) values.address = [ip];
+              else delete values.address;
+            }}
+          />
+          <p class="hint">To monitor or manage a job instead, choose My farms → Connect another device.</p>
+        {:else if firewall}
+          <div class="modes" role="group" aria-label="Which ports?">
+            <ModeCard
+              icon="connect"
+              label="Saved pool"
+              hint="Use the configured ports."
+              active={!exactPorts}
+              onclick={() => portMode(false)}
+            />
+            <ModeCard
+              icon="phone"
+              label="Specific ports"
+              hint="For this session only."
+              active={exactPorts}
+              onclick={() => portMode(true)}
+            />
           </div>
+          <p>
+            {exactPorts
+              ? 'Enter the other device’s private IP under Allowed peers. Review the commands before running them. Remove the rules when finished.'
+              : op.detail}
+          </p>
         {/if}
         {#if newTargets}<Destinations />{/if}
         {#if plots.includes(command) || (!hardwareOnly && ['market hire', 'market earn'].includes(command) && values.network?.[0] !== 'simulator')}
@@ -526,7 +578,13 @@
         {#if basics.length}
           <div class={['fields', { order: command === 'market hire' || command === 'market earn' }]}>
             {#each basics as name (name)}
-              <Input {name} {command} simple required={!!op.required?.includes(name)} />
+              <Input
+                {name}
+                {command}
+                simple
+                required={!!op.required?.includes(name) ||
+                  (firewall && (name === 'firewall' || name === 'zone' || name === 'listen'))}
+              />
               {#if (name === 'pool-contract-address' || name === 'pool-ph') && options.includes('pool-ph') && !values[name]?.[0]}
                 <button type="button" class="link full alternative" onclick={() => (hash = !poolHash)}>
                   {poolHash ? 'Use a contract address' : 'Use a puzzle hash instead'}

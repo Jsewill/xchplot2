@@ -7,9 +7,10 @@ two. An ordinary `fill` can run its own broker on the plotting machine.
 | What you want to do | Where to start |
 |---|---|
 | Speed up a fill with a second machine | [Join a running fill](#start-the-pool-and-join-a-worker) |
+| Lend from another network | [Use a private VPN](compute-network.md#connect-over-a-private-vpn) |
 | Hire another worker using test coins | [Set a spending limit for a running fill](paid-compute.md#hire-a-worker-for-a-running-fill) (experimental) |
 | Try an Android phone on the LAN | [Pair a phone and verify a test file](../contrib/android/README.md) (experimental) |
-| Lend one browser CPU thread from a phone | [Connect to fill](phone.md#help-a-running-fill) (experimental, Linux or Windows source build) |
+| Lend one browser CPU thread from a phone | [Connect to fill](phone.md#help-a-running-fill) (experimental, Linux or Windows) |
 | Try a phone without joining a pool | [Connect a phone and make a practice plot](phone.md) |
 | Use another pool's workers for your plots | [Add a pool on the plotting machine](#add-pools-to-a-plotting-machine) |
 | Lend only when idle or reserve RAM | [Limit the worker](#limit-the-resources-a-worker-lends) |
@@ -19,7 +20,9 @@ two. An ordinary `fill` can run its own broker on the plotting machine.
 
 ## Start the pool and join a worker
 
-Install xchplot2 on both machines on the same LAN. **By default, reachable
+Install xchplot2 on both machines. These steps assume a shared LAN.
+For a [private VPN](compute-network.md#connect-over-a-private-vpn), select
+the VPN interface before starting the fill. **By default, reachable
 machines can join.** On a shared network, [require approval](#set-enrollment-policy)
 before you start.
 
@@ -219,9 +222,8 @@ physical receiving interface, resource request and output width. A fresh
 delivery on that route must confirm the cached interval. Plot activity shows
 the sample count and age when the estimate uses earlier deliveries.
 
-`compute create --broker-policy invite` and `compute create --discovery off`
-both require a private invitation for each new worker. You can also use an
-invitation for unattended enrollment. On the machine that created the pool,
+Use a private invitation for invitation-only pools, brokers with pairing
+disabled or unattended enrollment. On the machine that created the pool,
 run `xchplot2 compute invite worker-b.invite --name worker-b`. Include the
 same `--directory DIR` if you chose a custom setup. Transfer the file privately
 to the worker, then run `xchplot2 compute join worker-b.invite` there.

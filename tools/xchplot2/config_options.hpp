@@ -197,7 +197,7 @@ constexpr Rule rules[] = {
     {"max-brokers", "compute.configure compute.create compute.join", Value::integer, {}, 1, 4096},
     {"broker", "compute.configure compute.join compute.plotting.add-pool compute.status", Value::endpoint, "auto"},
     {"broker", "compute.approve compute.deny compute.pause compute.drain compute.resume", Value::endpoint},
-    {"worker", status, Value::endpoint}, {"listen", "compute.join compute.broker", Value::endpoint},
+    {"worker", status, Value::endpoint}, {"listen", "compute.join compute.broker compute.firewall", Value::endpoint},
     {"advertise", "compute.join", Value::endpoint}, {"ca cert key", "compute.join compute.status", Value::text},
     {"tls-ca tls-cert tls-key", "compute.broker", Value::text},
     {"max-frame-bytes", "compute.join", Value::bytes, {}, group_grow::pool::min_worker_frame_bytes, group_grow::pool::max_network_frame_bytes},

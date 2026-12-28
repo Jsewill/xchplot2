@@ -23,7 +23,7 @@
     <small>Switchboard</small>
   </header>
   <h1 id="heading">Plot on this phone<span>.</span></h1>
-  <p id="intro">Try one small file. Your phone makes it in memory and your computer checks it over Wi-Fi.</p>
+  <p id="intro">Try one small file. Your phone makes it in memory and your computer checks it over your private network.</p>
   <section id="practice" aria-label="Plot test">
     <details id="options" hidden>
     <summary id="choice">Quick check · k18</summary>
@@ -51,6 +51,28 @@
       <details><summary>File details</summary><p id="file-size"></p><code id="digest"></code></details>
     </div>
   </section>
+  <aside id="pool" hidden>
+    <h2 id="pool-title">Use xchplot2 Worker</h2>
+    <details id="install" hidden>
+      <summary>Need the app?</summary>
+      <div id="local-apk" hidden>
+        <p>Your computer supplied this APK. Only install a build you trust. Check its SHA-256 on the computer first.</p>
+        <a href="xchplot2-android.apk" download>Download Android test app</a>
+      </div>
+      <div id="worker-apk" hidden>
+        <p>For 64-bit Arm phones with Android 11 or newer. Check the APK’s SHA-256 against the GitHub release before installing.</p>
+        <a id="worker-download" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Download xchplot2 Worker</a>
+      </div>
+      <p id="after-install">After installing, come back to this page and tap <b>Open the Android app</b>.</p>
+    </details>
+    <p id="pairing"></p>
+    <p><small id="broker"></small></p>
+    <a id="pair">Open the Android app</a>
+    <details id="manual" hidden>
+      <summary>App didn’t open?</summary>
+      <p>Launch <b>xchplot2 Worker</b> on your phone and enter the broker address and port shown above. Check both IDs before approving.</p>
+    </details>
+  </aside>
   <section id="lending" hidden aria-labelledby="lend-title">
     <small id="lend-address"></small>
     <h2 id="lend-title">Test a browser worker</h2>
@@ -59,13 +81,13 @@
       <label for="allow-full">
         <input type="checkbox" id="allow-full">
         <span><b>Allow full-size k28 plots</b>
-        <small>Up to 3.5 GiB of RAM plus browser overhead and about 1 GB of Wi-Fi traffic per member. Your phone may close this tab.</small></span>
+        <small>Up to 3.5 GiB of RAM plus browser overhead and over 1 GB of data per member. Your phone may close this tab.</small></span>
       </label>
-      <p>Plug in, use trusted Wi-Fi and keep this tab visible. Stop if the device gets hot.</p>
+      <p>Use unmetered Wi-Fi, even on a private VPN. Plug in and keep this tab visible. Stop if the device gets hot.</p>
     </div>
     <div id="live" hidden>
       <div class="route" aria-hidden="true">
-        <span>Browser</span><i></i><span>Wi-Fi</span><i></i><span>Pool</span>
+        <span>Browser</span><i></i><span>Computer</span><i></i><span>Pool</span>
       </div>
       <strong id="lend-state" role="status"></strong>
       <progress id="delivery" aria-label="Member sent to computer" hidden></progress>
@@ -76,23 +98,13 @@
       <dl>
         <dt>Time lending</dt><dd id="lend-time"></dd>
         <dt>Members sent to pool</dt><dd id="lend-count"></dd>
+        <dt>Plot data uploaded</dt><dd id="lend-bytes"></dd>
       </dl>
     </div>
     <button id="lend">Start lending</button>
     <button id="leave" hidden>Stop lending</button>
     <p id="lend-status" role="status"></p>
   </section>
-  <aside id="pool" hidden>
-    <h2 id="pool-title">Use the Android app</h2>
-    <p id="pairing"></p>
-    <a id="pair">Open the Android app</a>
-    <details id="install" hidden>
-      <summary>Need the app?</summary>
-      <p>Only install a test build you trust. Check the SHA-256 on your computer first.</p>
-      <a href="xchplot2-android.apk" download>Download Android test app</a>
-    </details>
-    <p><small id="broker"></small></p>
-  </aside>
   <footer><span id="file-note">No installation or keys needed here. Practice files are discarded.</span> <a href="licenses.txt">Licenses</a></footer>
 </main>
 </body>

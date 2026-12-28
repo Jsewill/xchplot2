@@ -16,5 +16,5 @@ struct BrowserCallbacks {
     void (*error)(void*, char const*);
 };
 using BrowserWorker = void(BrowserCallbacks const&, char const* directory, char const* broker,
-    char const* expected_pool, bool full_size);
+    char const* expected_pool, char const* local_address, bool full_size);
 BrowserWorker run_browser_worker;

@@ -55,9 +55,11 @@ code { overflow-wrap: anywhere; }
 summary { cursor: pointer; }
 #choice { color: var(--paper); font-size: 1rem; }
 #options[open] #sizes { margin-top: .85rem; }
-#pair { display: inline-block; font-weight: 700; padding: .6rem 0; }
-#install { margin: .5rem 0 .75rem; }
-#install summary { color: var(--paper); font-size: .95rem; }
+#pair { display: block; font-weight: 700; padding: .8rem; margin-top: .7rem; text-align: center;
+    border: 1px solid var(--mint); border-radius: .65rem; text-decoration: none; }
+#pool summary { color: var(--paper); font-size: .95rem; padding: .7rem 0; }
+#pool details a { display: inline-block; padding: .65rem 0; font-weight: 700; }
+#after-install { margin-bottom: .9rem; }
 footer, section + aside, aside + section, section + section { margin-top: 1rem; }
 aside p { margin-bottom: .35rem; }
 #lend-address, #lend-state { color: var(--mint); }

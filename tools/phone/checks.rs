@@ -239,7 +239,7 @@ impl Practice {
         let timing = elapsed.map_or(String::new(), |ms| {
             format!(" in {:.3} s", f64::from(ms) / 1000.)
         });
-        println!("[phone] k{k} matched. {proofs} full proofs verified. Phone reported generation{timing}.");
+        eprintln!("[phone] k{k} matched. {proofs} full proofs verified. Phone reported generation{timing}.");
         Ok(json!({"k":k,"bytes":data.len(),"digest":digest,"proofs":proofs,"ms":elapsed}))
     }
 }

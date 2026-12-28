@@ -1,14 +1,23 @@
 <script lang="ts">
   import { app } from './model.svelte';
-  import { scan, cancelScan, selectPath } from './bridge';
+  import { scan, cancelScan, selectPath, qr } from './bridge';
   import { onDestroy } from 'svelte';
   import { age, count, titleCase, stamp } from './format';
   import Icon from './Icon.svelte';
+  import ConnectionHelp from './ConnectionHelp.svelte';
+  import PrivateRoute from './PrivateRoute.svelte';
 
   let role = $state('viewer');
   let name = $state('');
   let title = $state(app.prepared ? 'New fill' : app.farmName === 'This computer' ? 'My farm' : app.farmName);
   let address = $state(app.snapshot.access.suggested || '127.0.0.1:18462');
+  let showDownload = $state(false);
+  const version = app.features.version;
+  const apk = `https://github.com/Jsewill/xchplot2/releases/download/v${version}/xchplot2-${version}-android-arm64.apk`;
+  function chooseAddress(ip: string) {
+    const port = address.match(/:(\d+)$/)?.[1] || '18462';
+    address = (ip || access.suggested?.split(':')[0] || '127.0.0.1') + ':' + port;
+  }
   let web = $state(false);
   let certificate = $state('');
   let key = $state('');
@@ -204,6 +213,7 @@
         <Icon name="key" />New five-minute invitation
       </button>
     {/if}
+    <ConnectionHelp listener={access.origin.replace('https://', '')} />
     {#each (access.devices || []).filter((d: { approved: boolean }) => !d.approved) as device}
       <div class="row">
         <span class="tile gold"><Icon name="phone" /></span>
@@ -241,6 +251,33 @@
           </p>
         </div>
       </div>
+      {#if /^\d+\.\d+\.\d+$/.test(version)}
+        <details ontoggle={(e) => (showDownload = e.currentTarget.open)}>
+          <summary>Need the Android app?</summary>
+          {#if showDownload}
+            <div class="grid">
+              {#await qr(apk) then code}
+                <img class="qr" alt="Download the Android farm app from GitHub" src={code} />
+              {:catch}
+                <p>Open the xchplot2 release on GitHub and choose the Android app.</p>
+              {/await}
+              <div class="stack">
+                <strong>xchplot2 {version} · Android · Arm64</strong>
+                <p>
+                  Scan with your phone’s camera to get the farm app from GitHub. This code grants no access.
+                </p>
+                <p>
+                  After installing, choose <b>Connect to a farm</b>. Create the invitation below, then scan it
+                  in the app.
+                </p>
+                <small>
+                  To lend processing power instead, choose Workers → Add worker → Connect a phone.
+                </small>
+              </div>
+            </div>
+          {/if}
+        </details>
+      {/if}
       <div class="tight">
         <label for="farm-title">Farm name on the other device</label><input
           id="farm-title"
@@ -249,11 +286,12 @@
           required
         />
       </div>
+      <PrivateRoute selected={address.split(':')[0]} choose={chooseAddress} />
       <div class="tight">
-        <label for="local-address">Private address and port on this computer</label>
+        <label for="local-address">This computer’s private address and port</label>
         <input id="local-address" bind:value={address} required />
         <small>
-          Use your trusted local network. Closing this window keeps sharing active.
+          Use the same trusted LAN or private VPN on both devices. Closing the window keeps sharing active.
           {#if address.startsWith('127.') || address.startsWith('[::1]')}<strong>
               This address only works on this computer.
             </strong>{/if}

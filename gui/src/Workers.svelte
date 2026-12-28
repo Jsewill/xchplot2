@@ -271,8 +271,8 @@
         {:else}<button disabled={unavailable} onclick={() => app.form('phone')}>Connect a phone</button>{/if}
       </div>
       <p>
-        Use the same trusted Wi-Fi. Enter the pool’s private IPv4 address and port to lend, or leave them
-        blank to practice. Phones always need approval to lend.
+        Scan a code on the same trusted network or private VPN. Try a practice plot, test lending, or help a
+        running pool. Lending always needs approval.
       </p>
     </section>
     <details class="panel">

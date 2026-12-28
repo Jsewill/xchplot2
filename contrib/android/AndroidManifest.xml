@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.xchplot2.switchboard" android:versionCode="4" android:versionName="0.4-test">
+    package="org.xchplot2.switchboard" android:versionCode="19000" android:versionName="0.19.0">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application android:allowBackup="false" android:extractNativeLibs="false"
-        android:label="xchplot2" android:icon="@drawable/icon" android:theme="@style/AppTheme"
+        android:label="xchplot2 Worker" android:icon="@drawable/icon" android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true"
             android:launchMode="singleTask" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize">

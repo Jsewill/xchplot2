@@ -33,6 +33,16 @@ inline std::string numeric_address(sockaddr_storage const& value, unsigned index
     return output;
 }
 
+inline bool private_route_address(std::string const& host)
+{
+    if (host.find('\0') != host.npos || host.find('%') != host.npos) return false;
+    std::array<unsigned char, 16> ip{};
+    if (::inet_pton(AF_INET, host.c_str(), ip.data()) == 1)
+        return ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] < 32) ||
+            (ip[0] == 192 && ip[1] == 168) || (ip[0] == 100 && ip[1] >= 64 && ip[1] < 128);
+    return ::inet_pton(AF_INET6, host.c_str(), ip.data()) == 1 && (ip[0] & 0xfe) == 0xfc;
+}
+
 // A command copied to another machine cannot use this host's loopback,
 // wildcard listener or interface scope. A reported route still requires
 // the worker's normal connection and authentication.

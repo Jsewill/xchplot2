@@ -5,7 +5,7 @@ mod http;
 mod lending;
 mod pool;
 
-use crate::desktop::{Available, BrowserWorker, Cancelled, MIB};
+use crate::desktop::{Available, BrowserWorker, Cancelled, DesktopHost, MIB};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, UdpSocket};
@@ -22,16 +22,18 @@ const USAGE: &str = "phone [--address IP] [--port PORT] [--broker IP:PORT] [--ap
 Scan the QR code on a trusted network. Make a practice plot, lend a
 browser CPU or pair the Android app. Plotting keys stay on the computer.
 
-  --address IP      private IPv4 address of this computer (automatic)
+  --address IP      this computer's private IPv4 address (automatic on LAN)
   --port PORT       page port (default 18447, or another available port)
   --broker IP:PORT  lend to an existing pool instead of testing
   --apk FILE        offer your Android test APK to phones with the link
   --json            print one private session record instead of a QR code
 
 Linux and Windows host the browser worker and temporary test pool.
-On macOS use --broker to pair the Android app. Full-size k28 work can
-use over 3 GiB in the browser. Use a trusted device and unmetered Wi-Fi.
-The temporary link uses local HTTP. Keep it private. Close with Ctrl+C.";
+On macOS use --broker to pair the Android app. For an authorized private
+VPN on 100.64.0.0/10, select its local IP with --address. Never forward
+the HTTP port to the internet. Keep the link private. Ctrl+C ends it.
+Use unmetered Wi-Fi. Allow over 1 GB per k28 member and up to 3.5 GiB
+of WebAssembly memory plus the browser.";
 
 #[derive(Default)]
 struct Options {
@@ -42,8 +44,14 @@ struct Options {
     json: bool,
 }
 
-fn private(ip: Ipv4Addr) -> bool {
-    ip.is_private() || ip == LOCAL
+// RFC 6598 space is also used by carriers. A shared address is never a
+// default, and does not establish that a trusted tunnel is in use.
+fn shared(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64..=127, _, _])
+}
+
+fn explicit(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip == LOCAL || shared(ip)
 }
 
 impl Options {
@@ -65,7 +73,7 @@ impl Options {
             };
             match flag {
                 "--address" if opts.address.is_none() => {
-                    let ip = value()?.parse().ok().filter(|ip| private(*ip))
+                    let ip = value()?.parse().ok().filter(|ip| explicit(*ip))
                         .ok_or("Choose this computer's private IPv4 address, for example --address 192.168.1.20.")?;
                     opts.address = Some(ip);
                 }
@@ -80,7 +88,7 @@ impl Options {
                 }
                 "--broker" if opts.broker.is_none() => {
                     let broker = value()?.parse::<SocketAddrV4>().ok()
-                        .filter(|b| private(*b.ip()) && b.port() != 0)
+                        .filter(|b| explicit(*b.ip()) && b.port() != 0)
                         .ok_or("Use the pool's private IPv4 address and port, for example --broker 192.168.1.20:18444.")?;
                     opts.broker = Some(broker);
                 }
@@ -92,7 +100,28 @@ impl Options {
                 }
             }
         }
+        if opts.broker.is_some_and(|b| shared(*b.ip())) && !opts.address.is_some_and(shared) {
+            return Err("For a pool on 100.64.0.0/10, use --address with this computer's IP on the same trusted private VPN.".into());
+        }
         Ok(opts)
+    }
+
+    fn page_address(&self) -> Result<Ipv4Addr> {
+        if let Some(ip) = self.address {
+            if shared(ip) {
+                if route_to(SocketAddrV4::new(ip, 9)) != Some(ip) {
+                    return Err("Choose a local --address on your active private VPN. Do not use a provider's shared address.".into());
+                }
+                if let Some(broker) = self.broker {
+                    worker_source(ip, broker)?;
+                }
+            }
+            return Ok(ip);
+        }
+        let probe = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9);
+        route_to(probe).filter(Ipv4Addr::is_private).ok_or_else(|| {
+            "Connect to a private LAN or select this computer's private IP with --address. For this computer alone, use --address 127.0.0.1.".into()
+        })
     }
 }
 
@@ -131,19 +160,34 @@ impl AppFile {
     }
 }
 
-fn route() -> Result<Ipv4Addr> {
-    // A UDP route lookup sends no packets. Never bind to a wildcard or public IP.
-    let address = || -> io::Result<_> {
-        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
-        Ok(socket.local_addr()?.ip())
-    };
-    if let Ok(std::net::IpAddr::V4(ip)) = address() {
-        if ip.is_private() {
-            return Ok(ip);
-        }
+// An unbound source lets the OS choose the actual route. No packet is sent.
+fn route_to(destination: SocketAddrV4) -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(destination).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) => Some(ip),
+        _ => None,
     }
-    Err("Connect to a private LAN or choose your address with --address 192.168.1.20. For this computer alone, use --address 127.0.0.1.".into())
+}
+
+fn worker_route(page: Ipv4Addr, broker: Ipv4Addr, source: Ipv4Addr) -> bool {
+    if !explicit(page) || !explicit(broker) {
+        return false;
+    }
+    if broker == LOCAL {
+        // A browser can use a broker on the computer without exposing it.
+        source == LOCAL
+    } else if shared(page) || shared(broker) || shared(source) {
+        shared(page) && page == source
+    } else {
+        source.is_private()
+    }
+}
+
+fn worker_source(page: Ipv4Addr, broker: SocketAddrV4) -> Result<Ipv4Addr> {
+    route_to(broker)
+        .filter(|source| worker_route(page, *broker.ip(), *source))
+        .ok_or_else(|| "Check the private route to --broker. On a shared VPN, the route must use the IP selected with --address.".into())
 }
 
 fn nonce(bytes: usize) -> Result<String> {
@@ -230,45 +274,72 @@ fn help_requested(args: &[&str]) -> bool {
     false
 }
 
+fn firewall_preview(program: &str, listener: &str, broker: Option<&str>) -> String {
+    let firewall = if cfg!(windows) { "windows" } else { "ufw" };
+    let extra = broker
+        .map(|ip| format!(" --listen {ip}"))
+        .unwrap_or_default();
+    format!("{program} compute firewall --listen {listener}{extra} --from DEVICE_IP --firewall {firewall}")
+}
+
 pub(crate) fn run(
     program: &str,
     command: &str,
     args: &[&str],
     groups: bool,
-    cancelled: Cancelled,
-    available: Available,
-    browser_worker: Option<BrowserWorker>,
+    host: DesktopHost,
+    version: &str,
 ) -> Result<()> {
     if command == "practice" {
-        return checks::offline(program, args, cancelled, available);
+        return checks::offline(program, args, host.cancelled, host.available);
     }
     if help_requested(args) {
         println!("Usage: {program} {USAGE}");
+        if groups {
+            println!("\nBlocked on the LAN? Preview firewall rules with the phone's private IP.");
+            println!(
+                "Use the printed page address and add the test broker only for the Android app."
+            );
+            println!(
+                "  {}",
+                firewall_preview(program, "192.168.1.20:18447", Some("192.168.1.20:18449"))
+            );
+        }
         return Ok(());
     }
     let opts = Options::parse(program, args)?;
-    let ip = opts.address.map_or_else(route, Ok)?;
+    let ip = opts.page_address()?;
     let apk = opts.apk.map(AppFile::read).transpose()?;
     let (lan, local, port) = bind(ip, opts.port)?;
     let prefix = format!("/{}/", nonce(16)?);
-    let host = format!("{ip}:{port}");
+    let page_host = format!("{ip}:{port}");
     let local_host = format!("{LOCAL}:{port}");
-    let url = format!("http://{}{prefix}", http::authority(&host));
+    let url = format!("http://{}{prefix}", http::authority(&page_host));
     let (svg, code) = qr(&url)?;
     eprintln!("[phone] Preparing practice files on this computer…");
-    let engine = checks::Engine::new(cancelled, available, "phone")?;
+    let engine = checks::Engine::new(host.cancelled, host.available, "phone")?;
     let lab = checks::Practice::prepare(&engine, opts.broker.is_some())?;
-    let pool = pool::Pool::start(&engine, ip, opts.broker, groups, browser_worker);
+    let pool = pool::Pool::start(
+        &engine,
+        ip,
+        opts.broker,
+        groups,
+        host.browser_worker,
+        version,
+    );
+    let local_broker = pool.local_broker();
     if opts.json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "phone": true, "url": url, "port": port, "local": ip == LOCAL,
-                "lending": opts.broker.is_some() && pool.can_lend(), "apk": apk.is_some(),
-                "android": opts.broker.is_some() && pool.forwarding.is_none(),
-                "note": pool.forwarding,
-            })
-        );
+        let mut session = serde_json::json!({
+            "phone": true, "url": url, "port": port, "local": ip == LOCAL, "shared": shared(ip),
+            "listener": page_host,
+            "lending": opts.broker.is_some() && pool.can_lend(), "apk": apk.is_some(),
+            "android": opts.broker.is_some() && pool.forwarding.is_none(),
+            "note": pool.forwarding,
+        });
+        if let Some(address) = local_broker {
+            session["local_broker"] = serde_json::json!(address);
+        }
+        println!("{session}");
     } else {
         if ip != LOCAL && io::stdout().is_terminal() {
             let color = std::env::var_os("NO_COLOR").is_none()
@@ -290,18 +361,27 @@ pub(crate) fn run(
         if ip == LOCAL {
             println!("Local test only. Omit --address to open the page over Wi-Fi.");
         } else {
-            if opts.broker.is_some() && pool.can_lend() {
-                println!("Use the same trusted Wi-Fi. Tap Start lending, then match the request on the pool owner’s computer.");
-            } else if opts.broker.is_some() && pool.forwarding.is_none() {
-                println!("Use the same trusted Wi-Fi. Tap Open the Android app to pair.");
-            } else if lab.size(18).is_some() {
-                println!(
-                "Use the same trusted Wi-Fi. Tap Make a practice plot and keep the tab visible."
-            );
+            if shared(ip) {
+                println!("Use only your trusted private VPN. Never expose this HTTP link to the internet.");
             }
-            println!(
-            "If the page won't load, check LAN access to TCP {port} and the selected IP address."
-        );
+            if opts.broker.is_some() && pool.can_lend() {
+                println!("Tap Start lending, then match the request on the pool owner’s computer.");
+            } else if opts.broker.is_some() && pool.forwarding.is_none() {
+                println!("Tap Open the Android app to pair.");
+            } else if lab.size(18).is_some() {
+                println!("Tap Make a practice plot and keep the tab visible.");
+            }
+            if groups {
+                println!(
+                    "If blocked, preview rules by replacing DEVICE_IP with the phone's private IP."
+                );
+                if local_broker.is_some() {
+                    println!("Keep the second --listen only for the Android app.");
+                }
+                println!("  {}", firewall_preview(program, &page_host, local_broker));
+            } else {
+                println!("Use a trusted private network. Check access to TCP {port} on {ip}.");
+            }
         }
         println!("Keep the link private. Ctrl+C ends this session.");
     }
@@ -313,6 +393,23 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firewall_preview_uses_the_exact_page_and_optional_test_pool_ports() {
+        let listener = "10.2.3.4:80";
+        let preview = firewall_preview("xchplot2", listener, None);
+        let firewall = if cfg!(windows) { "windows" } else { "ufw" };
+        assert_eq!(
+            preview,
+            format!("xchplot2 compute firewall --listen {listener} --from DEVICE_IP --firewall {firewall}")
+        );
+        let both = firewall_preview("xchplot2", listener, Some("10.2.3.4:39214"));
+        assert_eq!(
+            both,
+            preview.replace("--from", "--listen 10.2.3.4:39214 --from")
+        );
+    }
+
     #[test]
     fn explicit_routes_are_private_and_unambiguous() {
         let parse = |args: &[&str]| Options::parse("xchplot2", args);
@@ -321,6 +418,8 @@ mod tests {
             "0.0.0.0",
             "10.0.0.1:3",
             "::",
+            "100.63.255.255",
+            "100.128.0.0",
             "203.0.113.1",
             "127.0.0.2",
             "192.168.3.900",
@@ -346,5 +445,34 @@ mod tests {
         assert!(parse(&["--apk"]).is_err());
         assert!(parse(&["--key", "abc"]).is_err());
         assert!(parse(&["--address", "127.0.0.1"]).is_ok());
+    }
+
+    #[test]
+    fn shared_addresses_require_a_selected_local_route() {
+        let parse = |args: &[&str]| Options::parse("xchplot2", args);
+        let endpoint = "100.127.255.255:18444";
+        assert!(parse(&["--broker", endpoint]).is_err());
+        for page in ["127.0.0.1", "192.168.1.20"] {
+            assert!(parse(&["--address", page, "--broker", endpoint]).is_err());
+        }
+        for broker in ["100.63.255.255:18444", "100.128.0.0:18444", "203.0.113.1:1"] {
+            assert!(parse(&["--address", "100.64.0.0", "--broker", broker]).is_err());
+        }
+        let opts = parse(&["--broker", endpoint, "--address", "100.64.0.0"]).unwrap();
+        let page = opts.address.unwrap();
+        let broker = *opts.broker.unwrap().ip();
+        let lan = Ipv4Addr::new(10, 1, 2, 3);
+        let public = Ipv4Addr::new(203, 0, 113, 1);
+        assert!(worker_route(page, broker, page));
+        assert!(worker_route(page, lan, page));
+        assert!(worker_route(page, LOCAL, LOCAL));
+        assert!(worker_route(lan, lan, lan));
+        assert!(!worker_route(page, broker, broker));
+        assert!(!worker_route(page, broker, lan));
+        assert!(!worker_route(page, lan, lan));
+        assert!(!worker_route(lan, lan, page));
+        assert!(!worker_route(lan, broker, page));
+        assert!(!worker_route(page, public, page));
+        assert!(!worker_route(lan, lan, public));
     }
 }

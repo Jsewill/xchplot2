@@ -7,6 +7,7 @@ use crate::desktop::{BrowserCallbacks, BrowserWorker};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -43,6 +44,7 @@ struct State {
     serial: u64,
     task: Option<Assignment>,
     sent: u64,
+    uploaded_bytes: u64,
     failed: u64,
     transferring: bool,
 }
@@ -79,6 +81,7 @@ impl Session {
                 serial: 0,
                 task: None,
                 sent: 0,
+                uploaded_bytes: 0,
                 failed: 0,
                 transferring: false,
             }),
@@ -133,7 +136,7 @@ impl Session {
             "active":active, "full":self.full_size, "connected":active && s.connected, "sent":s.sent,
             "pool":s.pool.get(..12), "request":s.request, "error":s.error,
             "failed":s.failed, "sending":s.transferring, "needs_code":!s.code.is_empty(),
-            "waiting":s.waiting
+            "waiting":s.waiting, "uploaded_bytes":s.uploaded_bytes
         });
         if operator && active {
             info["code"] = json!(s.code);
@@ -179,8 +182,10 @@ impl Session {
             if task.packet.is_none() {
                 task.next = task.next.checked_add(1).ok_or(STALE)?;
                 task.previous = digest;
-                task.bytes += data.len() as u64;
+                let bytes = data.len() as u64;
+                task.bytes += bytes;
                 task.packet = Some(data);
+                s.uploaded_bytes += bytes;
                 s.seen = Instant::now();
                 self.ready.notify_all();
                 return Ok(());
@@ -197,9 +202,16 @@ impl Session {
         }
     }
 
-    fn run(&self, worker: BrowserWorker, directory: &CStr, broker: &CStr, expected: &CStr) {
+    fn run(
+        &self,
+        worker: BrowserWorker,
+        directory: &CStr,
+        broker: &CStr,
+        expected: &CStr,
+        source: &CStr,
+    ) {
         // WorkerService joins its service threads before returning. The
-        // caller holds this Session and all three strings for the entire call.
+        // caller holds this Session and the strings for the entire call.
         let bridge = BrowserCallbacks {
             context: std::ptr::from_ref(self).cast_mut().cast(),
             active,
@@ -216,6 +228,7 @@ impl Session {
                 directory.as_ptr(),
                 broker.as_ptr(),
                 expected.as_ptr(),
+                source.as_ptr(),
                 self.full_size,
             )
         };
@@ -357,6 +370,7 @@ impl Lending {
         engine: &Engine,
         broker: &str,
         expected: &str,
+        source: Ipv4Addr,
         full_size: bool,
     ) -> Result<String> {
         let worker = self
@@ -382,12 +396,13 @@ impl Lending {
         .map_err(|e| e.to_string())?;
         let broker = CString::new(broker).map_err(|e| e.to_string())?;
         let expected = CString::new(expected).map_err(|e| e.to_string())?;
+        let source = CString::new(source.to_string()).map_err(|e| e.to_string())?;
         let session = Arc::new(Session::new(full_size)?);
         let token = session.token.clone();
         let task = Arc::clone(&session);
         let thread = thread::Builder::new()
             .spawn(move || {
-                task.run(worker, &directory, &broker, &expected);
+                task.run(worker, &directory, &broker, &expected, &source);
                 drop(work);
             })
             .map_err(|e| format!("Cannot start the browser worker. {e}"))?;
@@ -521,6 +536,8 @@ mod tests {
         s.upload(1, 0, packet.clone()).unwrap();
         assert!(s.lock().task.as_ref().unwrap().packet.is_none());
         assert_eq!(s.status(true)["task"]["bytes"], 12);
+        assert_eq!(s.status(true)["uploaded_bytes"], 12);
+        assert_eq!(s.status(false)["uploaded_bytes"], 12);
         unsafe {
             finish(ctx, true);
         }
@@ -534,6 +551,7 @@ mod tests {
         assert!(s.upload(1, 1, packet.clone()).is_err());
         s.upload(2, 0, packet).unwrap();
         s.stop(None);
+        assert_eq!(s.status(true)["uploaded_bytes"], 24);
         assert_eq!(
             unsafe { read(ctx, copy.as_mut_ptr(), copy.len()) },
             usize::MAX

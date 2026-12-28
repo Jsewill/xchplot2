@@ -145,6 +145,12 @@ def prepare(owner, folder, cert, key):
     owner.click("Prepare for one start")
     owner.click("Connect operator")
     owner.expect("Also allow web browsers")
+    owner.disclose("Need the Android app?")
+    owner.wait(lambda: owner.js("""
+        const code = document.querySelector('dialog img[alt="Download the Android farm app from GitHub"]');
+        return code && code.complete && code.naturalWidth > 0;
+    """))
+    assert not owner.js("return !!document.querySelector('dialog textarea[readonly]')")
     owner.js("document.querySelector('dialog .check input').click()")
     owner.expect("TLS key file")
     owner.js("""
@@ -156,6 +162,8 @@ def prepare(owner, folder, cert, key):
     """, {"local-address": "127.0.0.1:0", "cert": str(cert), "key": str(key)})
     owner.click("Create invitation")
     owner.expect("Copy invitation")
+    owner.disclose("Can’t connect?")
+    owner.expect("Only this computer can reach that address.")
     return owner.js("return document.querySelector('dialog textarea[readonly]').value")
 
 

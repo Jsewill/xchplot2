@@ -81,7 +81,7 @@ async fn client() -> xchplot2_gui::Result<()> {
             }
             Request::Share {
                 config: serde_json::from_value(config).map_err(|_| {
-                    "Choose a farm name and LAN address such as 192.168.1.20:18462."
+                    "Choose a farm name and a LAN or private VPN address, such as 192.168.1.20:18462."
                 })?,
             }
         }

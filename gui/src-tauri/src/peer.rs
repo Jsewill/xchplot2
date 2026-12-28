@@ -55,13 +55,24 @@ impl Peer {
         let host = match address.host() {
             Some(url::Host::Ipv4(ip)) => ip.into(),
             Some(url::Host::Ipv6(ip)) => ip.into(),
-            _ => return Err("Choose a private farm address.".into()),
+            _ => return Err("Choose the farm’s private LAN or VPN address.".into()),
         };
         if !crate::private_address(host) || address.scheme() != "https" {
             return Err("Choose a private HTTPS address.".into());
         }
         let socket =
             std::net::SocketAddr::new(host, address.port_or_known_default().unwrap_or(443));
+        // A carrier can also use 100.64.0.0/10. Don't try a shared-address
+        // invitation over an ordinary LAN when the private route is missing.
+        let source = match host {
+            std::net::IpAddr::V4(ip) if crate::shared_address(host) => Some(
+                crate::route_source(ip)
+                    .map(std::net::IpAddr::V4)
+                    .filter(|source| crate::shared_address(*source))
+                    .ok_or("Connect this device to the farm’s private VPN and try again. For Wi-Fi only, ask the owner for a LAN invitation.")?,
+            ),
+            _ => None,
+        };
         address
             .set_host(Some(crate::APP_SERVER_NAME))
             .map_err(|_| "Check the farm address.")?;
@@ -72,21 +83,11 @@ impl Peer {
         roots
             .add(der.into())
             .map_err(|_| "The invitation is incomplete. Ask for a new link.")?;
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let client = reqwest::Client::builder()
+        let client = crate::private_client(roots)?
             .resolve(crate::APP_SERVER_NAME, socket)
+            .local_address(source)
             .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(24))
-            .use_preconfigured_tls(tls)
             .build()
             .map_err(|_| "Could not open a private connection.")?;
         Ok(self.connection.get_or_init(|| (client, address)))
@@ -96,8 +97,11 @@ impl Peer {
         let endpoint = address
             .join(&format!("/api/{path}"))
             .map_err(|_| "Check the farm address.")?;
-        let mut reply=client.post(endpoint)
-            .bearer_auth(&self.secret).json(request).send().await.map_err(|_|"Cannot reach the paired controller. Check the LAN or VPN and ask the owner whether access is still on.")?;
+        let mut reply = client.post(endpoint)
+            .bearer_auth(&self.secret).json(request).send().await.map_err(|_| {
+                let port = address.port_or_known_default().unwrap_or(443);
+                format!("Cannot connect to {}. Check that sharing is still on and both devices use the same LAN or private VPN. On the farm computer, check access from this device to TCP {port}.", self.origin)
+            })?;
         if path == "action" && reply.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Ok(json!({"ended":true}));
         }
@@ -278,6 +282,7 @@ fn invitation(text: &str) -> Result<(String, String, String)> {
     let url = Url::parse(text).map_err(|_| err)?;
     if url.scheme() != "https"
         || url.path() != "/"
+        || url.port() == Some(0)
         || url.query().is_some()
         || url.password().is_some()
         || !url.username().is_empty()
@@ -316,6 +321,10 @@ mod tests {
     fn ignore_wrong_origins_and_worker_links() {
         for prefix in [
             "http://127.0.0.1/",
+            "https://127.0.0.1:0/",
+            "https://100.63.255.255/",
+            "https://100.128.0.1/",
+            "https://[2001:db8::5]/",
             "https://example.invalid/",
             "https://127.0.0.1/private",
             "https://user@127.0.0.1/",

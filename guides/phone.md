@@ -1,25 +1,29 @@
 # Connect a phone
 
 To **watch or manage a farm**, use a private [farm invitation](app.md#connect-a-second-machine)
-in the development app. The phone link below is for practice and
+in the xchplot2 app. The phone link below is for practice and
 contributing compute. It grants no farm controls.
 
 To try one small plot without a computer, [open the browser demo](https://jsewill.github.io/xchplot2/#try).
 To help a job that's already plotting, [connect to its pool](#help-a-running-fill).
 
-Use the same trusted Wi-Fi on both devices. The [0.18.0 release](../INSTALL.md#binary-archives)
-supports practice in a browser and lending with the Android app.
-**Browser lending is experimental and requires a newer [source build](../INSTALL.md#build-from-source)
-on Linux or Windows.** With native CUDA installed through Cargo or CMake,
-replace `xchplot2` with `xchplot2-cuda`.
+Use the same trusted Wi-Fi or a [private VPN](#use-a-private-vpn) on both
+devices. Hosting a test pool or lending through a browser requires
+Linux or Windows. Browser lending is experimental.
 
-For a test without keys or farm drives, run this on the computer and leave it running.
+For a test without keys or farm drives, open **Workers → Add worker →
+Connect a phone**. Leave the existing pool blank and choose **Show QR code**.
+Review the network, choose **Start phone session**, then scan the code.
+Match requests and run the checks in that window.
+
+If you prefer the terminal, run this instead and leave it running. For
+native CUDA installed through Cargo or CMake, use `xchplot2-cuda`.
 
 ```bash
 xchplot2 phone
 ```
 
-On Linux with a [source-built container](../INSTALL.md#container), use
+On Linux with a [local container build](../INSTALL.md#container), use
 `podman run --rm -it --network host xchplot2:cpu phone` so the QR code
 points to the computer's LAN address.
 
@@ -28,6 +32,38 @@ use local HTTP.
 
 - **Open on your phone** — Scan the QR code with your phone's camera or open this link on the phone.
 - **On this computer** — Open this link in the computer's browser to see the QR code, follow the check or approve a worker for the temporary pool.
+
+## Use a private VPN
+
+For a phone on another network, connect both devices to a trusted,
+encrypted private VPN. Choose **Private VPN** in the app or set `--address` to the
+**computer's** VPN IPv4 address. For example, to start a test session on
+a computer assigned `100.80.0.20`, run
+
+```bash
+xchplot2 phone --address 100.80.0.20
+```
+
+To [help a running fill](#help-a-running-fill), add the broker address and
+port shown by that job. For example, if its broker runs on another member
+of your private network, use
+
+```bash
+xchplot2 phone --address 100.80.0.20 --broker 100.80.0.21:18444
+```
+
+The shared range `100.64.0.0/10` requires an explicit local address.
+The computer must reach a broker in that range through the selected VPN
+address. Mobile carriers also use these addresses. Only use an address
+assigned by your private VPN. Keep the HTTP page inside the tunnel, allow
+the printed TCP port only to trusted devices and never forward it to the
+internet. The control page stays on the computer.
+
+On iPhone or Android, open the phone link in the browser. The computer
+connects to the broker. If you use the Android worker app, turn on
+**Use private VPN** before pairing. The app connects to the broker directly.
+Use unmetered Wi-Fi even with a VPN. Your mobile plan can still charge for
+traffic through the tunnel.
 
 ## Try it on iPhone or Android
 
@@ -60,7 +96,7 @@ visible. Stop if the phone gets hot. No app or wallet is required.
 
 To try a farming-size member, select **Allow full-size k28 plots** before
 starting the worker. Run the small check in that session, then choose
-**Try k28**. Allow roughly 1 GB of traffic and up to 3.5 GiB of WebAssembly
+**Try k28**. Allow over 1 GB of traffic and up to 3.5 GiB of WebAssembly
 memory, plus the browser itself. The computer needs 6.5 GiB of available
 RAM and 1.5 GiB of temporary space for this check. The transfer can take
 tens of minutes to start while the browser generates the member. The test
@@ -68,14 +104,35 @@ pool allows an hour for generation and delivery, then checks the file and
 discards it. If the phone closes the tab, try a smaller check or use the
 native plotter on a computer.
 
+**Plot data uploaded** counts data accepted from the browser since you
+started lending, including partial members. Retries, network overhead and
+the computer's transfer to the pool can add to actual usage.
+
 ## Lend CPU time from Android
 
-To use the [experimental Android app](../contrib/android/README.md) instead,
-host the test pool on Linux or Windows. Tap **Open the Android app**, then
-**Pair phone**. Match the pool and request IDs before selecting **Approve**
-on the computer. Leave **512 MiB** selected, plug in and tap **Start lending**.
-Select **Run k18 check** on the computer. Keep the app open until you see
-**k18 plot verified**. Each app session lasts up to 15 minutes.
+To use the [experimental Android worker](../contrib/android/README.md),
+host the test pool on Linux or Windows.
+
+1. If you need the app, open **Need the app?** on the phone page. For
+   64-bit Arm phones with Android 11 or later, **Download xchplot2 Worker**
+   points to the computer's matching GitHub release. If your build has no
+   published APK, [build the worker](../contrib/android/README.md#build-the-apk)
+   or use the browser. Check the release checksum before installing.
+2. After installing, return to the phone page and tap **Open the Android
+   app**. Check the broker address, then tap **Pair phone**. Match the pool
+   and request IDs before selecting **Approve** on the computer.
+3. Leave **512 MiB** selected, plug in and tap **Start lending**. Select
+   **Run k18 check** on the computer. Keep the app open until the computer
+   shows **k18 plot verified**. Each app session lasts up to 15 minutes.
+
+**Phone ready** means the worker is waiting for work. A test pool only
+starts plotting when you choose a check. The computer shows the current
+step, elapsed time and members received. A fast check can finish before
+you see the first update. The result stays visible after you stop lending.
+
+If you built your own APK, `xchplot2 phone --apk FILE` offers that file
+from the computer instead. Compare the SHA-256 on the computer's control
+page before installing. Only install a test build you trust.
 
 The test pool checks one worker at a time. Stop lending on the first device
 and wait for it to disconnect before changing workers.
@@ -102,8 +159,9 @@ is for [testnet11](../README.md), so keep your mainnet plots.
    - **Browser** — Select **Allow full-size k28 plots** and tap **Start lending**.
      Keep this tab visible. Your computer handles the pool connection.
      The browser receives a plot ID, size and strength. Keys stay on the computer.
-   - **Android app** — Tap **Open the Android app**, then **Pair phone**.
-     This also works with a phone page hosted on Apple Silicon.
+   - **Android app** — [Install the worker](#lend-cpu-time-from-android)
+     if needed. Tap **Open the Android app**, then **Pair phone**. This
+     also works with a phone page hosted on Apple Silicon.
 
 5. On the broker computer, press **a** in the dashboard. Select the
    matching request, check the pool ID and press **Enter**. Compare the
@@ -142,12 +200,12 @@ The temporary link and test pool close. An existing pool selected with
 - Check Wi-Fi, guest network isolation and VPN settings. If the wrong
   address appears, specify the computer's LAN address with
   `xchplot2 phone --address 192.168.1.20`.
-- Allow the phone to reach the printed TCP port on the private LAN.
+- Allow the phone to reach the printed TCP port on the private LAN or VPN.
   The page uses 18447 if available. To choose a port, add `--port PORT`.
   Keep the computer's control page on loopback.
 - If Android pairing fails, check the broker address. `--address` selects
   the phone page. `--broker` selects the pool. For the app, use the
-  broker's LAN address. On the phone, `127.0.0.1` requires
+  broker's reachable LAN or private VPN address. On the phone, `127.0.0.1` requires
   [port forwarding](../contrib/android/README.md#build-the-apk).
   A browser uses the computer's connection to the broker.
 - If the current address, port or pool ID differs from a saved Android

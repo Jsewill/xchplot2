@@ -1,6 +1,6 @@
 # Monitor a live job
 
-In the [development app](app.md#follow-a-job), choose **Open job** and
+In the [desktop app](app.md#follow-a-job), choose **Open job** and
 pick a saved destination. For the terminal dashboard, use the keys below.
 
 Press **Enter** on an empty line during an interactive fill to open the
@@ -374,6 +374,10 @@ a later plot fails. Exit status is 0 for completion, 1 for argument errors,
 `-q` and `-v` are mutually exclusive.
 
 ## Check a fill from a phone
+
+For a graphical view, [connect the xchplot2 app](app.md#connect-a-phone-or-tablet)
+or use a trusted browser invitation. A compute worker cannot monitor or
+control a farm through worker pairing alone.
 
 If you already use SSH to reach the plotting machine, open an SSH session
 from your Android phone or iPhone. Sign in as the account running the job.

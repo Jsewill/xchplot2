@@ -4,6 +4,10 @@ on:
   pull_request:
     paths:
       - .github/workflows/mobile.yml
+      - LICENSE
+      - NOTICE
+      - ci/release/check-android-apk.sh
+      - ci/release/licenses.hbs
       - ci/release/rust-toolchain
       - gui/**
       - '!gui/src-tauri/src/controller/**'
@@ -13,6 +17,7 @@ on:
       - site/assets/fonts.css
       - site/assets/*.ttf
       - site/assets/*.otf
+      - site/assets/*-OFL.txt
   workflow_dispatch:
 
 permissions:
@@ -66,11 +71,35 @@ jobs:
           sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865"
           npm run android:init
           npm run tauri -- android build --ci --apk --target aarch64 -- --locked
-          apk=(src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)
-          unzip -Z1 "${apk[0]}" | grep -Fx 'lib/arm64-v8a/libxchplot2_gui.so'
-          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump permissions "${apk[0]}" > "$RUNNER_TEMP/permissions"
-          grep -F 'android.permission.ACCESS_LOCAL_NETWORK' "$RUNNER_TEMP/permissions"
-          grep -F 'android.permission.CAMERA' "$RUNNER_TEMP/permissions"
+          bash mobile/package-android.sh --check
+      - name: Sign an Android tester with a one-run key
+        if: matrix.platform == 'Android' && github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          export NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export ANDROID_NDK_HOME="$NDK_HOME" ANDROID_NDK_ROOT="$NDK_HOME" ANDROID_NDK="$NDK_HOME"
+          cargo install --locked --features cli cargo-about --version 0.9.2
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+          umask 077
+          signing=$(mktemp -d)
+          trap 'rm -rf -- "$signing"' EXIT
+          openssl rand -hex 24 > "$signing/password"
+          keytool -genkeypair -keystore "$signing/test.p12" -alias tester -storetype PKCS12 \
+            -storepass:file "$signing/password" -keyalg RSA -keysize 3072 -validity 30 \
+            -dname "CN=xchplot2 Android tester"
+          bash mobile/package-android.sh --keystore "$signing/test.p12" --password-file "$signing/password" \
+            --output "$RUNNER_TEMP/android-tester"
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'Android' && github.event_name == 'workflow_dispatch'
+        with:
+          name: xchplot2-android-arm64-test
+          path: |
+            ${{ runner.temp }}/android-tester/*-test.apk
+            ${{ runner.temp }}/android-tester/*-test.apk.sha256
+          if-no-files-found: error
+          retention-days: 14
       - name: Build and inspect the unsigned iOS archive
         if: matrix.platform == 'iOS'
         env:

@@ -55,6 +55,16 @@ struct Session
         if (env->ExceptionCheck()) throw std::runtime_error("Device check failed.");
         return value > 0 ? uint64_t(value) : 0;
     }
+
+    std::string source(pool::Endpoint const& broker) const
+    {
+        auto local = pool::local_address(broker, Clock::now() + 3s);
+        auto accepts = env->GetMethodID(type, "accepts", "(Ljava/lang/String;)Z");
+        if (local.empty() || !accepts || !env->CallBooleanMethod(instance, accepts, env->NewStringUTF(local.c_str())) ||
+            env->ExceptionCheck())
+            throw std::runtime_error("No approved route to the broker. Check Wi-Fi and the selected network.");
+        return local;
+    }
 };
 
 unsigned usable_cpus()
@@ -156,7 +166,8 @@ try
     defaults.join_policy = pool::PairingPolicy::Approve;
     defaults.broker = text(env, endpointText);
     auto broker = pool::parse_endpoint(defaults.broker);
-    if (!pool::numeric_host(broker.host)) throw std::runtime_error("Enter a LAN address and broker port.");
+    if (!pool::numeric_host(broker.host)) throw std::runtime_error("Enter a private IPv4 address and broker port.");
+    session.source(broker);
     auto channel = pool::Channel::connect_pairing(broker, text(env, expectedPool), Clock::now() + 5s);
     pool::Enrollment enrollment{broker, "Android", "worker", Clock::now() + 5min};
     enrollment.cancelled = [&] { return !session.headroom(); };
@@ -178,7 +189,9 @@ try
 {
     Session session{env, instance};
     auto member = enrolled(text(env, directory));
-    pool::BrokerClient client(endpoint(member), member.tls, 1);
+    auto broker = endpoint(member);
+    session.source(broker);
+    pool::BrokerClient client(broker, member.tls, 1);
     auto report = env->GetMethodID(session.type, "pool", "(JJJJJJ)V");
     pool::StatusRequest query; query.limit = 1; query.performance = true;
     while (session.headroom())
@@ -213,8 +226,7 @@ try
         throw std::runtime_error("Free some memory on this phone and try again.");
     config.host_label = worker_label(member);
     config.server_name = member.server_name;
-    auto local = pool::local_address(config.broker, Clock::now() + 3s);
-    if (local.empty()) throw std::runtime_error("No route to the broker. Check Wi-Fi.");
+    auto local = session.source(config.broker);
     // Bind the return path to just this interface. The controller initiates
     // bulk transfers. Its TLS identity must be a member of the selected pool.
     config.listen = {local, 18445, member.server_name};

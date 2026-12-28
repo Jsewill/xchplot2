@@ -228,8 +228,11 @@
           <span class="kicker">Optional &nbsp; / &nbsp; Experimental</span>
           <h2>Connect your phone.</h2>
           <p>
-            Use <a href="https://github.com/Jsewill/xchplot2/releases/latest">xchplot2 0.18.0 or later</a>
-            on a trusted private network.
+            To <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/app.md#connect-a-phone-or-tablet">watch a farm</a>,
+            open the job and choose <strong>My farms → Connect another device</strong>.
+            To try plotting or lend your phone’s CPU, choose <strong>Workers → Add worker → Connect a phone</strong>
+            in xchplot2 0.19.0, then <strong>Show QR code → Start phone session</strong>.
+            Or run this command on the computer.
             For native CUDA installed with Cargo or CMake, use <code>xchplot2-cuda</code>.
           </p>
           <div class="terminal">
@@ -237,6 +240,8 @@
             <button hidden data-id="phone" aria-label="Copy phone command">Copy</button>
           </div>
           <p>
+            Use the same trusted Wi-Fi or a
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/phone.md#use-a-private-vpn">private VPN</a>.
             Scan the QR code with your iPhone or Android camera. Tap
             <strong>Make a practice plot</strong> and keep the tab visible.
             Look for <strong>Every byte matches</strong> after the computer checks the file and proofs.
@@ -244,17 +249,18 @@
           <p id="help">Press <kbd>Ctrl</kbd> + <kbd>C</kbd> on the computer to end the session.</p>
           <h3>Lend your browser’s CPU</h3>
           <p>
-            The experimental Linux and Windows source builds let you
+            On Linux and Windows, xchplot2 0.19.0 lets you
             <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/phone.md#test-a-browser-worker">test a browser worker</a>
             without installing a phone app. Keep the tab visible. Start with k18.
             Full-size plots can exceed a phone’s memory limit.
           </p>
           <h3>Try lending from Android</h3>
           <p>
-            Host the test pool on Linux or Windows. Install the
-            <a href="https://github.com/Jsewill/xchplot2/blob/main/contrib/android/README.md">Android app</a>.
-            Open it from the phone page and tap <strong>Pair phone</strong>. On the desktop, open
-            <strong>On this computer</strong>. Match the pool and request IDs before approving.
+            Host the test pool on Linux or Windows. Choose <strong>Need the app?</strong> on the phone page
+            to install <a href="https://github.com/Jsewill/xchplot2/blob/main/contrib/android/README.md">xchplot2 Worker</a>.
+            Open it from the phone page and tap <strong>Pair phone</strong>. Match the pool and request IDs
+            before approving in the xchplot2 window. If you used the terminal, follow the
+            <strong>On this computer</strong> link to approve.
             Use unmetered Wi-Fi and plug in. Tap <strong>Start lending</strong>, then select
             <strong>Run k18 check</strong> on the computer. Keep the app open. Sessions last up to 15 minutes.
           </p>

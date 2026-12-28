@@ -53,27 +53,89 @@ the interface if you want to accept browser connections.
 
 ## Phone clients
 
-These clients connect to an approved farm. [Contributing compute](../guides/phone.md)
-uses a different enrollment. Follow the project’s [mobile build](../.github/workflows/mobile.yml)
-for SDK, NDK, Xcode and Rust target versions. Start in `gui` with the same
-Node and npm setup as above. Use the project init scripts to apply the
-app icons and permissions to the generated native projects.
+Use the [Android release](../INSTALL.md#android) to [pair with a farm](../guides/app.md#connect-a-second-machine).
+The [Android worker](../contrib/android/README.md) is a separate app with
+its own invitation for lending compute.
 
-**Android** with the Android SDK and NDK configured:
+### Install the Android tester
+
+Use a 64-bit Arm device running Android 7.0 or later. A manual run of
+the [Mobile app workflow](../.github/workflows/mobile.yml) produces the
+`xchplot2-android-arm64-test` artifact. Download it from a run you trust,
+extract it, and check the APK in the extracted folder.
 
 ```bash
-rustup target add aarch64-linux-android
-npm run android:init
-npm run tauri -- android build --ci --target aarch64 --debug --apk -- --locked
+sha256sum --check *.apk.sha256
 ```
 
-Use the APK under `src-tauri/gen/android/app/build/outputs/apk/universal/debug/`
-on a test device. For an x86-64 emulator use the `x86_64-linux-android`
-Rust target and `--target x86_64`.
+After the check passes, transfer the APK to your test phone and open it.
+If Android asks, allow installation from that source and turn the permission
+off afterwards. Open **xchplot2** and choose **Connect to a farm**.
+Camera access is optional. You can paste the owner's invitation instead.
 
-**iOS** on a Mac with Xcode, XcodeGen and CocoaPods:
+**Each manual run uses a different test key.** Android requires the same
+signer to update an installed app. Switching signers requires removing the
+previous copy, which clears its local settings and pairings. Use a test
+device or build with your own test key to keep installing updates.
+
+### Build an Android tester
+
+On Linux, use the Node and Rust setup above, JDK 21, zip, unzip and
+the Android SDK and NDK versions in the [mobile build](../.github/workflows/mobile.yml).
+Set `JAVA_HOME` and `ANDROID_HOME`. From `gui`, initialize the generated
+project and build the release APK.
 
 ```bash
+export NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+export ANDROID_NDK_HOME="$NDK_HOME" ANDROID_NDK_ROOT="$NDK_HOME" ANDROID_NDK="$NDK_HOME"
+npm ci --ignore-scripts
+rustup target add aarch64-linux-android
+cargo install --locked --features cli cargo-about --version 0.9.2
+cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+npm run android:init
+npm run tauri -- android build --ci --apk --target aarch64 -- --locked
+bash mobile/package-android.sh --check
+```
+
+The APK is unsigned at this point. Use a private test keystore with one
+signing key. Keep it outside the checkout and reuse it for updates.
+The signer prompts for its password. For unattended builds, pass
+`--password-file` with the path to a private file.
+
+```bash
+bash mobile/package-android.sh --keystore /path/to/test.p12
+```
+
+The script adds the dependency notices, aligns the APK and verifies the
+signature. Find the test APK and SHA-256 file under `build/android-gui/artifacts/`
+in the repository root. Use `--output DIR` to choose a different folder.
+Share only the APK and its checksum.
+
+For an x86-64 emulator, install the `x86_64-linux-android` Rust target and
+build with `--target x86_64 --debug` in place of `--target aarch64`.
+Use the debug APK under `src-tauri/gen/android/app/build/outputs/apk/universal/debug/`.
+
+### Sign an Android release
+
+Build and check the unsigned APK as above. Use the project's private release
+keystore for updates. Keep the key and password file outside the checkout.
+
+```bash
+bash mobile/package-android.sh --release --keystore /path/to/release.p12 \
+  --password-file /path/to/password
+```
+
+The command rejects common test and debug certificates and produces
+`xchplot2-<version>-android-arm64.apk` and its checksum. Compare the printed
+certificate SHA-256 digest to the expected release signer before distribution.
+
+### Build for iOS
+
+On a Mac with Xcode, XcodeGen and CocoaPods, start in `gui` with the Node
+and Rust setup above.
+
+```bash
+npm ci --ignore-scripts
 rustup target add aarch64-apple-ios
 npm run ios:init
 npm run tauri -- ios build --ci --debug --target aarch64 --no-sign --archive-only -- --locked

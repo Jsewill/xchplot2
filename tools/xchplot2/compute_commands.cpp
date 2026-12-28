@@ -228,7 +228,8 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
     try
     {
         auto directory = pool::pool_directory();
-        std::string firewall, zone, role = "both", interface;
+        std::string firewall, zone, role, interface;
+        std::vector<pool::Endpoint> listeners;
 #ifdef _WIN32
         firewall = "windows";
 #endif
@@ -241,9 +242,11 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             if (key == "--help" || key == "-h" || key == "--help-all")
             {
                 std::cout << "Usage: " << shell_program() << " compute firewall --firewall firewalld|ufw|windows --from IP[/PREFIX] [OPTIONS]\n"
-                    "Print source-scoped firewall commands for the saved listeners. Windows defaults to PowerShell.\n"
+                    "Print firewall commands for review. No settings are changed. Windows defaults to PowerShell.\n"
+                    "  --listen IP:PORT         exact private TCP listener, e.g. 192.168.1.20:18462. Repeat for more.\n"
+                    "                           Use one private IP per --from. No saved pool or discovery needed.\n"
                     "  --from IP[/PREFIX]       permitted peer or subnet; repeat for more\n"
-                    "  --role broker|worker|both  inbound listeners to permit, default both\n"
+                    "  --role broker|worker|both  use saved ports instead of --listen. Default both.\n"
                     "  --zone NAME              required firewalld zone for the LAN interface\n"
                     "  --interface NAME         UFW interface or Windows interface alias; defaults to saved interfaces\n"
                     "  --discovery on|off       include UDP 5353; default from saved setup\n"
@@ -255,6 +258,7 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             require(i + 1 < argc, "missing value for " + key); std::string const value = argv[++i];
             if (key == "--directory") directory = std::filesystem::path(reinterpret_cast<char8_t const*>(value.c_str()));
             else if (key == "--firewall") firewall = value;
+            else if (key == "--listen") listeners.push_back(pool::parse_endpoint(value));
             else if (key == "--from") sources.push_back(value);
             else if (key == "--role") role = value;
             else if (key == "--zone") zone = value;
@@ -264,6 +268,9 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
         }
         output.validate();
         require(firewall == "firewalld" || firewall == "ufw" || firewall == "windows", "--firewall requires firewalld, ufw or windows");
+        require(listeners.empty() || (role.empty() && !discovery.value_or(false)),
+            "use --listen for specific TCP ports or --role and --discovery for a saved pool");
+        if (role.empty()) role = "both";
         require(role == "broker" || role == "worker" || role == "both", "--role requires broker, worker or both");
         require(!sources.empty(), "--from requires a permitted peer address or subnet");
         require(firewall != "firewalld" || (pool::identifier(zone, 64) && interface.empty()),
@@ -272,23 +279,40 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
             "ufw accepts --interface NAME, not --zone");
         require(firewall != "windows" || zone.empty(), "Windows Firewall uses --interface, not --zone");
         for (auto const& source : sources) validate_firewall_source(source);
-        auto identity = pool::load_pool(directory);
-        require(bool(identity), "shared compute is not configured; use compute create or join first");
-        auto const& defaults = identity->defaults;
         struct Port { uint16_t number; std::string protocol; pool::ListenerAddress bind; };
         std::vector<Port> ports;
-        if (role != "worker") ports.push_back({defaults.broker_port, "tcp", {}});
-        if (role != "broker")
+        std::vector<std::string> interfaces;
+        if (!listeners.empty())
         {
-            // An ordinary join from stopped starts with fresh launch arguments.
-            auto const worker = defaults.worker_lifetime == pool::WorkerLifetime::Stopped ?
-                pool::Endpoint{"::", defaults.worker_port} : defaults.worker_listener();
-            require(worker.port, "worker port is automatic; save a fixed port with compute configure --worker-port 18445 and restart the worker");
-            for (auto address : pool::listener_addresses(worker, std::chrono::steady_clock::now() + std::chrono::seconds(5)))
-                ports.push_back({worker.port, "tcp", std::move(address)});
+            for (auto const& listener : listeners)
+            {
+                require(pool::private_route_address(listener.host),
+                    "--listen needs this computer's private IP and TCP port, for example 192.168.1.20:18462");
+                for (auto const& source : sources)
+                    require(pool::private_route_address(source) && (listener.host.find(':') == listener.host.npos) == (source.find(':') == source.npos),
+                        "with --listen, give a private device IP of the same address family for each --from");
+                ports.push_back({listener.port, "tcp", {listener.host, {}}});
+            }
         }
-        if (discovery.value_or(defaults.discovery)) ports.push_back({5353, "udp", {}});
-        auto interfaces = interface.empty() ? defaults.interfaces : std::vector<std::string>{interface};
+        else
+        {
+            auto identity = pool::load_pool(directory);
+            require(bool(identity), "no saved pool here. Use --listen IP:PORT for the current phone, farm, worker or broker address");
+            auto const& defaults = identity->defaults;
+            if (role != "worker") ports.push_back({defaults.broker_port, "tcp", {}});
+            if (role != "broker")
+            {
+                // An ordinary join from stopped starts with fresh launch arguments.
+                auto const worker = defaults.worker_lifetime == pool::WorkerLifetime::Stopped ?
+                    pool::Endpoint{"::", defaults.worker_port} : defaults.worker_listener();
+                require(worker.port, "worker port is automatic; use --listen IP:PORT for this session or save a fixed port with compute configure --worker-port 18445 and restart the worker");
+                for (auto address : pool::listener_addresses(worker, std::chrono::steady_clock::now() + std::chrono::seconds(5)))
+                    ports.push_back({worker.port, "tcp", std::move(address)});
+            }
+            if (discovery.value_or(defaults.discovery)) ports.push_back({5353, "udp", {}});
+            interfaces = defaults.interfaces;
+        }
+        if (!interface.empty()) interfaces = {interface};
 #ifdef _WIN32
         if (firewall == "windows" && interface.empty())
             for (auto& saved : interfaces) saved = pool::windows_firewall_alias(saved);
@@ -322,21 +346,35 @@ int pos2gpu::run_compute_firewall(int argc, char** argv)
                 std::string const rule = "rule family=\"" + std::string(ipv6 ? "ipv6" : "ipv4") + "\" source address=\"" + source +
                     (destination.empty() ? "" : "\" destination address=\"" + destination) + "\" port port=\"" + std::to_string(port) +
                     "\" protocol=\"" + protocol + "\" accept";
-                for (bool permanent : {false, true}) std::cout << "sudo firewall-cmd --zone=" << zone
-                    << (permanent ? " --permanent" : "") << " --add-rich-rule='" << rule << "'\n";
+                std::cout << "sudo firewall-cmd --zone=" << zone << " --add-rich-rule='" << rule << "'\n";
+                if (listeners.empty())
+                    std::cout << "sudo firewall-cmd --zone=" << zone << " --permanent --add-rich-rule='" << rule << "'\n";
+                else if (!output.quiet)
+                    std::cout << "# Remove after use: sudo firewall-cmd --zone=" << zone << " --remove-rich-rule='" << rule << "'\n";
             }
             else if (firewall == "windows") for (auto const& selected : selected_interfaces)
             {
-                std::cout << "New-NetFirewallRule -DisplayName 'xchplot2 " << protocol << " " << port
+                auto const name = "xchplot2-" + destination + "-" + std::to_string(port) + "-" + source;
+                std::cout << "New-NetFirewallRule";
+                if (!listeners.empty()) std::cout << " -Name '" << name << "'";
+                std::cout << " -DisplayName 'xchplot2 " << protocol << " " << port
                     << "' -Direction Inbound -Action Allow -Profile Any -Protocol " << protocol << " -LocalPort "
                     << port << " -RemoteAddress '" << source << "'";
                 if (!destination.empty()) std::cout << " -LocalAddress '" << destination << "'";
                 if (!selected.empty()) std::cout << " -InterfaceAlias " << powershell_literal(selected);
                 std::cout << '\n';
+                if (!listeners.empty() && !output.quiet)
+                    std::cout << "# Remove after use: Remove-NetFirewallRule -Name '" << name << "'\n";
             }
             else for (auto const& selected : selected_interfaces)
-                std::cout << "sudo ufw allow in" << (selected.empty() ? "" : " on " + selected)
-                    << " proto " << protocol << " from " << source << " to " << (destination.empty() ? "any" : destination) << " port " << port << '\n';
+            {
+                std::string const rule = "allow in" + (selected.empty() ? std::string{} : " on " + selected) +
+                    " proto " + protocol + " from " + source + " to " + (destination.empty() ? "any" : destination) +
+                    " port " + std::to_string(port);
+                std::cout << "sudo ufw " << rule << '\n';
+                if (!listeners.empty() && !output.quiet)
+                    std::cout << "# Remove after use: sudo ufw delete " << rule << '\n';
+            }
         }
         require(printed, "no saved listener matches the selected peer address family and interface");
         return 0;

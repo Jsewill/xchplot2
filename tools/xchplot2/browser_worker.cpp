@@ -42,16 +42,30 @@ void receive(BrowserCallbacks const& app, uint8_t k, uint8_t strength,
     task.complete = true;
 }
 
-void lend(BrowserCallbacks const& app, char const* directory, char const* address, char const* expected, bool full_size)
+void lend(BrowserCallbacks const& app, char const* directory, char const* address, char const* expected,
+    char const* source, bool full_size)
 {
     pool::ComputeDefaults defaults;
     defaults.discovery = false;
     defaults.join_policy = pool::PairingPolicy::Approve;
     defaults.broker = address;
     auto broker = pool::parse_endpoint(address);
+    // The phone command checked the route when the tab started lending.
+    // A disconnected private network must not move the worker to another IP.
+    auto check_route = [&] {
+        if (pool::local_address(broker, Clock::now() + 3s) != source)
+            throw std::runtime_error("The route to the phone broker changed. Check the selected private network.");
+    };
+    check_route();
     auto channel = pool::Channel::connect_pairing(broker, expected, Clock::now() + 5s);
+    if (channel.local_address() != source)
+        throw std::runtime_error("The pairing connection used a different network. Check the route to the broker.");
     pool::Enrollment enrollment{broker, "Browser", "worker", Clock::now() + 5min};
-    enrollment.cancelled = [&] { return !app.active(app.context); };
+    enrollment.cancelled = [&] {
+        if (!app.active(app.context)) return true;
+        check_route();
+        return false;
+    };
     enrollment.pending = [&](auto const& request, auto const& code, bool, uint64_t) {
         app.pending(app.context, request.pool_id.c_str(), request.reference.c_str(),
             request.policy == pool::PairingPolicy::Code ? code.c_str() : "");
@@ -59,11 +73,10 @@ void lend(BrowserCallbacks const& app, char const* directory, char const* addres
     auto member = enrollment.join(std::move(channel), std::filesystem::path(reinterpret_cast<char8_t const*>(directory)), defaults);
     if (!app.active(app.context)) return;
     broker.server_name = member.server_name;
-    auto local = pool::local_address(broker, Clock::now() + 3s);
-    if (local.empty()) throw std::runtime_error("No route to the broker. Check the computer's LAN connection.");
+    check_route();
     WorkerConfig config;
     config.broker = broker;
-    config.listen = {local, 0, member.server_name};
+    config.listen = {source, 0, member.server_name};
     config.server_name = member.server_name;
     config.tls = member.tls;
     config.tls.timeout_ms = 5000;
@@ -85,7 +98,12 @@ void lend(BrowserCallbacks const& app, char const* directory, char const* addres
     app.progress(app.context, worker.status().instance.c_str(), false, 0, 0, "");
     worker.start();
     auto contact = Clock::now();
+    auto next_route_check = contact + 2s;
     while (app.active(app.context)) {
+        if (Clock::now() >= next_route_check) {
+            check_route();
+            next_route_check = Clock::now() + 2s;
+        }
         auto const status = worker.status();
         if (status.healthy_brokers) contact = Clock::now();
         else if (Clock::now() - contact > 30s) {
@@ -114,9 +132,9 @@ void lend(BrowserCallbacks const& app, char const* directory, char const* addres
 } // namespace
 
 void run_browser_worker(BrowserCallbacks const& app, char const* directory, char const* broker,
-    char const* expected_pool, bool full_size)
+    char const* expected_pool, char const* local_address, bool full_size)
 try {
-    lend(app, directory, broker, expected_pool, full_size);
+    lend(app, directory, broker, expected_pool, local_address, full_size);
 } catch (group_grow::pool::PairingDeclined const&) {
     app.error(app.context, "The pool owner declined this request. Check the pool ID together before you try again.");
 } catch (std::exception const& e) {

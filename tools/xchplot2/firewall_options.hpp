@@ -22,7 +22,7 @@ inline void validate_firewall_source(std::string const& source)
     auto const host = source.substr(0, slash);
     auto const family = host.find(':') == host.npos ? AF_INET : AF_INET6;
     std::array<unsigned char, 16> address{};
-    if (host.find('%') != host.npos || ::inet_pton(family, host.c_str(), address.data()) != 1)
+    if (host.find('%') != host.npos || host.find('\0') != host.npos || ::inet_pton(family, host.c_str(), address.data()) != 1)
         throw std::invalid_argument("--from requires a numeric IPv4 or IPv6 address");
     if (slash == source.npos) return;
     unsigned prefix = 0;

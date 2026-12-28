@@ -471,6 +471,8 @@ class Model {
     this.draftTask = '';
     const inputs = raw(values);
     // Never turn a one-time lending session into a login service via a saved config.
+    if (command === 'compute firewall' && this.features.platform === 'windows')
+      inputs.firewall ??= ['windows'];
     if (command === 'compute join') inputs.background ??= ['no'];
     if (command === 'plan' && !inputs.manifest && !inputs['from-plan'] && !inputs['replot-inventory'])
       inputs.replot ??= ['no'];

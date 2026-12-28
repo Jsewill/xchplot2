@@ -1179,6 +1179,15 @@ Listener::Listener(Endpoint const& endpoint, TlsOptions const& options, unsigned
     require(backlog && backlog <= 4096, "invalid network listener backlog");
     initialize_sockets();
     impl_->options = options; impl_->context = context(options, true); impl_->endpoint = endpoint;
+    // A literal private bind selects one address even on a point-to-point
+    // adapter that can't advertise mDNS. Keep automatic LAN filtering for
+    // wildcards and DNS names, and always honor a named interface policy.
+    if (options.listen_lan && options.listen_interfaces == std::vector<std::string>{"lo"} &&
+        private_route_address(endpoint.host))
+    {
+        impl_->options.listen_lan = false;
+        impl_->options.listen_interfaces.clear();
+    }
     auto bind_address = [&](sockaddr* address, AddressSize size)
     {
         int const family = address->sa_family;

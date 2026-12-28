@@ -6,8 +6,7 @@
 > This format works on testnet11. These plots will not be valid on Chia
 > mainnet. Replotting can permanently delete existing plots.
 
-This guide describes the current checkout. The app, controller and
-review options below postdate 0.18.0.
+This guide describes the current checkout.
 If you use a release archive, [select its tag](https://github.com/Jsewill/xchplot2/tags)
 on GitHub to read the matching reference.
 Run `xchplot2 --help` for the command list or `xchplot2 COMMAND --help`
@@ -35,7 +34,7 @@ substitute `xchplot2-cuda`.
 | [`compute`](guides/compute.md) | Join, use or manage a compute pool | A [compute subcommand](#shared-compute). A worker needs no plotting keys. |
 | [`devices`](guides/hardware.md) | List device selectors | No keys or paths. |
 | [`practice`](guides/first-plot.md) | Make and check one small CPU plot offline | Optional `--keep FILE.gplot` saves a new file. |
-| [`phone`](guides/phone.md) | Check a phone or lend its CPU | Trusted LAN. `--address IP` selects the page address (automatic), `--port PORT` its port (18447 if available). `--broker IP:PORT` selects an existing pool. Omit it for a temporary test. `--apk FILE` offers your Android app. Browser lending requires a Linux or Windows source build. |
+| [`phone`](guides/phone.md) | Check a phone or lend its CPU | Trusted LAN or [private VPN](guides/phone.md#use-a-private-vpn). `--address IP` selects the computer’s private IPv4 address (automatic on LAN), `--port PORT` its port (18447 if available). `--broker IP:PORT` selects an existing pool. Omit it for a temporary test. `--apk FILE` offers a local worker APK. Browser lending requires Linux or Windows. |
 | [`market`](#paid-compute) | Buy or offer plotting time with test coins | The [local demo](guides/paid-compute.md) needs no wallet or keys. |
 | [`bench`](#benchmarking) | Time synthetic plots | Writable output directory, default current directory. |
 | [`verify`](#verification) | Check a file or scan a directory | A plot file, or a directory with `--recursive`. |
@@ -256,14 +255,14 @@ All members of a file share its collection index. [Read member indices](guides/p
 
 ## Farm access from a headless host
 
-Use the separate `xchplot2-controller` executable from an
-[app build](gui/README.md#desktop). Run as the user who owns the saved
+Use `xchplot2-controller` from the [desktop archive](INSTALL.md#open-the-app)
+or a [local app build](gui/README.md#desktop). Run as the user who owns the saved
 job. The commands connect to the controller for this installation or
 start it locally. For a managed foreground process, use
 `xchplot2-controller serve --foreground`.
 
 To share an existing fill on a trusted private network, choose this
-computer's LAN address and replace `JOB_ID` with the ID printed by `open`.
+computer's LAN or private VPN address and replace `JOB_ID` with the ID printed by `open`.
 
 ```bash
 xchplot2-controller open /mnt/farm/disk1
@@ -353,6 +352,13 @@ For a worker running inside `fill`, `--compute-listen HOST:PORT` sets the
 local address to bind. `--compute-advertise HOST:PORT` gives other plotting
 machines the address to reach that worker. Omit both for a normal fill.
 Neither option sets the broker's address.
+
+`compute firewall --listen IP:PORT --from PEER_IP --firewall TYPE` previews
+a TCP rule for a known private address and port. Repeat `--listen` or
+`--from` for more addresses of the same IP family. Omit `--listen` for
+a saved pool. Choose `ufw`, `windows` (default on Windows) or `firewalld`
+with `--zone NAME`. The command never changes firewall settings.
+[Check the connection](guides/compute-network.md#check-the-firewall-and-return-path)
 
 ### Overrides and interruption
 
@@ -552,7 +558,7 @@ configuration files.
 
 ### Review an order from a client
 
-In development builds, `market find`, `offers`, `estimate` and `status`
+`market find`, `offers`, `estimate` and `status`
 accept `--json`. For a purchase, request `market hire --preview --json`
 with the order details. Check `ready`, the sellers, price, fees and
 destination. On approval, repeat the request with `--if-quote ID` in

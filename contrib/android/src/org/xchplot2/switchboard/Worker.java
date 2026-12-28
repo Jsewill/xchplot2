@@ -41,6 +41,10 @@ final class Worker implements Runnable {
     private native void lend(String directory, int threads, int budgetMiB) throws IOException;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    // Process binding also covers the native worker's service threads.
+    // A recreated activity must wait for its predecessor to release it.
+    private static final Object binding = new Object();
+    private final PoolNetwork network;
     private final Listener listener;
     private final String directory, address, expectedPool;
     final int threads, budget;
@@ -50,10 +54,11 @@ final class Worker implements Runnable {
     volatile long freeBytes;
     volatile String stopReason;
 
-    Worker(Listener listener, Mode mode, String directory, String address, String expectedPool,
+    Worker(Listener listener, Mode mode, PoolNetwork network, String directory, String address, String expectedPool,
            int threads, int budget, long freeBytes) {
         this.listener = listener;
         this.mode = mode;
+        this.network = network;
         this.directory = directory;
         this.address = address;
         this.expectedPool = expectedPool;
@@ -65,25 +70,30 @@ final class Worker implements Runnable {
 
     @Override public void run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-        try {
-            if (stopReason == null) {
-                switch (mode) {
-                    case PAIR: pair(directory, address, expectedPool); break;
-                    case LEND: lend(directory, threads, budget); break;
-                    case WATCH: watch(directory); break;
+        synchronized (binding) {
+            try (network) {
+                if (stopReason == null) {
+                    network.open();
+                    switch (mode) {
+                        case PAIR: pair(directory, address, expectedPool); break;
+                        case LEND: lend(directory, threads, budget); break;
+                        case WATCH: watch(directory); break;
+                    }
                 }
+                ui.post(() -> listener.onFinish(this, network.failure));
+            } catch (IOException | SecurityException e) {
+                ui.post(() -> listener.onFinish(this, network.failure != null ? network.failure : e.getMessage()));
             }
-            ui.post(() -> listener.onFinish(this, null));
-        } catch (IOException e) {
-            ui.post(() -> listener.onFinish(this, e.getMessage()));
         }
     }
 
     // The following callbacks are invoked by native/worker.cpp.
+    private boolean accepts(String source) { return stopReason == null && network.accepts(source); }
+
     private int cpuLimit() { return liveThreads; }
 
     private long headroom() {
-        if (stopReason != null) return 0;
+        if (stopReason != null || network.failure != null) return 0;
         return mode == Mode.LEND ? freeBytes : 1;
     }
 

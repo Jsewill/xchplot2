@@ -20,8 +20,25 @@
 </header>
 <main>
 <h1 id="heading">Connect your phone.</h1>
-<p id="intro">Use the same trusted Wi-Fi. Keep the link private.</p>
+<p id="intro">Use the same trusted LAN or private VPN. Keep the link private.</p>
 <p id="notice" role="alert" hidden></p>
+<div id="tab" hidden>
+<strong id="activity" role="status"></strong>
+<button id="disconnect">Disconnect browser</button>
+</div>
+<article id="checks" hidden>
+<small id="phase">Worker check</small>
+<h2 id="result" role="status">Check the worker</h2>
+<p id="description">Check three small k18 members first. Keep the phone plugged in and the screen on.</p>
+<p id="progress" hidden></p>
+<div class="inline" id="details" hidden></div>
+<div class="inline" id="tests">
+<button class="primary" id="quick" disabled>Run k18 check</button>
+<button id="medium" disabled>Try k22</button>
+<button id="full" hidden>Try k28</button>
+<button id="cancel" hidden>Cancel check</button>
+</div>
+</article>
 <div class="grid" id="panels">
 <article id="install">
 <small>01 &nbsp; / &nbsp; Connect</small>
@@ -43,21 +60,6 @@
 <code id="broker">Starting…</code>
 <code id="pool"></code>
 <div id="requests"></div>
-<div id="tab" hidden>
-<strong id="activity" role="status"></strong>
-<button id="disconnect">Disconnect browser</button>
-</div>
-<div id="checks" hidden>
-<h2 id="result" role="status">Check the worker</h2>
-<p id="description">Check three small k18 members first. Keep the phone plugged in and the screen on.</p>
-<div class="inline" id="details" hidden></div>
-<div class="inline" id="tests">
-<button class="primary" id="quick" disabled>Run k18 check</button>
-<button id="medium" disabled>Try k22</button>
-<button id="full" hidden>Try k28</button>
-<button id="cancel" hidden>Cancel check</button>
-</div>
-</div>
 </article>
 </div>
 </main>
