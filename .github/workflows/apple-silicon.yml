@@ -204,8 +204,15 @@ jobs:
           "$cli" market --help
           "$cli" bench -k 18 -n 3 --devices cpu --cpu-workers 1 -o .
           # Public BLS generator and a synthetic contract, as in group_fixtures.py.
-          "$cli" plot -k 18 -n 1 --devices cpu -o . --pool-ph "$(printf '42%.0s' {1..32})" \
-            -f 97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb
+          "$cli" plot -k 18 -n 1 --devices cpu -o . --progress-json --pool-ph "$(printf '42%.0s' {1..32})" \
+            -f 97f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb \
+            2>progress.log || { cat progress.log >&2; exit 1; }
+          python3 - <<'PY'
+          import json
+          with open("progress.log", "rb") as stream:
+              frames = [json.loads(line[1:]) for line in stream if line.startswith(b"\x1e")]
+          assert frames and all(frame["dashboard"] == 1 for frame in frames)
+          PY
           "$cli" verify ./*.gplot --devices cpu --full --trials 100
       - name: Package the physical Mac tester
         run: |

@@ -5,10 +5,9 @@
 #include "host/Json.hpp"
 #include <algorithm>
 #include <cmath>
-#include <iostream>
+#include <cstdio>
 #include <locale>
 #include <sstream>
-#include <syncstream>
 
 namespace group_grow
 {
@@ -156,8 +155,13 @@ inline void dashboard_record(DashboardFrame const& frame, DashboardCounters cons
     // diagnostics were written to stderr between samples.
     std::ostringstream out;
     out.imbue(std::locale::classic());
+    out << '\x1e';
     write_dashboard_json(out, frame, counters, job_id);
-    if (out.view().size() <= 2 * 1024 * 1024)
-        std::osyncstream(std::cerr) << '\x1e' << out.view() << '\n' << std::flush;
+    out << '\n';
+    auto const record = out.view();
+    if (!out || record.size() > 2 * 1024 * 1024 + 2) return;
+    // As in BatchProgress, write the complete frame under one stdio lock.
+    std::fwrite(record.data(), 1, record.size(), stderr);
+    std::fflush(stderr);
 }
 } // namespace group_grow
