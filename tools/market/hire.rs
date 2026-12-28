@@ -17,6 +17,8 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use chia_bls::PublicKey;
 use clap::Args;
+use coin_protocol::Bytes32;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::thread;
@@ -78,6 +80,12 @@ pub struct Hire {
     /// Compare providers and show a price without creating an order.
     #[arg(long)]
     preview: bool,
+    /// Print the preview as JSON, including a quote ID.
+    #[arg(long, requires = "preview")]
+    json: bool,
+    /// Reserve only if the providers, terms and network allowance still match this quote.
+    #[arg(long, conflicts_with = "preview", value_name = "ID")]
+    if_quote: Option<String>,
     /// Existing output directory on this computer.
     #[arg(long, short = 'o', required_unless_present_any = ["preview","fill"])]
     out: Option<PathBuf>,
@@ -213,8 +221,44 @@ fn sort_offers(offers: &mut [Listing]) {
     });
 }
 
-pub fn display(ctx: &ContextHost, texts: &[String], public: bool) -> Result<()> {
-    let listings = collect(sources(ctx, texts, public)?, ctx)?;
+fn offer_report(item: &Listing, public: bool, name: Option<&String>) -> Value {
+    let o = &item.quote.body;
+    let source = name
+        .cloned()
+        .or_else(|| (!public && item.source.is_public_pool()).then(|| item.source.to_string()));
+    json!({
+        "id": hex::encode(o.provider.to_bytes()), "price": o.asset.units(o.price),
+        "asset": o.asset.label(), "assetId": o.asset.identifier(), "strength": o.strength,
+        "capacity": o.capacity, "maxGroup": o.max_group, "available": o.available,
+        "source":source, "route": item.source.endpoint.addr, "direct": item.source.role == Role::Provider,
+        "payout": address(o.payout), "relayLeft": (item.relay_left != u64::MAX).then(|| item.relay_left.to_string()),
+        "memberBytes": item.member_bytes,
+        "public": public, "wallet": o.accepts_wallet && item.source.token.is_some(),
+        "expires": o.expires, "format": o.plot_format, "k": o.network.k(),
+    })
+}
+
+pub fn display(ctx: &ContextHost, texts: &[String], public: bool, json: bool) -> Result<()> {
+    let routes = sources(ctx, texts, public)?;
+    // A saved name can reopen a private route without persisting its invitation.
+    let saved = routes
+        .iter()
+        .copied()
+        .zip(texts)
+        .filter(|(_, text)| catalog::alias(text).is_ok())
+        .collect::<HashMap<_, _>>();
+    let listings = collect(routes, ctx)?;
+    if json {
+        let rows: Vec<_> = listings
+            .iter()
+            .map(|item| offer_report(item, public, saved.get(&item.source).copied()))
+            .collect();
+        println!(
+            "{}",
+            json!({"network":ctx.network, "profile":ctx.profile,"offers":rows})
+        );
+        return Ok(());
+    }
     if listings.is_empty() {
         if public {
             println!("The public pools are online, but no one is offering work right now. Try again later or run {} earn --help to offer this computer.", ctx.command());
@@ -256,6 +300,18 @@ struct Choice {
     listing: Listing,
     count: u32,
     capacity: u32,
+}
+
+fn refund_address(text: &str, contract: Option<Bytes32>, choices: &[Choice]) -> Result<Bytes32> {
+    let refund = puzzle_hash(text)?;
+    ensure!(Some(refund) != contract, "Use a test wallet receive address for --refund. A Plot NFT contract address cannot receive your refund.");
+    ensure!(
+        !choices
+            .iter()
+            .any(|c| c.listing.quote.body.payout == refund),
+        "Use your own wallet receive address for --refund, separate from every provider payout."
+    );
+    Ok(refund)
 }
 
 fn select(offers: Vec<Listing>, args: &Hire, network: Network) -> Result<(Vec<Choice>, u64)> {
@@ -492,6 +548,8 @@ pub fn guided(ctx: &ContextHost, attach: bool, selected: Option<Link>) -> Result
         strength: offer.strength,
         deadline: duration("24h")?,
         preview: false,
+        json: false,
+        if_quote: None,
         out: None,
         farmer_pk: None,
         contract: None,
@@ -538,11 +596,9 @@ fn confirm_order(
             |s| puzzle_hash(s).map(address),
         )?);
     }
+    let contract = args.contract.as_deref().map(puzzle_hash).transpose()?;
     let refund = guide::input("Your test wallet refund address", None, |s| {
-        let hash = puzzle_hash(s)?;
-        ensure!(args.contract.as_ref() != Some(&address(hash)) && !choices.iter().any(|c| c.listing.quote.body.payout == hash),
-            "Choose your own wallet receive address, separate from the Plot NFT and provider payouts.");
-        Ok(address(hash))
+        refund_address(s, contract, choices).map(address)
     })?;
     if args.fill.is_none() {
         let out = guide::input("Existing output folder", None, |s| {
@@ -567,7 +623,16 @@ pub fn hire(ctx: &ContextHost, args: Hire) -> Result<()> {
     place(ctx, args, listings, false)
 }
 
-fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Result<u64> {
+struct FeeReview {
+    invoices: u64,
+    allowance: u64,
+    reserved: u64,
+    total_funds: u64,
+    extra: u64,
+    estimates: [u64; 3],
+}
+
+fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Result<FeeReview> {
     let cap = args
         .max_fee
         .as_deref()
@@ -582,7 +647,41 @@ fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Resul
     let reserved = allowance
         .checked_mul(invoices)
         .context("Combined network allowance is too large")?;
-    let [fast, standard, economy] = rates.estimates(args.asset)?;
+    let mut wallet = rates.wallet(args.asset)?;
+    if args.asset != Asset::Xch && reserved > 0 {
+        wallet = wallet
+            .checked_add(rates.wallet(Asset::Xch)?)
+            .context("Combined wallet fees are too large")?;
+    }
+    let extra = wallet
+        .checked_mul(invoices)
+        .context("Combined wallet fees are too large")?;
+    let total_funds = if args.asset == Asset::Xch {
+        total
+            .checked_add(reserved)
+            .context("Total including fees is too large")?
+    } else {
+        total
+    };
+    Ok(FeeReview {
+        invoices,
+        allowance,
+        reserved,
+        total_funds,
+        extra,
+        estimates: rates.estimates(args.asset)?,
+    })
+}
+
+fn show_fees(args: &Hire, review: &FeeReview) {
+    let FeeReview {
+        invoices,
+        allowance,
+        reserved,
+        total_funds,
+        extra,
+        estimates: [fast, standard, economy],
+    } = *review;
     let unit = |n| Asset::Xch.display(n);
     if fast != economy {
         println!(
@@ -607,30 +706,14 @@ fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Resul
         "Total to deposit"
     };
     if args.asset == Asset::Xch || reserved == 0 {
-        println!(
-            "  {label:<19}{}",
-            args.asset.display(
-                total
-                    .checked_add(reserved)
-                    .context("Total including fees is too large")?
-            )
-        );
+        println!("  {label:<19}{}", args.asset.display(total_funds));
     } else {
         println!(
             "  {label:<19}{} + {} in separate wallet transfers",
-            args.asset.display(total),
+            args.asset.display(total_funds),
             unit(reserved)
         );
     }
-    let mut wallet = rates.wallet(args.asset)?;
-    if args.asset != Asset::Xch && reserved > 0 {
-        wallet = wallet
-            .checked_add(rates.wallet(Asset::Xch)?)
-            .context("Combined wallet fees are too large")?;
-    }
-    let extra = wallet
-        .checked_mul(invoices)
-        .context("Combined wallet fees are too large")?;
     println!(
         "  Wallet fees        About {} extra for sending funds. Check in your wallet.",
         unit(extra)
@@ -641,7 +724,74 @@ fn review_fees(args: &Hire, providers: usize, total: u64, rates: Rates) -> Resul
     if reserved > 0 {
         println!("Unused allowance returns to your refund address.");
     }
-    Ok(allowance)
+}
+
+// A pool can refresh its offer signatures and expiry while a person reviews
+// a quote. Bind everything the buyer authorizes, independent of that refresh.
+// Do not include an invitation, a local directory or a key in app output.
+fn quote(
+    ctx: &ContextHost,
+    args: &Hire,
+    choices: &[Choice],
+    total: u64,
+    fees: &FeeReview,
+    fill: Option<(&Destination, &[u8; 32])>,
+    out: Option<&Destination>,
+) -> Result<Value> {
+    let providers: Vec<_> = choices
+        .iter()
+        .map(|c| -> Result<Value> {
+            let o = &c.listing.quote.body;
+            let prepaid = args.payment == Payment::Escrow;
+            let invoices = if prepaid { 1 } else { c.count };
+            // select() has already checked the total for every provider.
+            let principal = o.price
+                * u64::from(args.group_members)
+                * u64::from(if prepaid { c.count } else { 1 });
+            let amount = if args.asset == Asset::Xch {
+                principal
+                    .checked_add(fees.allowance)
+                    .context("Deposit including fees is too large")?
+            } else {
+                principal
+            };
+            Ok(json!({
+                "id": hex::encode(o.provider.to_bytes()), "units": c.count,
+                "price": args.asset.units(o.price), "payout":address(o.payout),
+                "principal": args.asset.units(principal), "invoices": invoices,
+                "amount": args.asset.units(amount),
+                "direct":c.listing.source.role == Role::Provider,
+                "route": c.listing.source.endpoint.addr
+            }))
+        })
+        .collect::<Result<_>>()?;
+    let mut terms = json!({
+        "network":ctx.network, "profile":ctx.profile, "providers":providers,
+        "asset":args.asset.label(), "assetId":args.asset.identifier(),
+        "price":args.asset.units(total), "payment":args.payment, "fill":fill.is_some(),
+        "k":ctx.network.k(), "strength":args.strength, "format":PLOT_FORMAT, "units":args.groups,
+        "members":args.group_members, "collection":args.collection, "relayOnly":args.relay_only,
+        "deliverySeconds":args.deadline.as_secs(), "claimSeconds":CLAIM_WINDOW, "refund":args.refund,
+        "undoBlocks": if args.payment == Payment::Escrow { super::settlement::UNDO_BLOCKS } else { 0 },
+        "invoices":fees.invoices, "allowance":Asset::Xch.units(fees.allowance),
+        "reserved":Asset::Xch.units(fees.reserved), "total":args.asset.units(fees.total_funds),
+    });
+    let routes: Vec<_> = choices
+        .iter()
+        .map(|c| c.listing.source.endpoint.pin)
+        .collect();
+    let id = commitment(
+        "local-quote",
+        &(&terms, routes, fill, &out, &args.farmer_pk, &args.contract),
+    )?;
+    if let Some(expected) = &args.if_quote {
+        ensure!(expected == &id.to_string(),
+            "The quote, provider, destination or running job changed. Nothing was reserved. Review a fresh quote before ordering.");
+    }
+    terms["quote"] = json!(id.to_string());
+    terms["walletEstimate"] = json!(Asset::Xch.units(fees.extra));
+    terms["closingEstimates"] = json!(fees.estimates.map(|v| Asset::Xch.units(v)));
+    Ok(terms)
 }
 
 fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool) -> Result<()> {
@@ -663,7 +813,61 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         None
     };
     let (choices, total) = select(listings, &args, ctx.network)?;
+    if args.json {
+        // A price check can omit these fields. Never offer to reserve work
+        // or echo a refund destination before validating what was supplied.
+        let contract = args.contract.as_deref().map(puzzle_hash).transpose()?;
+        if let Some(text) = &args.refund {
+            refund_address(text, contract, &choices)?;
+        }
+        if let Some(farmer) = &args.farmer_pk {
+            public_key(farmer)?;
+        }
+    }
     let end = now() + args.deadline.as_secs();
+    let node = Node::open(ctx).and_then(|node| Ok((node.rates()?, node)));
+    let (rates, node) = match node {
+        Ok((rates, node)) => (rates, Some(node)),
+        Err(_) if args.preview => {
+            if !args.json {
+                println!("No live fee quote. Showing a baseline only. Fees may be higher when you order.");
+            }
+            (Rates::baseline(ctx.network), None)
+        }
+        Err(error) => return Err(error),
+    };
+    let fees = review_fees(&args, choices.len(), total, rates)?;
+    let mut reviewed_destination = None;
+    if args.json || args.if_quote.is_some() {
+        reviewed_destination = args
+            .out
+            .as_deref()
+            .map(|path| Destination::open(ctx, path))
+            .transpose()?;
+        let mut result = quote(
+            ctx,
+            &args,
+            &choices,
+            total,
+            &fees,
+            farm.as_ref().map(|(dest, owner)| (dest, &owner.job)),
+            reviewed_destination.as_ref(),
+        )?;
+        if args.json {
+            result["liveFees"] = json!(node.is_some());
+            result["ready"] = json!(
+                node.is_some()
+                    && args.refund.is_some()
+                    && (farm.is_some()
+                        || args.out.is_some()
+                            && args.farmer_pk.is_some()
+                            && args.contract.is_some())
+            );
+            println!("{result}");
+            return Ok(());
+        }
+    }
+    let fee_allowance = fees.allowance;
     let unit = if let Some((directory, owner)) = &farm {
         println!(
             "Running fill {} · {} · up to {} paid members",
@@ -718,18 +922,7 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
     {
         guide::transfers(args.relay_only);
     }
-    let node = Node::open(ctx).and_then(|node| Ok((node.rates()?, node)));
-    let (rates, node) = match node {
-        Ok((rates, node)) => (rates, Some(node)),
-        Err(_) if args.preview => {
-            println!(
-                "No live fee quote. Showing a baseline only. Fees may be higher when you order."
-            );
-            (Rates::baseline(ctx.network), None)
-        }
-        Err(error) => return Err(error),
-    };
-    let fee_allowance = review_fees(&args, choices.len(), total, rates)?;
+    show_fees(&args, &fees);
     if args.preview {
         println!("Preview only. No reservations or payments.");
         return Ok(());
@@ -743,23 +936,18 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         );
     }
     println!("This payment contract is experimental. Use test coins only.");
-    let refund = puzzle_hash(
-        args.refund
-            .as_deref()
-            .context("Provide --refund WALLET_ADDRESS")?,
-    )?;
     let contract = puzzle_hash(
         args.contract
             .as_deref()
             .context("Provide -c PLOT_NFT_ADDRESS")?,
     )?;
-    ensure!(refund != contract, "Use a test wallet receive address for --refund. A Plot NFT contract address cannot receive your refund.");
-    ensure!(
-        !choices
-            .iter()
-            .any(|c| c.listing.quote.body.payout == refund),
-        "Use your own wallet receive address for --refund, separate from every provider payout."
-    );
+    let refund = refund_address(
+        args.refund
+            .as_deref()
+            .context("Provide --refund WALLET_ADDRESS")?,
+        Some(contract),
+        &choices,
+    )?;
     let (destination, staging) = if let Some((directory, _)) = &farm {
         let stage = Destination::open(
             ctx,
@@ -772,7 +960,12 @@ fn place(ctx: &ContextHost, mut args: Hire, listings: Vec<Listing>, guided: bool
         (directory.clone(), Some(stage))
     } else {
         (
-            Destination::open(ctx, args.out.as_deref().context("Provide -o OUTPUT_DIR")?)?,
+            match reviewed_destination {
+                Some(dest) => dest,
+                None => {
+                    Destination::open(ctx, args.out.as_deref().context("Provide -o OUTPUT_DIR")?)?
+                }
+            },
             None,
         )
     };
@@ -908,6 +1101,17 @@ fn complete(
 ) -> Result<()> {
     let id = short(buyer.record.id()?);
     let result = purchase::run(ctx, buyer, Chain::Local(node), single_order);
+    ctx.order_event(
+        if result.is_err() {
+            "paused"
+        } else if buyer.record.cancelled {
+            "cancelled"
+        } else {
+            "completed"
+        },
+        &buyer.record,
+        json!({"receipts":buyer.record.buyer()?.delivered_receipts}),
+    )?;
     if result.as_ref().is_err_and(|err| err.is::<fill::Ended>()) {
         return result;
     }
@@ -972,6 +1176,7 @@ pub fn resume(ctx: &ContextHost, id: &str, cancel: bool, route: Option<&str>) ->
     fill::recover(ctx, &mut buyer)?;
     if cancel {
         buyer.cancel()?;
+        ctx.order_event("cancelled", &buyer.record, json!({}))?;
         let id = short(buyer.record.id()?);
         let cmd = ctx.command();
         println!("The provider stopped this order. They may settle accepted work automatically. Check {cmd} status {id} --chain.");
@@ -1033,6 +1238,23 @@ mod tests {
             relay_left: u64::MAX,
             member_bytes: 1 << 20,
         }
+    }
+
+    #[test]
+    fn refund_must_be_a_wallet_address_distinct_from_plot_and_provider() -> Result<()> {
+        let args = buying(&["--json"]);
+        let (choices, _) = select(vec![listing(1, 100, 2, true)], &args, Network::Simulator)?;
+        let contract = Bytes32::from([9; 32]);
+        let payout = choices[0].listing.quote.body.payout;
+        let wallet = Bytes32::from([6; 32]);
+        assert!(refund_address("invalid", None, &choices).is_err());
+        assert!(refund_address(&address(contract), Some(contract), &choices).is_err());
+        assert!(refund_address(&address(payout), None, &choices).is_err());
+        assert_eq!(
+            refund_address(&address(wallet), Some(contract), &choices)?,
+            wallet
+        );
+        Ok(())
     }
 
     #[test]

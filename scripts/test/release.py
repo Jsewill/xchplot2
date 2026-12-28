@@ -266,6 +266,47 @@ with os.add_dll_directory(str(directory)) if os.name == "nt" else contextlib.nul
     assert spirv_out.read_bytes()[:4] == b"\x03\x02\x23\x07", "Invalid SPIR-V output"
 
 
+def check_executable(binary, arm64):
+    if os.name == "nt":
+        with binary.open("rb") as executable:
+            header = executable.read(64)
+            assert header[:2] == b"MZ", "Expected a Windows executable"
+            pe_start = int.from_bytes(header[60:64], "little")
+            executable.seek(pe_start)
+            pe = executable.read(6)
+            if binary.name == "xchplot2-gui.exe":
+                # The subsystem field is at offset 68 in the PE optional header.
+                executable.seek(pe_start + 24 + 68)
+                assert int.from_bytes(executable.read(2), "little") == 2, "The app must open without a console"
+        assert pe[:4] == b"PE\0\0" and int.from_bytes(pe[4:6], "little") == (0xAA64 if arm64 else 0x8664), "Archive CPU architecture mismatch"
+    else:
+        with binary.open("rb") as executable:
+            header = executable.read(20)
+        assert header[:6] == b"\x7fELF\x02\x01", "Expected a 64-bit little-endian ELF executable"
+        assert int.from_bytes(header[18:20], "little") == (183 if arm64 else 62), "Archive CPU architecture mismatch"
+
+
+def check_desktop(package, arm64):
+    suffix = ".exe" if os.name == "nt" else ""
+    for name in ("xchplot2-gui", "xchplot2-controller"):
+        program = package / "bin" / (name + suffix)
+        check_executable(program, arm64)
+        assert os.access(program, os.X_OK), f"Cannot launch {program}"
+    for license_name in ("svelte.txt", "esm-env.txt", "tauri-js.txt", "plugin-notification.spdx",
+                         "plugin-barcode-scanner.spdx", "Barlow-OFL.txt", "FiraMono-OFL.txt"):
+        assert (package / "licenses" / license_name).stat().st_size, f"Missing {license_name}"
+    notices = (package / "licenses/gui-rust.txt").read_text(encoding="utf-8")
+    for dependency in ("tauri", "rust-embed", "axum", "webview2-com" if os.name == "nt" else "webkit2gtk"):
+        assert f"  {dependency} " in notices, f"Missing Rust notice for {dependency}"
+    if os.name != "nt":
+        desktop = (package / "share/applications/xchplot2.desktop").read_text(encoding="utf-8").splitlines()
+        for field in ("Name=xchplot2", "Exec=xchplot2-gui", "Icon=xchplot2", "Terminal=false"):
+            assert field in desktop, f"Missing {field} in the application menu entry"
+        assert (package / "share/icons/hicolor/512x512/apps/xchplot2.png").stat().st_size
+    # A host that has no graphical session or WebKit must still be able to run the controller.
+    subprocess.run([package / "bin" / ("xchplot2-controller" + suffix), "--help"], check=True, timeout=30)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=pathlib.Path)
@@ -303,18 +344,8 @@ def main():
                 assert (package / name).stat().st_size > 0, f"Missing or empty {name}"
             assert not list(package.rglob("*acpp*")), "Native CUDA package contains AdaptiveCpp"
         binary = package / ("bin/xchplot2.exe" if os.name == "nt" else "bin/xchplot2")
-        if os.name == "nt":
-            with binary.open("rb") as executable:
-                header = executable.read(64)
-                assert header[:2] == b"MZ", "Expected a Windows executable"
-                executable.seek(int.from_bytes(header[60:64], "little"))
-                pe = executable.read(6)
-            assert pe[:4] == b"PE\0\0" and int.from_bytes(pe[4:6], "little") == (0xAA64 if arm64 else 0x8664), "Archive CPU architecture mismatch"
-        else:
-            with binary.open("rb") as executable:
-                header = executable.read(20)
-            assert header[:6] == b"\x7fELF\x02\x01", "Expected a 64-bit little-endian ELF executable"
-            assert int.from_bytes(header[18:20], "little") == (183 if arm64 else 62), "Archive CPU architecture mismatch"
+        check_executable(binary, arm64)
+        check_desktop(package, arm64)
         subprocess.run([binary, "--help", "--config", os.devnull], check=True, timeout=30)
         if os.name == "nt":
             devices = subprocess.run([binary, "devices", "--config", os.devnull],

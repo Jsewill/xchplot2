@@ -1,0 +1,6 @@
+{
+  "identifier": "window",
+  "description": "Only the packaged app window may request optional status notifications.",
+  "windows": ["main"],
+  "permissions": ["notification:allow-is-permission-granted", "notification:allow-request-permission", "notification:allow-notify"]
+}

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import struct
 import sys
@@ -125,6 +126,28 @@ def check_directory_lock(lock):
 
 def private_record(directory, name):
     return directory / ".xchplot2" / name
+
+
+def local_reader(directory, farm):
+    reader = directory / "reader"
+    (reader / "config").mkdir(parents=True)
+    (reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
+                                                  json.dumps(str(farm)) + "\n", encoding="utf-8")
+    executable = directory / "chia-fixture"
+    executable.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
+                          shlex.quote(str(Path(__file__).resolve())) + ' "$@"\n', encoding="utf-8")
+    executable.chmod(0o700)
+    return reader, executable
+
+
+def pos1_source(route):
+    plot_id = hashlib.sha256(bytes.fromhex(route + FARMER)).digest()
+    memo = bytes.fromhex(route + FARMER + "9a" * 32)
+    legacy = (b"Proof of Space Plot" + plot_id + bytes([18]) + struct.pack(">H", 4) + b"v1.0" +
+              struct.pack(">H", len(memo)) + memo)
+    first_table = len(legacy) + 80
+    legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
+    return plot_id, legacy
 
 
 def replot_rpc_fixture(args):

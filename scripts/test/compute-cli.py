@@ -1115,6 +1115,12 @@ def check(binary, root, service_manager=False):
         roster = run("authority", "members").stdout
         assert " active authority" in roster and "Policy generation:" not in roster
         assert run("authority", "members", "-q").stdout == roster
+        assert run("authority", "members", "--json", "--no-json").stdout == roster
+        registry = json.loads(run("authority", "members", "--json").stdout)
+        assert registry["can_invite"] and registry["policy_generation"]
+        assert any(row["node_id"] == registry["node_id"] and row["name"] == "authority"
+                   and not row["revoked"] for row in registry["members"])
+        assert all(set(row) == {"name", "node_id", "revoked"} for row in registry["members"])
         assert "Policy generation:" in run("authority", "members", config=config).stdout
         print("PASS concise/verbose/quiet output, configuration overrides and invariant JSON status", flush=True)
         check_broker_signals(command, root)
@@ -1685,7 +1691,9 @@ def check(binary, root, service_manager=False):
         denied = launch("visitor", "plotting", "add-pool", "--name", "visitor", "--broker", second_address)
         assert pairing(denied, "second", second_address, "visitor", "plotter") == code
         run("relay", "approve", code, "--broker", second_address, code=1)
-        item, = json.loads(run("second", "approve", "--broker", second_address, "--json").stdout)["pending"]
+        pending = json.loads(run("second", "approve", "--broker", second_address, "--json").stdout)
+        assert pending["pool_id"] == json.loads(run("second", "members", "--json").stdout)["pool_id"]
+        item, = pending["pending"]
         run("second", "approve", item["request"], "--broker", second_address, code=1)
         run("second", "deny", item["request"], "--broker", second_address)
         assert "declined" in denied.finish(code=1) and not directories["visitor"].exists()

@@ -179,6 +179,7 @@ void help(std::string_view command)
     if (command == "create")
         std::cout << "Create this machine's pool and start its broker in the background.\n"
                      "  --name NAME             set the discovery name when creating a new pool\n"
+                     "  --start                 start the broker in the background (default)\n"
                      "  --no-start              create the pool for a per-job or manually managed broker\n";
     if (command == "invite")
         std::cout << "Create a private invitation for one machine. Transfer it privately.\n"
@@ -188,7 +189,8 @@ void help(std::string_view command)
                      "  --broker HOST:PORT      direct route when LAN discovery is unavailable\n"
                      "  --invitation FILE       enroll using a private invitation\n"
                      "  --name NAME             this machine's name on the broker\n"
-                     "  --interface NAME        network interface for discovery (repeatable)\n";
+                     "  --interface NAME        network interface for discovery (repeatable)\n"
+                     "  --discovery on|off      use LAN discovery for this pool\n";
     if (command == "plotting remove-pool")
         std::cout << "Stop assigning new plotting work to this pool. Accepted work finishes.\n";
     if (command.starts_with("plotting "))

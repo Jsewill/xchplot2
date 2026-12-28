@@ -13,6 +13,7 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use coin_protocol::Bytes32;
+use serde_json::{json, Value};
 
 #[derive(Args)]
 pub struct Settle {
@@ -21,6 +22,12 @@ pub struct Settle {
     /// Submit to the configured test node. Otherwise preview only.
     #[arg(long)]
     submit: bool,
+    /// Return exact transfers, network fees and the review ID as JSON.
+    #[arg(long)]
+    json: bool,
+    /// Submit only the exact transactions from this JSON review.
+    #[arg(long, requires_all = ["json", "submit"], value_name = "ID")]
+    if_quote: Option<String>,
     /// Choose a specific deposit when an invoice was funded more than once.
     #[arg(long, value_name = "COIN_ID")]
     coin: Option<String>,
@@ -33,6 +40,8 @@ pub struct Settle {
 pub struct Selection {
     coin: Option<Bytes32>,
     fee: Choice,
+    json: bool,
+    if_quote: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,27 +67,50 @@ fn describe(
     record: &Record,
     deposit: &Deposit,
     allowance: bool,
+    report: Option<(&mut Vec<Value>, Option<Bytes32>)>,
 ) -> Result<Option<fees::Pending>> {
     let asset = if allowance {
         Asset::Xch
     } else {
         record.order().offer().asset
     };
+    let pending = if deposit.spent {
+        None
+    } else {
+        node.pending(deposit.coin)?
+    };
+    let closed = if deposit.confirmed && deposit.spent {
+        Some(node.outcome(record.order(), deposit, allowance)?)
+    } else {
+        None
+    };
+    if let Some((rows, paired_with)) = report {
+        rows.push(json!({
+            "coin": deposit.coin.coin_id().to_string(), "amount": asset.units(deposit.coin.amount),
+            "pairedWith": paired_with.map(|id| id.to_string()),
+            "asset": asset.label(), "allowance": allowance, "spent": deposit.spent,
+            "confirmed": deposit.confirmed, "undoUntil": deposit.undo_until,
+            "expired": deposit.seconds_left == 0,
+            "pending": pending.map(|p| p.spend_bundle_name.to_string()),
+            "paid": closed.as_ref().map(|c| asset.units(c.paid)),
+            "returned": closed.as_ref().map(|c| asset.units(c.returned)),
+            "fee": pending.map(|p| p.fee).or_else(|| closed.map(|c| c.fee)).map(|v| Asset::Xch.units(v)),
+        }));
+        return Ok(pending);
+    }
     let kind = if allowance { "Fee allowance" } else { "Coin" };
     println!(
         "  {kind} {} · {}",
         deposit.coin.coin_id(),
         asset.display(deposit.coin.amount)
     );
-    if !deposit.spent {
-        if let Some(pending) = node.pending(deposit.coin)? {
-            println!(
-                "  Pending on your node · {} · network fee {}. Awaiting a block.",
-                pending.spend_bundle_name,
-                Asset::Xch.display(pending.fee)
-            );
-            return Ok(Some(pending));
-        }
+    if let Some(pending) = pending {
+        println!(
+            "  Pending on your node · {} · network fee {}. Awaiting a block.",
+            pending.spend_bundle_name,
+            Asset::Xch.display(pending.fee)
+        );
+        return Ok(Some(pending));
     }
     if let Some(height) = deposit.undo_until {
         println!("  Buyer can undo before transaction block {height}. Plotting has not started for this deposit.");
@@ -86,8 +118,7 @@ fn describe(
         println!("  Included in a block · waiting for confirmation. Do not submit again.");
     } else if !deposit.confirmed {
         println!("  Waiting for confirmation. Do not pay again.");
-    } else if deposit.spent {
-        let closed = node.outcome(record.order(), deposit, allowance)?;
+    } else if let Some(closed) = closed {
         println!(
             "  Settled · provider {} · refund {} · network fee {}",
             asset.display(closed.paid),
@@ -102,15 +133,49 @@ fn describe(
     Ok(None)
 }
 
-pub fn status(ctx: &ContextHost, id: Option<&str>, check_chain: bool) -> Result<()> {
-    if id.is_none() {
+fn checked_invoices(node: &Node, record: &Record) -> Result<Vec<Value>> {
+    let tickets = invoices(record)?;
+    let payments = node.lookup(&tickets)?;
+    let mut reports = Vec::new();
+    for (ticket, invoice) in tickets.iter().zip(payments) {
+        let mut deposits = Vec::new();
+        for source in sources(&invoice, ticket) {
+            describe(
+                node,
+                record,
+                source.deposit,
+                source.allowance_only,
+                Some((&mut deposits, None)),
+            )?;
+            if let Some(note) = source.attached {
+                describe(
+                    node,
+                    record,
+                    note,
+                    true,
+                    Some((&mut deposits, Some(source.deposit.coin.coin_id()))),
+                )?;
+            }
+        }
+        reports.push(json!({
+            "expected": ticket.order.offer().asset.units(ticket.amount),
+            "separateAllowance": ticket.fee_note.is_some(),
+            "duplicate": invoice.payments.len() > 1 || invoice.allowances.len() > 1,
+            "deposits": deposits
+        }));
+    }
+    Ok(reports)
+}
+
+pub fn status(ctx: &ContextHost, id: Option<&str>, check_chain: bool, json: bool) -> Result<()> {
+    if id.is_none() && !json {
         super::relay::status(ctx)?;
     }
-    list(ctx, id, check_chain, false).map(|_| ())
+    list(ctx, id, check_chain, false, json).map(|_| ())
 }
 
 pub fn guided(ctx: &ContextHost) -> Result<()> {
-    let orders = list(ctx, None, false, true)?;
+    let orders = list(ctx, None, false, true, false)?;
     if orders.is_empty() {
         return Ok(());
     }
@@ -159,7 +224,7 @@ pub fn guided(ctx: &ContextHost) -> Result<()> {
         _ => bail!("Choose one of the actions above or press q to leave."),
     })?;
     match choice {
-        1 => status(ctx, Some(&id), true),
+        1 => status(ctx, Some(&id), true, false),
         2 | 6 => process(
             ctx,
             &Node::open(ctx)?,
@@ -209,12 +274,14 @@ fn list(
     id: Option<&str>,
     check_chain: bool,
     brief: bool,
+    json: bool,
 ) -> Result<Vec<(&'static str, Bytes32)>> {
     let node = if check_chain {
         Some(Node::open(ctx)?)
     } else {
         None
     };
+    let mut records = Vec::new();
     let mut orders = Vec::new();
     let command = ctx.command();
     let time = now();
@@ -281,6 +348,32 @@ fn list(
             } else {
                 "in progress"
             };
+            if json {
+                let buyer = r.local.as_ref();
+                records.push(serde_json::json!({
+                    "id": order_id.to_string(), "role": role, "state": state,
+                    "unit": unit, "members": order.members(), "accepted": r.completed.len(),
+                    "total": order.units(), "payment": order.payment,
+                    "authorized": asset.units(accepted), "price": asset.units(order.group_price()?),
+                    "asset": asset.label(), "assetId": asset.identifier(), "cost": asset.units(order.total()?),
+                    "allowance": Asset::Xch.units(order.fee_allowance), "delivery": order.deliver_by,
+                    "claim": order.deadline()?, "receipts": buyer.map(|b|b.delivered_receipts),
+                    "unacknowledged": pending_reply, "payout": address(order.offer().payout),
+                    "refund": address(order.refund), "format": order.offer().plot_format,
+                    "provider": hex::encode(order.offer().provider.to_bytes()), "strength":order.offer().strength,
+                    "perMember": asset.units(order.offer().price),
+                    "continuous": r.awaiting_close,
+                    "reservation": r.reservation.as_ref().map(|s| s.body.reserved_until),
+                    "verified": buyer.map(|b| b.files.len()),
+                    "proofs": buyer.map(|b| b.files.iter().map(|file|file.proofs).sum::<u64>()),
+                    "handoff": buyer.is_some_and(|b| b.handoff.is_some()),
+                    "invoices": node.as_ref().map(|n|checked_invoices(n, &r)).transpose()?,
+                    "canStop": !r.finished() && !r.cancelled && r.available(time),
+                    "canResume": buyer.is_some() && !r.cancelled && (pending_reply || !r.finished()
+                        && (r.available(time) || r.reservation.is_none() && time < order.offer().expires && time < order.deliver_by))
+                }));
+                continue;
+            }
             if brief {
                 println!(
                     "  {}   {} · {role} · {state}\n      {} of {} {unit}s · {} authorized",
@@ -395,7 +488,7 @@ fn list(
                         .map(|d| (d, false))
                         .chain(invoice.allowances.iter().map(|d| (d, true)))
                     {
-                        let pending = describe(node, &r, deposit, allowance)?;
+                        let pending = describe(node, &r, deposit, allowance, None)?;
                         if pending.is_none()
                             && deposit.undo_until.is_some()
                             && r.local.is_some()
@@ -417,6 +510,14 @@ fn list(
             id.is_none(),
             "No matching order. Check the ID, --network and --profile."
         );
+    }
+    if json {
+        println!(
+            "{}",
+            json!({"network":ctx.network, "profile":ctx.profile, "orders":records, "chain":check_chain,
+                "relay": if id.is_none() { super::relay::report(ctx)? } else { None }})
+        );
+    } else if orders.is_empty() {
         println!("No orders in this profile. Try {command} demo.");
     } else if !check_chain && !brief {
         let filter = id.map(|s| format!(" {s}")).unwrap_or_default();
@@ -459,6 +560,7 @@ pub fn confirm_prepaid(
             Selection {
                 coin: Some(coin.coin_id()),
                 fee: Choice::Auto,
+                ..Selection::default()
             },
         )?;
     }
@@ -504,6 +606,10 @@ pub fn confirm_prepaid(
 }
 
 pub fn settle(ctx: &ContextHost, args: Settle, purpose: Purpose) -> Result<()> {
+    ensure!(
+        !args.json || !args.submit || args.if_quote.is_some(),
+        "Review the transactions without --submit first, then use --if-quote with the returned ID."
+    );
     let role = if purpose == Purpose::Payout {
         "provider"
     } else {
@@ -530,6 +636,8 @@ pub fn settle(ctx: &ContextHost, args: Settle, purpose: Purpose) -> Result<()> {
         Selection {
             coin,
             fee: args.fee,
+            json: args.json,
+            if_quote: args.if_quote,
         },
     )
 }
@@ -604,6 +712,7 @@ fn action<'a>(
     index: usize,
     purpose: Purpose,
     key: &'a chia_bls::SecretKey,
+    explain: bool,
 ) -> Result<Option<(Action<'a>, u64)>> {
     let deposit = source.deposit;
     if deposit.spent {
@@ -619,11 +728,15 @@ fn action<'a>(
     let id = short(record.id()?);
     if purpose == Purpose::Undo {
         if wrong || deposit.seconds_left == 0 {
-            println!("  Use market refund {id} to review this deposit.");
+            if explain {
+                println!("  Use market refund {id} to review this deposit.");
+            }
             return Ok(None);
         }
         if deposit.undo_until.is_none() {
-            println!("  The undo window closed. To stop further work use market cancel {id}. Refund available from {}.", when(ticket.deadline));
+            if explain {
+                println!("  The undo window closed. To stop further work use market cancel {id}. Refund available from {}.", when(ticket.deadline));
+            }
             return Ok(None);
         }
         return Ok(Some((Action::Undo(key), 0)));
@@ -638,31 +751,41 @@ fn action<'a>(
     }
     if purpose == Purpose::Refund {
         if !wrong && deposit.seconds_left > 0 {
-            println!(
-                "  Refund available from {} by chain time",
-                when(ticket.deadline)
-            );
+            if explain {
+                println!(
+                    "  Refund available from {} by chain time",
+                    when(ticket.deadline)
+                );
+            }
             return Ok(None);
         }
         return Ok(Some((Action::Refund, 0)));
     }
     if wrong {
-        println!("  Incorrect amount. The buyer can reclaim it with market refund {id}.");
+        if explain {
+            println!("  Incorrect amount. The buyer can reclaim it with market refund {id}.");
+        }
         return Ok(None);
     }
     if deposit.seconds_left == 0 {
-        println!("  The payment deadline passed. The deposit can be reclaimed by the buyer.");
+        if explain {
+            println!("  The payment deadline passed. The deposit can be reclaimed by the buyer.");
+        }
         return Ok(None);
     }
     if source.allowance_only {
-        println!(
-            "  No matching CAT payment. The buyer can recover this allowance after the deadline."
-        );
+        if explain {
+            println!(
+                "  No matching CAT payment. The buyer can recover this allowance after the deadline."
+            );
+        }
         return Ok(None);
     }
     if order.payment == Payment::Wallet {
         let Some(entry) = record.completed.get(index) else {
-            println!("  Waiting for the buyer's receipt.");
+            if explain {
+                println!("  Waiting for the buyer's receipt.");
+            }
             return Ok(None);
         };
         if entry.acceptance.body.deposit != deposit.coin {
@@ -708,6 +831,8 @@ pub fn process(
     let id = short(record.id()?);
     let mut matched = false;
     let mut spends = Vec::new();
+    let mut deposits = Vec::new();
+    let mut transactions = Vec::new();
     let tickets = invoices(record)?;
     let payments = node.lookup(&tickets)?;
     let mut coin = selection.coin;
@@ -726,6 +851,7 @@ pub fn process(
                 .filter(|d| d.deposit.undo_until.is_some())
                 .collect();
             if candidates.len() > 1 {
+                ensure!(!selection.json, "Several deposits can be returned. Check the order on your node and choose one coin.");
                 println!("Several deposits can be returned. Choose just one.");
                 for (i, source) in candidates.iter().enumerate() {
                     let funding = source.deposit.coin;
@@ -751,16 +877,39 @@ pub fn process(
                 continue;
             }
             matched = true;
-            let mut pending = describe(node, record, deposit, source.allowance_only)?;
+            let mut pending = describe(
+                node,
+                record,
+                deposit,
+                source.allowance_only,
+                selection.json.then_some((&mut deposits, None)),
+            )?;
             if let Some(note) = source.attached {
-                let attached = describe(node, record, note, true)?;
+                let attached = describe(
+                    node,
+                    record,
+                    note,
+                    true,
+                    selection
+                        .json
+                        .then_some((&mut deposits, Some(funding.coin_id()))),
+                )?;
                 if let Some(also) = attached {
                     ensure!(pending.is_none_or(|p| p.spend_bundle_name == also.spend_bundle_name),
                         "The CAT and allowance have different pending transactions. Wait for confirmation.");
                     pending = Some(also);
                 }
             }
-            let Some((action, pay)) = action(record, ticket, &source, index, purpose, &key)? else {
+            let Some((action, pay)) = action(
+                record,
+                ticket,
+                &source,
+                index,
+                purpose,
+                &key,
+                !selection.json,
+            )?
+            else {
                 continue;
             };
             let mut fee = selection.fee;
@@ -772,10 +921,14 @@ pub fn process(
                     }
                     fee = Choice::Fast;
                 } else if !matches!(fee, Choice::Fast | Choice::Fixed(_)) {
-                    println!("  Already pending. To review a higher fee for this same payment, add --fee fast --coin {}.", funding.coin_id());
+                    if !selection.json {
+                        println!("  Already pending. To review a higher fee for this same payment, add --fee fast --coin {}.", funding.coin_id());
+                    }
                     continue;
                 }
-                println!("  Replacing the pending transaction. Only one can confirm.");
+                if !selection.json {
+                    println!("  Replacing the pending transaction. Only one can confirm.");
+                }
             }
             let deadline = match purpose {
                 Purpose::Undo => {
@@ -798,6 +951,20 @@ pub fn process(
             let quote = fees::price(ticket, source.funds(), action, &key, rates, fee, pending)?;
             let asset = source.asset(ticket);
             let change = funding.amount - pay - if asset == Asset::Xch { quote.fee } else { 0 };
+            if selection.json {
+                transactions.push(json!({
+                    "id": quote.bundle.name().to_string(), "coin": funding.coin_id().to_string(),
+                    "allowanceCoin": source.attached.map(|n| n.coin.coin_id().to_string()),
+                    "asset": asset.label(), "paid": asset.units(pay), "returned": asset.units(change),
+                    "feeChange": source.attached.map(|n| Asset::Xch.units(n.coin.amount - quote.fee)),
+                    "fee": Asset::Xch.units(quote.fee), "feeTarget": quote.target(),
+                    "warning": quote.warning(order.offer().network),
+                    "replaces": pending.map(|p| p.spend_bundle_name.to_string()),
+                    "undoUntil": deposit.undo_until,
+                }));
+                spends.push((quote, deadline));
+                continue;
+            }
             println!(
                 "  To provider  {}  {}",
                 asset.display(pay),
@@ -822,17 +989,51 @@ pub fn process(
     if !matched {
         bail!("No matching deposit on this node. Check the network, amount, asset and transaction status. Do not pay twice.")
     }
+    if purpose == Purpose::Undo {
+        ensure!(spends.len() <= 1, "Ambiguous deposit. Nothing submitted.");
+    }
+    let total = spends.iter().try_fold(0u64, |sum, (q, _)| {
+        sum.checked_add(q.fee).context("Total fees are too large")
+    })?;
+    if selection.json {
+        let mut review = json!({
+            "market":true, "network":ctx.network, "profile":ctx.profile, "orderId":record.id()?.to_string(),
+            "settlement": match purpose { Purpose::Undo => "undo", Purpose::Refund => "refund", Purpose::Payout => "payout" },
+            "transactions":transactions, "totalFee":Asset::Xch.units(total),
+            "asset":order.offer().asset.label(), "assetId":order.offer().asset.identifier(),
+            "payout":address(order.offer().payout), "refund":address(order.refund),
+            "claim":order.deadline()?, "allowance":Asset::Xch.units(order.fee_allowance),
+        });
+        // A submission must match every reviewed spend, including the coin set,
+        // fees, replacements and recipients. Recompute all before sending any.
+        let quote = (!spends.is_empty())
+            .then(|| commitment("local-settlement", &review))
+            .transpose()?;
+        if let Some(expected) = selection.if_quote {
+            ensure!(quote.is_some_and(|id| id.to_string() == expected),
+                "The deposits, transfers or fees changed. Nothing was submitted. Review the current order and network fees.");
+        }
+        review["quote"] = json!(quote.map(|id| id.to_string()));
+        review["deposits"] = json!(deposits);
+        if matches!(submission, Submission::Submit) {
+            let mut submitted = Vec::new();
+            for (quote, deadline) in spends {
+                let tx = node.submit(&quote.bundle, deadline).context(
+                    "Check the order on your node before retrying. Earlier transfers may have been submitted.")?;
+                submitted.push(tx.to_string());
+            }
+            review["submitted"] = json!(submitted);
+        }
+        println!("{review}");
+        return Ok(());
+    }
     if spends.is_empty() {
         return Ok(());
     }
     if purpose == Purpose::Undo {
-        ensure!(spends.len() == 1, "Ambiguous deposit. Nothing submitted.");
         println!("Undo returns this deposit less the network fee to your refund address. The transaction must confirm in time.");
     }
     if spends.len() > 1 {
-        let total = spends.iter().try_fold(0u64, |sum, (q, _)| {
-            sum.checked_add(q.fee).context("Total fees are too large")
-        })?;
         println!(
             "{} transactions · network fees in total {}",
             spends.len(),

@@ -50,7 +50,7 @@ pub fn label(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn alias(name: &str) -> Result<()> {
+pub(super) fn alias(name: &str) -> Result<()> {
     ensure!(
         name.len() <= 48
             && name

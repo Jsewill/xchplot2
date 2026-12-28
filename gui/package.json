@@ -1,0 +1,26 @@
+{
+  "name": "xchplot2-gui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "dev": "vite --host 127.0.0.1",
+    "tauri": "tauri",
+    "android:init": "tauri android init --ci --skip-targets-install && node mobile/android.mjs",
+    "ios:init": "tauri ios init --ci --skip-targets-install && node mobile/ios.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-barcode-scanner": "^2.5.3",
+    "@tauri-apps/plugin-notification": "^2.8.1",
+    "svelte": "^5.63.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.4.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "svelte-check": "^4",
+    "typescript": "^6",
+    "vite": "^8.4.6"
+  }
+}

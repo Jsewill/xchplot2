@@ -3474,6 +3474,29 @@ void dashboard_large_farm()
     fill.fill(returned, false);
     require(returned.progress && returned.progress == updated.progress && returned.metrics[1].value == "Members on disk",
         "a fresh audit failed to restore live progress after a drive outage");
+
+    namespace json = group_grow::farm::inventory_detail;
+    frame.ledger[0] = {"C:\\private\\disk 1\\", "offline", false, {}, {}, {}, {}, 1, 2};
+    frame.ledger[1].path = "/private/" + std::string(92, 'x') + "\xc3\xa9-long";
+    frame.ledger[2].path = "/private/\xff";
+    std::ostringstream record;
+    write_dashboard_json(record, frame, nullptr, "large-farm");
+    auto const report = profile_detail::JsonReader(record.view()).read();
+    auto const& drives = json::required_field(report, "destinations").items;
+    require(json::string(report, "jobId") == "large-farm" && drives.size() == 24 &&
+        json::integer(report, "omittedDestinations") == 270 - drives.size(),
+        "local progress lost the job or miscounted destinations outside the display limit");
+    require(json::string(drives[0], "label") == "disk 1" && json::string(drives[0], "state") == "offline" &&
+        json::boolean(drives[0], "attention") && json::string(drives[0], "action") == frame.ledger[0].action() &&
+        json::required_field(drives[0], "members").kind == profile_detail::Json::null &&
+        json::required_field(drives[0], "files").kind == profile_detail::Json::null &&
+        json::integer(drives[0], "plannedFiles") == 1 && json::integer(drives[0], "plannedMembers") == 2,
+        "local progress confused unavailable drive counts with observed or planned work");
+    require(json::string(drives[1], "label") == std::string(92, 'x') + "..." &&
+        json::string(drives[2], "label") == "Drive" && !json::boolean(drives[2], "attention") &&
+        !profile_detail::field(drives[2], "action") && !profile_detail::field(drives[2], "path") &&
+        json::integer(drives[2], "files") == 0 && json::integer(drives[2], "members") == 0,
+        "local progress lost a zero count or exposed more than a short display label");
 }
 
 void dashboard_scratch_projection()

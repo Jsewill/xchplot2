@@ -26,6 +26,7 @@
 #include "host/GroupConstructionCache.hpp"
 #include "host/GroupScratchHistory.hpp"
 #include "host/GroupDashboardFeed.hpp"
+#include "host/GroupDashboardJson.hpp"
 #include "host/GroupDashboardWeb.hpp"
 #include "host/GroupFarmProgress.hpp"
 #include "host/GroupFarmMigration.hpp"
@@ -461,10 +462,10 @@ public:
     explicit ProgressReporter(Arguments const& args, std::string const& job = {}, std::optional<uint64_t> deadline = {},
         std::string unscoped_log = {}, std::span<group_grow::farm::FarmingLogSampler const> migration_logs = {},
         std::string status_command = {}, std::shared_ptr<ProgressRegistry> ongoing = {})
-        : args_(args), unscoped_log_(std::move(unscoped_log)), status_command_(std::move(status_command)), farm_deadline_(deadline.value_or(0))
+        : args_(args), job_id_(job), unscoped_log_(std::move(unscoped_log)), status_command_(std::move(status_command)), farm_deadline_(deadline.value_or(0))
     {
         if (args.parent_progress) { state = args.parent_progress; return; }
-        if ((!args.progress && job.empty()) || args.command.empty()) return;
+        if ((!args.progress && !args.progress_json && job.empty()) || args.command.empty()) return;
         retain_display_ = bool(ongoing);
         state = ongoing ? std::move(ongoing) : std::make_shared<ProgressRegistry>();
         if (!job.empty())
@@ -530,7 +531,9 @@ public:
 #endif
             auto next_sample = std::chrono::steady_clock::now();
             std::unique_lock lock(mutex_);
-            while (!stopped_)
+            // A short job can publish everything between two samples. Report the
+            // final counters while the registry still owns the job and readers.
+            while (!stopped_ || args_.progress_json)
             {
                 bool const was_drawn = args_.dashboard && args_.dashboard->active();
                 bool const keys = args_.dashboard && args_.dashboard->foreground_keys();
@@ -546,7 +549,7 @@ public:
                     if (args_.compute_session) pairing.update(*args_.dashboard, *args_.compute_session);
                 }
 #endif
-                if (std::chrono::steady_clock::now() < next_sample)
+                if (!stopped_ && std::chrono::steady_clock::now() < next_sample)
                 {
                     if (keys) args_.dashboard->draw(frame);
                     wake_.wait_until(lock, args_.dashboard ? std::min(next_sample,std::chrono::steady_clock::now()+std::chrono::milliseconds(100)) : next_sample,
@@ -555,7 +558,7 @@ public:
                 }
                 next_sample = std::chrono::steady_clock::now()+std::chrono::seconds(1);
                 bool const observing = state->feed && state->feed->wants_frame();
-                if (!drawn && !observing && !args_.progress) continue;
+                if (!drawn && !observing && !args_.progress && !args_.progress_json) continue;
                 std::array<size_t, size_t(Phase::count)> counts{};
                 std::array<uint64_t, size_t(Phase::count)> read{}, written{}, elapsed{};
                 {
@@ -580,9 +583,10 @@ public:
                 auto const generating = counts[size_t(Phase::generate)];
                 auto const generation_wait = generating && shared && args_.dashboard_job
                     ? args_.dashboard_job->generation_wait() : std::string{};
-                if ((drawn || observing) && args_.dashboard_job)
+                if ((drawn || observing || args_.progress_json) && args_.dashboard_job)
                 {
                     frame = {};
+                    frame.collect_details = args_.progress_json;
                     frame.title = args_.command+"   "+file_io::path_text(args_.target.filename());
                     using Frame = group_grow::DashboardFrame;
                     auto const generated = state->generated.load(), assembled = state->members.load(), received = state->received_bytes.load();
@@ -682,9 +686,16 @@ public:
                         frame.add(Frame::farm, "Reader calibration", range + " " + std::string(scope.coverage(members, members)) +
                             "   " + scope.host_name + "   " + scope.captured_at, Frame::Section::farm_reader);
                     }
+                    if (args_.progress_json)
+                    {
+                        group_grow::DashboardCounters counters{generated, assembled, received,
+                            waits ? progress_waits(waits, true) : generation_wait};
+                        group_grow::dashboard_record(frame, &counters, job_id_);
+                    }
                     if (observing) state->feed->publish(frame);
                     if (drawn) args_.dashboard->draw(frame);
                 }
+                if (stopped_) break;
                 if (!drawn && args_.progress && active && (in_place || counts != previous || now - last >= std::chrono::seconds(5)))
                 {
                     std::osyncstream out(std::cerr);
@@ -779,7 +790,7 @@ public:
     ~ProgressReporter() { finish(); }
 private:
     Arguments const& args_;
-    std::string unscoped_log_, status_command_;
+    std::string job_id_, unscoped_log_, status_command_;
     std::atomic<uint64_t> farm_deadline_;
     std::mutex reader_mutex_;
     std::span<group_grow::farm::FarmingLogSampler const> migration_logs_;
@@ -10326,6 +10337,7 @@ struct FarmingWriterWorkspace
 };
 struct FarmingRun
 {
+    std::string fill_scope;
     struct RolloverForecast
     {
         struct File
@@ -13936,6 +13948,35 @@ void check_farming_scratch(Arguments const& args, FarmingJob const& job, Farming
         "Select fewer temporary directories or allow more RAM.");
 }
 
+std::string farming_file_stamp(stream_state::Stamp const& stamp)
+{
+    std::ostringstream out;
+    out << stamp.device << ':' << stamp.inode << ':' << stamp.bytes << ':' << stamp.mtime << ':' << stamp.ctime
+        << ':' << stamp.mtime_ns << ':' << stamp.ctime_ns;
+    return out.str();
+}
+std::string farming_fill_scope(FarmingJob const& job, std::span<std::string const> identities)
+{
+    // Keep the same binding when a busy coordinator accepts a queued
+    // extension. Every new directory must still have its reviewed identity.
+    auto scope = group_grow::farming_control_native_digest((job.pending ? "recover/" : "fill/") +
+        (job.saved ? job.digest : "new"), identities);
+    if (job.preview) scope = stream_state::digest(scope + "/" + job.preview->digest);
+    return scope;
+}
+void check_farming_fill_scope(Arguments const& args, std::string const& scope)
+{
+    require(args.expected_scope.empty() || args.expected_scope == scope,
+        "The selected drives or saved job changed after preview. Review the current destinations before starting.");
+}
+constexpr char unreviewed_farming_update[] =
+    "An update is pending. Check status and apply or cancel the request before reviewing this fill.";
+bool reviewed_farming_revision(Arguments const& args, FarmingJob const& job)
+{
+    // An explicit resume can finish publishing exactly the checked revision.
+    // It cannot combine that recovery with a new policy or a drive move.
+    return !job.pending || (args.resume_set && args.resume && args.from_plan.empty() && !job.changed && !job.progress_source);
+}
 std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys const* keys, FarmingJob const& job,
     std::vector<std::unique_ptr<DirectoryLock>>& held_locks, group_grow::FarmingParentBindings* parents = nullptr)
 {
@@ -14038,6 +14079,14 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         }
     }
     probes = {};
+    // Bind review to native destinations and job revision, not a transient
+    // free-space figure. Capacity and writer admission are still checked below.
+    if ((args.plan_only && args.json) || (!args.expected_scope.empty() && args.farm_action.empty()))
+    {
+        run->fill_scope = farming_fill_scope(job, identities);
+        if (args.repair_only) run->fill_scope = stream_state::digest("repair/" + run->fill_scope);
+        if (args.repair_damaged.empty()) check_farming_fill_scope(args, run->fill_scope);
+    }
     run->all_replicas = missing.empty();
     bool const allow_absent = args.plan_only ||
         (args.allow_missing && job.saved && job.saved->fixed_extent && !job.changed && !run->unpublished_plan);
@@ -14341,9 +14390,17 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
     if (!fresh_writer) inspect_existing_outputs();
     file_io::Stat selected{};
     if (!args.repair_damaged.empty())
+    {
         require(!file_io::inspect_link(args.repair_damaged, &selected) && file_io::is_regular(selected.st_mode) &&
             selected.st_nlink == 1, "--repair-damaged needs a readable, single-link file. "
             "If it was already preserved, resume with --repair-only.");
+        if (!run->fill_scope.empty())
+        {
+            run->fill_scope = stream_state::digest(run->fill_scope + "/" + farming_file_stamp(stream_state::stamp(selected)));
+            require(args.expected_scope.empty() || args.expected_scope == run->fill_scope,
+                "The damaged file or its job changed after preview. Inspect the current file before repairing it.");
+        }
+    }
     if (previous && keys && std::any_of(run->lanes.begin(), run->lanes.end(), [](auto const& lane) { return lane.identity_scan; }))
     {
         FarmingMigrationOutputs migrated(job, args, run->metadata);
@@ -14951,6 +15008,11 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             run->bound_directories, control_bindings, {}, job.relocation_metadata);
         auto const records = mailbox.records();
         if (before_move) require_settled(records);
+        if (!run->fill_scope.empty() && (!reviewed_farming_revision(args, job) || mailbox.has_pending(records)))
+        {
+            require(args.expected_scope.empty(), unreviewed_farming_update);
+            run->fill_scope.clear();
+        }
         run->controls = group_grow::farming_control_view(run->state, records, run->observe_controls(mailbox));
         run->check_damaged_repair(args);
     };
@@ -15339,12 +15401,14 @@ void save_farming_review(Arguments const& args, FarmingJob const& job, FarmingRu
     if (job.saved && job.saved->capacity_fill && !job.migration_managed) keys.emplace(saved_farming_keys(*job.saved));
     job.check(); run.check({}, 0, {}, keys ? &*keys : nullptr);
     auto text = farming_review_text(args, job, run.state);
-    text += stream_state::digest(text) + '\n';
+    auto const digest = stream_state::digest(text);
+    text += digest + '\n';
     group_grow::check_farming_state_size(text.size(), args.max_ram);
     uint64_t const serialization_memory = sum(run.metadata, product(text.capacity(), 4));
     require(serialization_memory < args.max_ram, "saved farming preview serialization exceeds --max-host-ram");
     run.planning_peak = std::max(run.planning_peak, serialization_memory);
     save_farming_export(args.save_plan, text);
+    if (!run.fill_scope.empty()) run.fill_scope = stream_state::digest(run.fill_scope + "/" + digest);
 }
 std::string json_string(std::string_view value)
 {
@@ -15395,6 +15459,28 @@ void farming_update_arguments(Arguments& args, group_grow::FarmingUpdate const& 
     if (update.profile) static_cast<group_grow::FarmingProfileMetadata&>(*profile) = *update.profile;
     profile->config = update.config; args.farming_profile = std::move(profile);
 }
+std::string control_scope(FarmingJob const& job, std::string const& digest,
+    std::span<group_grow::FarmingUpdateRecord const> records)
+{
+    // The saved plan binds the native members. Mounts can trade names
+    // between status and a targeted control, so bind their current order too.
+    std::ostringstream out;
+    out << "control/" << job.digest << '/' << digest << '/' << job.pending << '\n';
+    for (auto const& path : job.directories) out << std::quoted(file_io::path_text(path)) << '\n';
+    for (auto const& record : records)
+        if (!record.receipt || !group_grow::farming_update_terminal(record.receipt->status))
+            out << record.digest << '\n';
+    return stream_state::digest(out.str());
+}
+void check_control_scope(Arguments const& args, FarmingJob const& job, FarmingUpdateMailbox const& mailbox)
+{
+    if (args.expected_scope.empty()) return;
+    require(!mailbox.terminal(), "The saved job is retired. Refresh its status before changing it.");
+    auto const records = mailbox.records();
+    auto const controls = group_grow::farming_control_view(*job.saved, records, mailbox.control_state());
+    require(args.expected_scope == control_scope(job, controls.digest, records),
+        "The job, its controls or pending requests changed. Refresh its status before making another change.");
+}
 std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
 {
     require(job.saved && job.saved->capacity_fill && !job.migration_managed && args.relocations.empty(),
@@ -15415,6 +15501,7 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
     }
     require(mailbox.locked(), "another farming update is being applied; inspect status and retry after it completes");
     job.check();
+    if (!args.farm_action.empty()) check_control_scope(args, job, mailbox);
     auto const current = group_grow::load_farming_state(mailbox.manifest(), args.max_ram);
     auto const policy = group_grow::farming_policy_digest(*job.saved);
     if (!args.farm_action.empty())
@@ -15449,6 +15536,13 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
     }
     if (update.action == "pause" || update.action == "drain" || update.action == "resume" || update.action == "retire")
         return mailbox.submit_control(update.action, update.action_destinations);
+    if (!args.expected_scope.empty())
+    {
+        check_farming_fill_scope(args, farming_fill_scope(job, update.directory_identities));
+        // submit() can merge or replace an earlier intent. The preview
+        // covers only this request against the selected saved policy.
+        require(!group_grow::unfinished_farming_updates(mailbox.records()), unreviewed_farming_update);
+    }
     std::set<std::string> explicit_fields;
     auto explicit_field = [&](bool set, char const* field) { if (set) explicit_fields.insert(field); };
     explicit_field(args.k_set, "k"); explicit_field(args.strength_set, "strength");
@@ -15490,6 +15584,7 @@ int cancel_farming_update(Arguments const& args, FarmingJob const& job)
         "Another farming update is being applied. Nothing was cancelled. Check status DIR and retry after the update finishes");
     job.check();
     if (job.progress_source) check_move(mailbox);
+    check_control_scope(args, job, mailbox);
     bool const changed = mailbox.cancel();
     if (args.json)
         std::cout << "{\"farming_update\":true,\"status\":\"" << (changed ? "cancelled" : "none")
@@ -18086,6 +18181,13 @@ struct FarmingStandbyReport
 std::string farming_policy_summary(group_grow::FarmingState const& state)
 { return state.config.k == pos2gpu::plot_format::farming_k ? FarmingStandbyReport(state).summary() : std::string{}; }
 
+// A saved migration has a different scope from an ordinary fill on the same
+// drives. Bind both the original selection and any revalidated reader policy.
+std::string replot_fill_scope(ReplotInputs const& inputs)
+{
+    return stream_state::digest("replot/" + inputs.digest + "/" + inputs.policy_digest);
+}
+
 int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -18116,7 +18218,9 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
                 assessment.reasons.push_back("saved migration review would consume required prefix space");
             if (assessment.feasible)
             {
-                body = replot_review_text(inputs.review); body += stream_state::digest(body) + '\n';
+                body = replot_review_text(inputs.review);
+                inputs.digest = stream_state::digest(body);
+                body += inputs.digest + '\n';
                 check_farming_state_size(body.size(), args.max_ram);
             }
         }
@@ -18245,6 +18349,7 @@ int print_replot_review(Arguments& args, ReplotInputs inputs, bool saved)
             << ",\"live_readiness_checked\":false,\"feasible\":" << (metadata ? "null" : assessment.feasible ? "true" : "false")
             << ",\"physical_release_conditional\":true,\"farming_value_preserved\":null,\"old_effective_value\":\"unknown\",\"new_effective_value\":\"unknown\""
             << ",\"reclaim_before_bytes\":" << review.reclaim_before_bytes;
+        if (plan_saved || saved) std::cout << ",\"fill_scope\":" << json_string(replot_fill_scope(inputs));
         if (!metadata) write_scratch_allowance_json(std::cout, args);
         std::cout << ",\"projection\":";
         if (assessment.projection && assessment.feasible)
@@ -19409,9 +19514,10 @@ StatusComputeObservation inspect_status_compute(Arguments const& args, std::chro
 #endif
     return result;
 }
-void observe_status(Arguments const& args, group_grow::DashboardFrame frame)
+void observe_status(Arguments const& args, group_grow::DashboardFrame frame, std::string_view job_id = {})
 {
-    if (args.web) args.web->observe(frame);
+    if (args.progress_json) group_grow::dashboard_record(frame, nullptr, job_id);
+    else if (args.web) args.web->observe(frame);
     else args.dashboard->observe(std::move(frame));
 }
 group_grow::DashboardFrame status_dashboard(StatusDiagnosis const& diagnosis, StatusComputeObservation const& compute,
@@ -19641,7 +19747,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
                 "coordinator, construction and live compute availability", next, !unstarted};
             auto compute_args = args; compute_args.max_ram = args.max_ram / 8;
             auto compute = inspect_status_compute(compute_args, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.status_timeout_ms));
-            if (args.dashboard || args.web)
+            if (args.dashboard || args.web || args.progress_json)
             {
                 auto frame = status_dashboard(diagnosis,compute);
                 frame.state = unstarted ? "Not started" : "Needs attention";
@@ -19722,6 +19828,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         bool available = false, observed = false, account_backed = false;
     };
     std::vector<Status> destinations;
+    std::optional<size_t> job_directory;
     uint64_t retained = sum(farming_state_retained_memory(*job.saved), product(farming_state_retained_memory(state), 3));
     for (auto const& directory : state.directories)
         retained = sum(retained, product(directory.grant_extents.capacity(), sizeof(uint16_t)));
@@ -19845,6 +19952,12 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             require(group_grow::farming_metadata_memory_bound(directory) < observation_memory,
                 "status native metadata pins exceed --max-host-ram; use a larger inspection budget");
             group_grow::FarmingMetadataDirectory metadata(directory, job.legacy_metadata);
+            // A preview can name proposed additions or detached replicas.
+            // Offer a selector only for a native member carrying this revision.
+            if (args.json && !job_directory && group_grow::farming_member(d))
+                for (auto const* name : {"grow-farm.plan", "grow-farm.plan.next"})
+                    if (auto const* copy = job.find_copy(metadata.path / name); copy && copy->stamp && copy->digest == job.digest)
+                        job_directory = lane;
             status.account_backed = bool(metadata.account_pin);
             status.owner = group_grow::observe_farming_owner(metadata, state, lane, observation_memory,
                 native_bindings[lane] ? std::optional(native_bindings[lane]->source_identity) : std::nullopt);
@@ -20096,6 +20209,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
     try { job.check(); }
     catch (std::runtime_error const& error)
     {
+        job_directory.reset();
         incomplete = true;
         for (auto& status : destinations) if (status.available)
         {
@@ -20255,7 +20369,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
         (files == 1 ? " published file" : " published files");
     if (missing_files) outputs += "   " + std::to_string(missing_files) + (missing_files == 1 ? " missing file" : " missing files");
     if (unknown) outputs += "   " + std::to_string(unknown) + (unknown == 1 ? " destination unobserved" : " destinations unobserved");
-    if (args.dashboard || args.web)
+    if (args.dashboard || args.web || args.progress_json)
     {
         using Frame=group_grow::DashboardFrame;
         auto frame=status_dashboard(diagnosis,compute,outputs);
@@ -20324,7 +20438,7 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
             }
         }
         if (args.status_inspect) frame.add(Frame::farm, "Controller recovery", recovery.detail(), Frame::Section::farm_status);
-        observe_status(args, std::move(frame));
+        observe_status(args, std::move(frame), state.job_id);
         if (!args.json) return incomplete ? 2 : 0;
     }
     if (args.json)
@@ -20342,6 +20456,12 @@ int print_farming_status_once(Arguments args, ReplotContentCache* content_cache 
                 [](auto const& destination) { return destination.owner.checked; }) ? "true" : "false")
             << ",\"control\":" << json_string(controls.control) << ",\"saved_control\":" << json_string(state.control)
             << ",\"control_digest\":" << json_string(controls.digest);
+        if (job_directory && !job.migration_managed)
+        {
+            std::cout << ",\"job_directory\":" << json_string(destinations[*job_directory].directory);
+            if (!job.progress_source && state.capacity_fill && update_status != "unavailable")
+                std::cout << ",\"control_scope\":" << json_string(control_scope(job, controls.digest, updates));
+        }
         print_farming_control_conflicts(controls);
         std::cout
             << ",\"update_status\":" << json_string(update_status) << ",\"update_reason\":" << json_string(update_reason)
@@ -20486,7 +20606,7 @@ template <typename Observe> int print_watched_status(Arguments const& args, Obse
         catch (std::runtime_error const& error)
         {
             if (!args.status_watch || !observed || !retry_unavailable) throw;
-            if (args.dashboard || args.web)
+            if (args.dashboard || args.web || args.progress_json)
             {
                 using Frame = group_grow::DashboardFrame;
                 Frame frame;
@@ -21725,6 +21845,13 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args, bool chang
         return;
     }
     std::cout << "{\"farming_plan\":true";
+    if (!run.migration_managed && (!args.plan_only || run.previous_destinations))
+        std::cout << ",\"job_id\":" << json_string(run.state.job_id);
+    if (args.plan_only && !run.migration_managed)
+    {
+        std::cout << ",\"existing_job\":" << (run.previous_destinations ? "true" : "false");
+        if (!run.fill_scope.empty()) std::cout << ",\"fill_scope\":" << json_string(run.fill_scope);
+    }
     if (auto action = run.unavailable_action(); !action.empty()) std::cout << ",\"next_action\":" << json_string(action);
     if (!checkpoint_summary.empty())
         std::cout << ",\"reader_checkpoint_bytes\":" << checkpoint_bytes
@@ -21952,13 +22079,6 @@ int save_harvester_profile(Arguments const& args, bool report = true, group_grow
     return 0;
 }
 #ifdef XCHPLOT2_GROUP_COMMANDS
-std::string calibration_stamp(stream_state::Stamp const& stamp)
-{
-    std::ostringstream out;
-    out << stamp.device << ':' << stamp.inode << ':' << stamp.bytes << ':' << stamp.mtime << ':' << stamp.ctime
-        << ':' << stamp.mtime_ns << ':' << stamp.ctime_ns;
-    return out.str();
-}
 class CalibrationInput
 {
 public:
@@ -22034,7 +22154,7 @@ int reader_calibration_worker(Arguments const& args)
         pos2gpu::check_plot_file_structure_bounded(input.reader_path(), cap.enforced_bytes, [&] { check_cancel(args); });
         input.check();
         std::cout << "{\"replot_structure_worker\":1,\"structural_checks_validated\":1"
-            << (digest.empty() ? std::string{} : ",\"content_digest\":" + json_string(digest)) << ",\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
+            << (digest.empty() ? std::string{} : ",\"content_digest\":" + json_string(digest)) << ",\"source_stamp\":" << json_string(farming_file_stamp(input.saved()))
             << ",\"cpu_affinity_lanes\":" << proof_cpus
             << ",\"background_cpu_applied\":" << (priority.cpu_applied ? "true" : "false")
             << ",\"background_io_applied\":" << (priority.io_applied ? "true" : "false")
@@ -22048,7 +22168,7 @@ int reader_calibration_worker(Arguments const& args)
         input.check();
         require(result.full_proofs_validated == args.replot_proof_solves && result.proofs_found, "replacement verification did not satisfy its bounded full-proof policy");
         std::cout << "{\"replot_proof_worker\":1" << (digest.empty() ? std::string{} : ",\"content_digest\":" + json_string(digest))
-            << ",\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
+            << ",\"source_stamp\":" << json_string(farming_file_stamp(input.saved()))
             << ",\"trials\":" << result.trials << ",\"proofs_found\":" << result.proofs_found
             << ",\"full_proofs_validated\":" << result.full_proofs_validated
             << ",\"cpu_affinity_lanes\":" << proof_cpus
@@ -22068,7 +22188,7 @@ int reader_calibration_worker(Arguments const& args)
     std::ostringstream out;
     out << "{\"reader_calibration_worker\":1,\"method\":" << json_string(group_grow::reader_calibration_method)
         << ",\"plot_format\":" << json_string(pos2gpu::plot_format::current)
-        << ",\"source_stamp\":" << json_string(calibration_stamp(input.saved()))
+        << ",\"source_stamp\":" << json_string(farming_file_stamp(input.saved()))
         << ",\"memory\":{\"kind\":" << json_string(cap.kind) << ",\"requested_bytes\":" << cap.requested_bytes
         << ",\"enforced_bytes\":" << cap.enforced_bytes << ",\"baseline_bytes\":" << cap.baseline_bytes << '}'
         << ",\"k\":" << unsigned(result.k) << ",\"strength\":" << unsigned(result.strength) << ",\"members\":" << result.members
@@ -22105,7 +22225,7 @@ pos2gpu::ReaderCalibrationResult read_calibration_observations(std::string const
     require(integer(required(object, "reader_calibration_worker")) == 1 &&
         group_grow::profile_detail::text(required(object, "plot_format")) == pos2gpu::plot_format::current &&
         group_grow::profile_detail::text(required(object, "method")) == group_grow::reader_calibration_method &&
-        group_grow::profile_detail::text(required(object, "source_stamp")) == calibration_stamp(expected),
+        group_grow::profile_detail::text(required(object, "source_stamp")) == farming_file_stamp(expected),
         "calibration worker scope or opened source differs");
     pos2gpu::ReaderCalibrationResult result;
     auto const k = integer(required(object, "k")), strength = integer(required(object, "strength")), members = integer(required(object, "members"));
@@ -28884,6 +29004,14 @@ std::string replot_review_action(std::string_view binding, group_grow::ReplotJou
     return "Use --from-plan with " + active + ".";
 }
 
+std::string replot_control_scope(ReplotInputs const& inputs, group_grow::ReplotJournal const& journal,
+    std::string const& digest)
+{
+    // A coordinator can advance through many files during review. Bind the
+    // selected and active policies and native members across those checkpoints.
+    return stream_state::digest("replot-control/" + replot_fill_scope(inputs) + "/" + journal.policy_digest + "/" +
+        group_grow::farming_control_native_digest(journal.farm) + "/" + digest);
+}
 int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
 {
     using namespace group_grow; using namespace group_grow::farm;
@@ -29308,6 +29436,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         }
         bool const completed_proofs_known = !saved.present || (receipts_verified && completion_chains_verified);
         auto controls = farming_control_view(saved.present ? saved.state.farm : review.farm, {});
+        std::string scope;
         std::string coordinator_activity = "not-recorded", coordinator_status = "not-recorded";
         bool current_coordinator = false;
         ControllerRecovery recovery;
@@ -29316,7 +29445,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         auto observe_coordinator = [&](FarmingOwnerHealth const& owner, bool account, bool authority)
         {
             recovery.observe(owner, account);
-            if ((args.dashboard || args.web) && owner.local_process_proven && (authority || !local_owner)) local_owner = owner;
+            if ((args.dashboard || args.web || args.progress_json) && owner.local_process_proven && (authority || !local_owner)) local_owner = owner;
             if (args.status_live) active_compute.observe(review.farm.job_id, owner);
             // The last heartbeat can still be recent after a clean exit.
             bool const running = owner.lock_held && owner.heartbeat_current && owner.last_state != "stopped";
@@ -29335,6 +29464,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 FarmingUpdateMailbox mailbox(policy, saved.replicas.front().metadata->legacy, false,
                     args.max_ram - inputs.memory_bytes, destinations, {}, replot_control_copies(inputs, saved, args.max_ram - inputs.memory_bytes));
                 controls = farming_control_view(policy, mailbox.records(), mailbox.control_state());
+                if (args.json) scope = replot_control_scope(inputs, saved.state, controls.digest);
             }
             catch (std::exception const& error) { details << "  controls: " << error.what() << '\n'; observations_ok = false; }
             for (size_t lane = 0; lane < saved.replicas.size(); ++lane)
@@ -29377,6 +29507,9 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             if (!matches) details << "  original source root " << root.path << ": " << issue << '\n'; bounded();
         }
         comma = false;
+        // A completed destination can be ahead of the global journal cursor.
+        // Older migrations only have the ordered prefix of completed batches.
+        uint64_t remaining_prefix = saved.present ? saved.state.batch : 0;
         for (size_t lane = 0; lane < destinations.size(); ++lane)
         {
             auto const& path = destinations[lane]; bool matches = false;
@@ -29393,7 +29526,14 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 bool const ok = matches && !file_io::space_path(path, &current);
                 space << "{\"directory\":" << json_string(file_io::path_text(path)) << ",\"matches_reviewed_identity\":" << (matches ? "true" : "false") << ",\"observed_free_bytes\":";
                 if (ok) space << product(current.f_bavail, current.f_frsize); else space << "null";
-                space << '}';
+                auto const& layout = review.farm.directories[lane].layout;
+                auto const ready = std::min(remaining_prefix, layout.files);
+                remaining_prefix -= ready;
+                auto const completed = saved.present && !saved.state.completed_lanes.empty()
+                    ? saved.state.completed_lanes.at(lane).files : ready;
+                space << ",\"completed_files\":" << completed << ",\"admitted_files\":" << layout.files
+                    << ",\"completed_members\":" << layout.prefix_members(completed)
+                    << ",\"admitted_members\":" << layout.total_members << '}';
             }
             if (!matches) details << "  reviewed destination root " << path << ": unavailable or changed native identity\n";
             bounded();
@@ -29550,7 +29690,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
             recovery.assess(!saved.present || !available || !observations_ok || saved.authority_missing,
                 saved.present && !handoff_complete, handoff_complete);
         }
-        if (args.dashboard || args.web)
+        if (args.dashboard || args.web || args.progress_json)
         {
             using Frame=group_grow::DashboardFrame;
             auto frame=status_dashboard(diagnosis,compute); frame.title="migration status   read-only";
@@ -29593,7 +29733,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 frame.add(Frame::farm, "Early deletion allowance", "Reviewed limit " +
                     group_grow::dashboard_bytes(review.reclaim_before_bytes) +
                     ". No saved journal available for the amount in use.", Frame::Section::farm_status);
-            observe_status(args, std::move(frame));
+            observe_status(args, std::move(frame), review.farm.job_id);
             if (!args.json) return available && observations_ok && live_complete && !saved.authority_missing ? 0 : 2;
         }
         if (args.json)
@@ -29619,6 +29759,8 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
                 << ",\"awaiting_farming_confirmation\":" << pending.awaiting_confirmation
                 << ",\"confirmed_pending_retirement\":" << pending.ready_for_retirement
                 << ",\"effective_control\":" << json_string(controls.control) << ",\"control_digest\":" << json_string(controls.digest);
+            if (inputs.stamp) std::cout << ",\"review_path\":" << json_string(file_io::path_text(args.from_plan));
+            if (!scope.empty()) std::cout << ",\"control_scope\":" << json_string(scope);
             print_farming_control_conflicts(controls);
             std::cout
                 << ",\"coordinator\":{\"status\":" << json_string(coordinator_status) << ",\"activity\":" << json_string(coordinator_activity)
@@ -29689,7 +29831,7 @@ int print_replot_status(Arguments const& args, ReplotInputs const& inputs)
         diagnosis.evidence = file_io::path_text(args.from_plan);
         diagnosis.next = "Reconnect the drive holding the original review or run status again with the intended --from-plan file.";
     }
-    if (args.dashboard || args.web)
+    if (args.dashboard || args.web || args.progress_json)
     {
         group_grow::DashboardFrame frame; frame.title = "migration status   read-only";
         frame.summary = review_missing ? "Waiting for the selected review" : "Waiting for journal publication";
@@ -30788,12 +30930,23 @@ int control_replot(Arguments const& args, ReplotInputs const& inputs)
         require(at != destinations.end(), "control destination does not belong to the saved migration");
         targets.push_back(state.directories[size_t(at - destinations.begin())].directory_identity);
     }
-    FarmingUpdateMailbox mailbox(state, journal.replicas.front().metadata->legacy, true, memory, destinations, {},
-        replot_control_copies(inputs, journal, memory));
+    auto check_scope = [&](ReplotJournal const& current, FarmingUpdateMailbox const& mailbox)
+    {
+        if (args.expected_scope.empty()) return;
+        auto const controls = farming_control_view(state, mailbox.records(), mailbox.control_state());
+        require(args.expected_scope == replot_control_scope(inputs, current, controls.digest),
+            "The migration or its controls changed. Refresh its status before making another change.");
+    };
+    auto const legacy = journal.replicas.front().metadata->legacy;
+    auto const copies = replot_control_copies(inputs, journal, memory);
+    if (!args.expected_scope.empty())
+        check_scope(journal.state, FarmingUpdateMailbox(state, legacy, false, memory, destinations, {}, copies));
+    FarmingUpdateMailbox mailbox(state, legacy, true, memory, destinations, {}, copies);
     require(mailbox.locked(), "another farming control is being saved; inspect status and retry after it completes");
     // Activation uses the same locks. Ordinary progress can advance the
     // journal without changing the selected policy or native assignments.
-    if (!replot_journals_unchanged(journal)) (void)load();
+    if (replot_journals_unchanged(journal)) check_scope(journal.state, mailbox);
+    else check_scope(load().state, mailbox);
     require(inputs.stamp && stream_state::stamp(args.from_plan) == *inputs.stamp,
         "The selected review changed. Check status with the intended --from-plan file and retry.");
     auto const digest = mailbox.submit_control(args.farm_action, targets, inputs.review.reclaim_before_bytes != 0);
@@ -33112,7 +33265,7 @@ int execute_replot(Arguments const& supplied, ReplotInputs inputs)
                     inventory_detail::integer(proof, "full_proofs_validated") == 1 && inventory_detail::integer(proof, "trials") <= 100 :
                     inventory_detail::integer(proof, "replot_structure_worker") == 1 && inventory_detail::integer(proof, "structural_checks_validated") == 1) &&
                     inventory_detail::integer(proof, "cpu_affinity_lanes") == (proof_required ? request.verification_cpu_threads : 1) &&
-                    inventory_detail::string(proof, "source_stamp") == calibration_stamp(stamp) && stream_state::stamp(stage_path(index)) == stamp,
+                    inventory_detail::string(proof, "source_stamp") == farming_file_stamp(stamp) && stream_state::stamp(stage_path(index)) == stamp,
                     "bounded worker did not verify this exact sealed replacement under its selected policy");
                 if (review.canonical_publications)
                 {
@@ -34426,6 +34579,23 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
     FarmingJob job;
     try { job = farming_arguments(args, revise_scratch); }
     catch (group_grow::LegacyFarmingPlanBuildError const&) { return print_legacy_farming_plan(std::move(args)); }
+    if (!args.expected_scope.empty())
+    {
+        require(!job.migration_managed && (control_command || args.cancel_update ?
+            job.saved && job.saved->capacity_fill && !job.changed && !job.progress_source : reviewed_farming_revision(args, job)),
+            "This change needs a fresh review of the saved job. Check status before continuing.");
+        // Refuse a different job before even creating a request lock or
+        // attaching to its coordinator. Recheck under the writer's locks.
+        if (control_command || args.cancel_update)
+            check_control_scope(args, job, FarmingUpdateMailbox(*job.saved, job.legacy_metadata, false, args.max_ram, job.directories));
+        else if (job.saved && !args.repair_only && job.relocated.empty())
+        {
+            auto identities = group_grow::farming_control_native_members(*job.saved);
+            for (size_t lane = identities.size(); lane < job.directories.size(); ++lane)
+                identities.push_back(job.native_identity(job.directories[lane]));
+            check_farming_fill_scope(args, farming_fill_scope(job, identities));
+        }
+    }
     // Cancellation ends at the request locks. It must never recover a pending
     // writer, start a new one or silently turn into read-only monitoring.
     if (args.cancel_update) return cancel_farming_update(args, job);
@@ -34546,7 +34716,11 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
     if (!args.plan_only && args.from_plan.empty() && held_locks.empty() &&
         (args.update || args.extend || !args.farm_action.empty()) && (job.policy_changed || control_command))
     {
-        try { queued = queue_farming_update(args, job); }
+        try
+        {
+            queued = queue_farming_update(args, job);
+            args.expected_scope.clear();
+        }
         catch (group_grow::FarmingUpdateSpaceError const& error)
         {
             if (control_command)
@@ -34590,6 +34764,7 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
             FarmingUpdateMailbox observed(*job.saved, job.legacy_metadata, false, args.max_ram, job.directories);
             auto const records = observed.records();
             bool const unfinished = group_grow::unfinished_farming_updates(records);
+            require(args.expected_scope.empty() || !observed.has_pending(records), unreviewed_farming_update);
             require(!args.repair_only || !unfinished,
                 "A job update is pending. Review it with " + pos2gpu::shell_program() + " status DIR, then apply or cancel it before --repair-only.");
             if (unfinished)
@@ -34612,6 +34787,8 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
                 {
                     try { if (held_locks.empty()) held_locks = farming_writer_locks(job); }
                     catch (DirectoryBusy const&) { return attached(); }
+                    if (!args.expected_scope.empty())
+                        require(!mailbox->has_pending(mailbox->records()), unreviewed_farming_update);
                     recover_before_update = job.pending;
                     if (!recover_before_update)
                     {
@@ -34646,6 +34823,8 @@ int run_farming(Arguments args, std::map<fs::path, std::string> const& explicit_
         {
             farm = args.upgrade_job || !args.farming_alternative.empty() ? farming_guided_plan(args, job, std::move(held_locks)) :
                 farming_run(args, keys ? &*keys : nullptr, job, std::move(held_locks), parent_bindings ? &*parent_bindings : nullptr);
+            // Subsequent policy revisions are protected by the writer's existing locks.
+            args.expected_scope.clear();
             if (farm->damaged)
             {
                 // Replanning after a worker or drive change must not select
@@ -35702,7 +35881,7 @@ int run_saved_replot(Arguments& args, ReplotInputs& migration)
         }
         for (size_t lane = 0; lane < journal.replicas.size(); ++lane) if (journal.replicas[lane].available)
             if (group_grow::observe_farming_owner(*journal.replicas[lane].metadata, journal.state.farm, lane, args.max_ram).lock_held) return result;
-        args.farm_action.clear();
+        args.farm_action.clear(); args.expected_scope.clear();
     }
     if (args.replot_status || args.replot_revalidate || args.plan_only || args.metadata_only)
         apply_replot_job(args, migration, !args.replot_status);
@@ -35744,6 +35923,14 @@ int run(Arguments const& supplied)
     require(!args.repair_only || (!selection.migration && !args.replot && args.directory_farm),
         "--repair-only applies to ordinary saved fills. Restore verified replacements and use the original job to resume a migration.");
     if (args.inventory) return print_farm_inventory(args);
+    if (!args.expected_scope.empty() && selection.migration && args.farm_action.empty())
+    {
+        require(args.command == "fill" && !args.plan_only && !args.replot &&
+            args.expected_scope == replot_fill_scope(*selection.migration),
+            "The migration changed after review. Open its current plan and confirm the source selection again.");
+        // This guard belongs to the migration, not to an ordinary work queue it starts.
+        args.expected_scope.clear();
+    }
     if (args.replot) return run_new_replot(args);
     if (selection.migration) return run_saved_replot(args, *selection.migration);
 #ifdef XCHPLOT2_GROUP_COMMANDS

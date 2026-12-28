@@ -94,6 +94,29 @@ struct DashboardFrame
         bool operator==(ResourceSeries const&) const = default;
     };
     std::vector<ResourceSeries> resource_history;
+    // The local machine-readable display reuses exactly the same observations
+    // as the human display. No identities or endpoints go into these totals.
+    struct Contribution
+    {
+        std::string name, device;
+        uint64_t members, received, failures;
+        std::optional<double> seconds_per_member, estimated_seconds_saved;
+    };
+    struct Publication
+    {
+        uint64_t members, files;
+        bool stale;
+        std::optional<double> seconds_per_member;
+    };
+    bool collect_details = false;
+    std::vector<Contribution> contributions;
+    std::optional<Publication> publication;
+    struct Scratch
+    {
+        uint64_t written, limit, remaining;
+        bool daily;
+    };
+    std::optional<Scratch> scratch;
     struct FarmObservation
     {
         std::string source, scope;
@@ -1088,9 +1111,11 @@ class DashboardJob
     void scratch_resources(DashboardFrame& frame, bool automatic) const
     {
         auto const devices = scratch_writes->writes();
-        if (devices.empty()) return;
         uint64_t written = 0;
         for (auto const& device : devices) written += std::min(device.second, UINT64_MAX - written);
+        frame.scratch = DashboardFrame::Scratch{
+            written, scratch_writes->limit, scratch_writes->remaining(), scratch_writes->daily()};
+        if (devices.empty()) return;
         std::optional<uint64_t> published_bytes;
         long double remaining_share = 0;
         {
@@ -1117,7 +1142,7 @@ class DashboardJob
         auto detail = dashboard_bytes(written) + " written this run." + forecast(written);
         if (published_bytes) detail += "   " + dashboard_number(double(written) / *published_bytes, 2) +
             " scratch bytes per published byte so far.";
-        if (scratch_writes->limit != UINT64_MAX && written * remaining_share > scratch_writes->remaining())
+        if (frame.scratch->limit != UINT64_MAX && written * remaining_share > frame.scratch->remaining)
         {
             detail += scratch_writes->daily() ?
                 " Above the current allowance. Earlier writes stop counting after 24 hours." :
@@ -1559,6 +1584,9 @@ class DashboardJob
         bool const changed = durable < fresh_ + inherited_;
         auto const limit = fill_forecast_ ? farm_.member_limit : target ? std::optional{target} : std::nullopt;
         if (fill_forecast_) exact_target = fill_exact_;
+        if (frame.collect_details)
+            frame.publication = DashboardFrame::Publication{durable, files, farm_.counts_stale,
+                fresh_ ? std::optional<double>(last / fresh_) : std::nullopt};
         frame.metrics[0] = {"Per new member", fresh_ ? dashboard_pace(last / fresh_) : "Awaiting publication"};
         frame.metrics[1] = {farm_.counts_stale ? DashboardFrame::last_known_members : "Members on disk", std::to_string(durable)};
         frame.progress.reset(); frame.member_limit_progress.reset();
@@ -1924,6 +1952,13 @@ class DashboardJob
                 if (route) detail += " Endpoint " + route->endpoint + ".";
                 else detail += " Currently outside the observed eligible roster.";
                 detail += " Worker ID " + (route ? route->id : d->worker) + ". Instance " + (route ? route->instance : d->instance) + ".";
+            }
+            if (frame.collect_details && frame.contributions.size() < DashboardFrame::row_limit)
+            {
+                auto const device = local ? d->local_device : hired ? std::string("Paid worker") :
+                    route && !route->gpu.empty() ? route->gpu : route && !route->gpu_slots ? std::string("CPU") : std::string{};
+                frame.contributions.push_back({name, device, d ? d->members : 0, d ? d->bytes : 0, d ? d->failures : 0,
+                    reading.seconds_per_member(window), delay});
             }
             frame.add(DashboardFrame::workers, name, std::move(detail), local ? DashboardFrame::Section::local : DashboardFrame::Section::workers);
         };

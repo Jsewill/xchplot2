@@ -27,6 +27,7 @@
 #include "host/GroupNativeIdentity.hpp"
 #include "host/GroupScratchBudget.hpp"
 #include "host/GroupDashboard.hpp"
+#include "host/GroupDashboardJson.hpp"
 #include "host/WindowsFile.hpp"
 #include "group_commands.hpp"
 #include "host/NumaTopology.hpp"  // available_numa_nodes() — one `devices` row per CPU node
@@ -111,6 +112,16 @@ extern char** environ;
 
 namespace {
 using group_grow::DashboardStart;
+
+void enable_progress_json(pos2gpu::BatchOptions& opts)
+{
+    opts.tui = DashboardStart::off;
+    opts.progress = opts.progress_json = true;
+    opts.display_progress = [](group_grow::DashboardFrame frame) {
+        group_grow::dashboard_record(frame);
+        return true;
+    };
+}
 
 bool read_dashboard_option(group_grow::DashboardAppearanceOptions& options, int& index, int argc, char** argv)
 {
@@ -388,6 +399,7 @@ void print_usage(char const* program, std::ostream& out = std::cerr, std::string
         << "                                      notes). Warnings/errors and the\n"
         << "                                      stdout path listing still print.\n"
         << "    --progress / --no-progress      : force the aggregate progress line\n"
+        << "    --progress-json                : send framed progress records to stderr\n"
         << "                                      on/off. Default: on when stderr is\n"
         << "                                      a terminal (rewrites in place),\n"
         << "                                      off when redirected or with -q.\n"
@@ -522,6 +534,7 @@ void print_usage(char const* program, std::ostream& out = std::cerr, std::string
         << "    -d, --devices SPEC selects cpu, gpu, all, GPU indices or PCI addresses for --full.\n"
         << "    A sample that misses any member is inconclusive. Increase --trials and retry.\n"
         << "    --progress / --no-progress overrides automatic terminal progress.\n"
+        << "    --progress-json sends framed progress records to stderr.\n"
         << "  " << prog << " parity-check [--dir PATH]\n"
         << "    Run every *_parity and *_test binary in PATH and summarize\n"
         << "    PASS/FAIL.\n"
@@ -539,7 +552,7 @@ void print_usage(char const* program, std::ostream& out = std::cerr, std::string
         << "    Print a shell completion script to stdout.\n"
         << "\n"
         << "  Reusable options:\n"
-        << "    -V, --version  print the version and source revision.\n"
+        << "    -V, --version  print the version and source revision. Add --json for build capabilities.\n"
         << "    --config FILE  load settings from named command sections. Default:\n"
 #ifdef _WIN32
         << "                   %APPDATA%/xchplot2/config.toml\n"
@@ -658,7 +671,8 @@ void print_command_help(char const* program, std::string_view command, std::ostr
             "  -c, --pool-contract-address ADDRESS  check address format and, with --live, the farmer's Plot NFT and version\n"
             "  --json               print checks in machine-readable form\n";
     else if (command == "devices")
-        out << " [OPTIONS]\nList selectable GPUs and CPU nodes.\n";
+        out << " [OPTIONS]\nList selectable GPUs and CPU nodes.\n"
+            "  --json               list identifiers and memory readings in machine-readable form\n";
     else if (command == "parity-check")
         out << " [OPTIONS]\nRun available parity and host tests; failures include their output.\n"
             "  --dir PATH          test binary directory, default ./build/tools/parity\n";
@@ -682,7 +696,9 @@ void print_command_help(char const* program, std::string_view command, std::ostr
                "  --no-live           skip queries to running services\n"
                "  --no-inspect        skip the plot header comparison\n";
     if (complete && command == "test")
-        out << "  --no-raw, --no-gpu-all, --no-profile  reset the corresponding test option\n";
+        out << pos2gpu::plot_runtime_help
+            << "  --host-guard on|off       check pinned allocations with guard regions\n"
+               "  --no-raw, --no-gpu-all, --no-profile  reset the corresponding test option\n";
     if (complete && (command == "doctor" || command == "verify"))
         out << "  --no-json           use the text report\n";
     if (complete) out << "  --no-quiet, --no-verbose  reset the corresponding output setting\n";
@@ -2077,6 +2093,22 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         strip_argc = static_cast<int>(argv_stripped.size());
     }
     if (strip_argc > 1 && (std::string_view(argv_stripped[1]) == "--version" || std::string_view(argv_stripped[1]) == "-V")) {
+        if (strip_argc == 3 && std::string_view(argv_stripped[2]) == "--json") {
+            // Inspect an extracted build without opening a driver or reading the
+            // user's configuration. Both desktop packages use the same CLI name.
+            std::cout << "{\"version\":"; write_json_text(std::cout, XCHPLOT2_VERSION);
+            std::cout << ",\"revision\":"; write_json_text(std::cout, XCHPLOT2_REVISION);
+            std::cout << ",\"gpu_build\":"; write_json_text(std::cout, pos2gpu::gpu_build);
+            std::cout << ",\"tiers\":";
+#ifdef XCHPLOT2_GROUP_COMMANDS
+            write_json_text(std::cout, std::string(group_grow::gpu_tier_names));
+            std::cout << ",\"group_commands\":true}\n";
+#else
+            write_json_text(std::cout, std::string(group_grow::streaming_tier_names));
+            std::cout << ",\"group_commands\":false}\n";
+#endif
+            return 0;
+        }
         std::cout << "xchplot2 " << XCHPLOT2_VERSION << " (" << XCHPLOT2_REVISION << ")\n";
         return 0;
     }
@@ -2502,7 +2534,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
     }
     if (mode == "devices") {
-        bool verbose = false, quiet = false;
+        bool verbose = false, quiet = false, json = false;
         for (int i = 2; i < argc; ++i) {
             std::string_view const option = argv[i];
             if (command_help(argv[0], mode, option)) return 0;
@@ -2510,15 +2542,49 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (option == "--no-verbose") verbose = false;
             else if (option == "--quiet" || option == "-q") quiet = true;
             else if (option == "--no-quiet") quiet = false;
+            else if (option == "--json") json = true;
+            else if (option == "--no-json") json = false;
             else { std::cerr << "Error: unknown argument: " << option << '\n'; return 1; }
         }
         if (quiet && verbose) {
             std::cerr << "Error: -q/--quiet and -v/--verbose are mutually exclusive\n"; return 1;
         }
-        if (verbose) std::printf("GPU build: %s\n", pos2gpu::gpu_build);
+        if (verbose && !json) std::printf("GPU build: %s\n", pos2gpu::gpu_build);
         // Use the same GPU ordinals and CPU nodes as --devices.
         auto devices = pos2gpu::list_gpu_devices();
         auto const cpu_nodes = pos2gpu::available_numa_nodes();
+        if (json) {
+            auto const memory = group_grow::profile_detail::memory_bound();
+            std::cout << "{\"gpu_build\":"; write_json_text(std::cout, pos2gpu::gpu_build);
+            std::cout << ",\"host_bytes\":" << (memory.observed ? std::to_string(memory.capacity) : "null")
+                      << ",\"free_host_bytes\":" << (memory.observed ? std::to_string(memory.available) : "null")
+                      << ",\"devices\":[";
+            bool comma = false;
+            for (auto const& d : devices) {
+                if (comma) std::cout << ',';
+                comma = true;
+                std::cout << "{\"kind\":\"gpu\",\"id\":"; write_json_text(std::cout, pos2gpu::device_label(int(d.id)));
+                std::cout << ",\"name\":"; write_json_text(std::cout, d.name);
+                std::cout << ",\"physical\":"; write_json_text(std::cout, d.physical_identity);
+                std::cout << ",\"backend\":"; write_json_text(std::cout, d.backend);
+                std::cout << ",\"vram_bytes\":" << d.vram_bytes
+                          << ",\"free_bytes\":" << (d.free_memory_bytes ? std::to_string(*d.free_memory_bytes) : "null")
+                          << ",\"unified\":" << (d.host_unified_memory ? (*d.host_unified_memory ? "true" : "false") : "null")
+                          << ",\"automatic\":" << (d.auto_dispatchable ? "true" : "false") << ",\"error\":";
+                write_json_text(std::cout, d.plotting_error);
+                std::cout << '}';
+            }
+            for (auto const& node : cpu_nodes) {
+                if (comma) std::cout << ',';
+                comma = true;
+                std::cout << "{\"kind\":\"cpu\",\"backend\":\"native\",\"id\":";
+                write_json_text(std::cout, pos2gpu::device_label(pos2gpu::cpu_device_id(node.node_id)));
+                std::cout << ",\"node\":" << node.node_id << ",\"threads\":"
+                          << (node.cpus.empty() ? pos2gpu::available_cpu_threads() : node.cpus.size()) << '}';
+            }
+            std::cout << "]}\n";
+            return 0;
+        }
         // "1 CPU" was hard-coded, which a multi-socket host makes a lie — it
         // gets one selectable row per node, and the header has to count them.
         if (!quiet) std::printf("Visible devices (%zu GPU + %zu CPU node%s):\n",
@@ -3044,6 +3110,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (a == "--no-verbose")                  opts.verbose = false;
             else if (a == "-q" || a == "--quiet")          opts.quiet = true;
             else if (a == "--no-quiet")                    opts.quiet = false;
+            else if (a == "--progress-json")               opts.progress_json = true;
             else if (a == "--progress")                    progress_tri = 1;
             else if (a == "--no-progress")                 progress_tri = 0;
             else if (a == "--skip-existing"
@@ -3138,7 +3205,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         if (manifest.empty()) { print_command_help(argv[0], mode, std::cerr); return 1; }
         if (opts.tui == DashboardStart::open && progress_tri == 0) { std::cerr << "Choose --tui or --no-progress.\n"; return 1; }
-        opts.progress = opts.tui == DashboardStart::open || resolve_progress(progress_tri, opts.quiet);
+        if (opts.progress_json && (opts.tui == DashboardStart::open || progress_tri >= 0)) {
+            std::cerr << "Use --progress-json separately from --progress, --no-progress and --tui.\n"; return 1;
+        }
+        if (opts.progress_json) enable_progress_json(opts);
+        else opts.progress = opts.tui == DashboardStart::open || resolve_progress(progress_tri, opts.quiet);
         if (opts.tui == DashboardStart::on_request && (!opts.progress || opts.quiet)) opts.tui = DashboardStart::off;
         try {
             bool saved_plot_job = false;
@@ -3486,6 +3557,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         bool plot_shard_plot      = false;
         auto plot_tui = DashboardStart::on_request;
         group_grow::DashboardAppearanceOptions plot_appearance;
+        bool plot_progress_json = false;
         int  plot_progress_tri    = -1;  // -1 auto (TTY), 0 off, 1 on
         bool plot_quiet           = false;
         bool plot_pipeline_plot   = false;
@@ -3551,6 +3623,7 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             else if (group_grow::DashboardAppearanceOptions::accepts(a)) {
                 if (!read_dashboard_option(plot_appearance, i, argc, argv)) return 1;
             }
+            else if  (a == "--progress-json")           plot_progress_json = true;
             else if  (a == "--progress")                plot_progress_tri = 1;
             else if  (a == "--no-progress")             plot_progress_tri = 0;
             else if  (a == "--skip-existing"
@@ -3790,7 +3863,10 @@ extern "C" int xchplot2_main(int argc, char* argv[])
             if (plot_tui == DashboardStart::open && plot_progress_tri == 0) throw std::invalid_argument("choose --tui or --no-progress");
             opts.tui = plot_tui;
             opts.appearance = plot_appearance;
-            opts.progress          = plot_tui == DashboardStart::open || resolve_progress(plot_progress_tri, plot_quiet);
+            if (plot_progress_json && (plot_tui == DashboardStart::open || plot_progress_tri >= 0))
+                throw std::invalid_argument("use --progress-json separately from --progress, --no-progress and --tui");
+            if (plot_progress_json) enable_progress_json(opts);
+            else opts.progress = plot_tui == DashboardStart::open || resolve_progress(plot_progress_tri, plot_quiet);
             if (opts.tui == DashboardStart::on_request && (!opts.progress || plot_quiet)) opts.tui = DashboardStart::off;
 
             namespace io = group_grow::file_io;

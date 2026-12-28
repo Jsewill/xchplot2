@@ -6,7 +6,8 @@
 > This format works on testnet11. These plots will not be valid on Chia
 > mainnet. Replotting can permanently delete existing plots.
 
-This guide describes xchplot2 0.18.0.
+This guide describes the current checkout. The app, controller and
+review options below postdate 0.18.0.
 If you use a release archive, [select its tag](https://github.com/Jsewill/xchplot2/tags)
 on GitHub to read the matching reference.
 Run `xchplot2 --help` for the command list or `xchplot2 COMMAND --help`
@@ -253,6 +254,67 @@ Omit `--seed` and `--manifest`. With a set, `--resume` selects its last job.
 
 All members of a file share its collection index. [Read member indices](guides/plot.md#plot-indices-and-collections) · [Number files on each drive](guides/farm-layout.md#start-a-collection-sequence-on-each-drive)
 
+## Farm access from a headless host
+
+Use the separate `xchplot2-controller` executable from an
+[app build](gui/README.md#desktop). Run as the user who owns the saved
+job. The commands connect to the controller for this installation or
+start it locally. For a managed foreground process, use
+`xchplot2-controller serve --foreground`.
+
+To share an existing fill on a trusted private network, choose this
+computer's LAN address and replace `JOB_ID` with the ID printed by `open`.
+
+```bash
+xchplot2-controller open /mnt/farm/disk1
+xchplot2-controller share JOB_ID "Test farm" 192.168.1.20:18462
+```
+
+Give the private invitation to one device. In the other app choose
+**Connect to a farm**. Match the ID shown on that device before approval.
+[Access, roles and expiry](guides/app.md#connect-a-second-machine)
+
+| Command after `xchplot2-controller` | Effect |
+|---|---|
+| `status` | Read this installation's jobs and activity. |
+| `access` | List pending and approved devices. |
+| `approve DEVICE_ID` | Allow viewing. Add `--operator` only to grant requested control of ordinary work. |
+| `revoke DEVICE_ID` | Decline the request or remove that device. |
+| `invite` | Replace the unused invitation. Approved devices retain access. |
+| `private` | End sharing and revoke access. Jobs continue. |
+
+For optional browser access, append `--web CERT.pem KEY.pem` to `share`
+in a build with web support. The certificate must be trusted by the browser
+for the chosen IP address. The controller shares one job at a time.
+[Worker enrollment](#enrolling-workers) is independent of farm access.
+
+## Structured output and review checks
+
+Use these development-build options in clients that need structured
+records. Treat reports as private. They can include paths, device
+identifiers, payment details or usable invitations.
+
+| Command | Option and result |
+|---|---|
+| `xchplot2 --version` | `--json` reports build capabilities and available tiers. |
+| `devices` | `--json` lists device identifiers and memory readings. |
+| `compute members` | `--json` lists memberships. |
+| `phone` | `--json` prints a private session record in place of the QR code. |
+| `plot`, `batch`, `grow`, `fill`, `status` | `--progress-json` sends framed progress records to standard error. Use separately from interactive progress and the TUI. |
+| `market` | `--progress-json` streams private order and connection events. |
+
+Read a framed record from the ASCII record separator (`0x1e`) through
+the newline after its JSON object. Standard error can also contain ordinary
+diagnostics. Keep standard output for the command result. A progress
+record alone doesn't establish successful publication.
+
+For a guarded fill, review `fill --plan-only --json` and supply the
+returned `fill_scope` as `--if-scope HEX` on the matching fill.
+For `pause`, `drain`, `resume`, `retire` and `fill --cancel-update`,
+use `control_scope` from the current `status --json`. If the scope is
+missing or changes, inspect the job and repeat the review. A scope
+check doesn't grant permission or replace the replot review.
+
 ## Shared compute
 
 `xchplot2 compute COMMAND [OPTIONS]` manages pools. A new ordinary `fill`
@@ -487,6 +549,19 @@ The market finds the Chia CLI on the local machine and uses its root
 selection. Override with `--chia-executable FILE` or `--chia-root DIR`.
 The commands `market`, `practice` and `phone` run independently of plotting
 configuration files.
+
+### Review an order from a client
+
+In development builds, `market find`, `offers`, `estimate` and `status`
+accept `--json`. For a purchase, request `market hire --preview --json`
+with the order details. Check `ready`, the sellers, price, fees and
+destination. On approval, repeat the request with `--if-quote ID` in
+place of `--preview --json`. Use the returned `quote` as the ID.
+
+For `market settle`, `refund` or `undo`, use `--json` without `--submit`
+to review the transfers. If approved and a quote is present, repeat the
+command with `--json --submit --if-quote ID`. Changed terms or fees
+require a fresh review. [Paid order controls](guides/paid-compute.md)
 
 ## Configuration and argument files
 

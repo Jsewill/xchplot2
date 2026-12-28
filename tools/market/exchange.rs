@@ -685,6 +685,10 @@ impl Provider<'_> {
                 };
                 record.reservation = Some(Signed::new("reservation", body, &me)?);
                 record.save(self.store)?;
+                if matches!(self.chain, Chain::Local(_)) {
+                    self.ctx
+                        .order_event("reserved", &record, serde_json::json!({}))?;
+                }
                 if order.body.is_fill() {
                     println!(
                         "Order {} reserved · up to {} fill members",
@@ -748,6 +752,8 @@ impl Provider<'_> {
                 record.deposit = Some(coin);
                 record.awaiting_close = self.continuous;
                 record.save(self.store)?;
+                self.ctx
+                    .order_event("funded", record, serde_json::json!({}))?;
                 println!(
                     "Order {} · funded and waiting for fill to assign work",
                     short(record.id()?)
@@ -806,6 +812,8 @@ impl Provider<'_> {
                 let order = record.order();
                 if self.product.is_none() {
                     if matches!(self.chain, Chain::Local(_)) {
+                        self.ctx
+                            .order_event("generating", record, serde_json::json!({}))?;
                         println!(
                             "Order {} · plotting {} {} of {}",
                             short(id),
@@ -867,6 +875,11 @@ impl Provider<'_> {
                 peer.flush()?;
                 if matches!(self.chain, Chain::Local(_)) {
                     transfer.summary();
+                    self.ctx.order_event(
+                        "sent",
+                        record,
+                        serde_json::json!({"bytes":product.delivery.body.bytes}),
+                    )?;
                     println!(
                         "Order {} · sent {} {} · waiting for buyer verification",
                         short(id),
@@ -905,6 +918,15 @@ impl Provider<'_> {
                 self.product = None;
                 self.served = self.served.saturating_add(members);
                 if matches!(self.chain, Chain::Local(_)) {
+                    self.ctx.order_event(
+                        if record.finished() {
+                            "completed"
+                        } else {
+                            "accepted"
+                        },
+                        record,
+                        serde_json::json!({}),
+                    )?;
                     println!(
                         "Order {} · {}s authorized  {}/{}",
                         short(id),
@@ -948,6 +970,8 @@ impl Provider<'_> {
                 record.cancelled = true;
                 record.save(self.store)?;
                 self.product = None;
+                self.ctx
+                    .order_event("cancelled", record, serde_json::json!({}))?;
                 println!(
                     "Order {} stopped. Review payment with {} settle {}",
                     short(id),

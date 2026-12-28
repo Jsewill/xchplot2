@@ -189,6 +189,7 @@ pub fn serve(
                 return stop_idle(ctx, buyer);
             }
             if !waiting {
+                ctx.order_event("waiting", record, serde_json::json!({}))?;
                 println!("Order {id} · fill is running. Waiting for it to accept hired workers again. Ctrl+C pauses this order.");
                 io::stdout().flush()?;
                 waiting = true;
@@ -219,6 +220,7 @@ pub fn serve(
                 order.units()
             );
         }
+        ctx.order_event("waiting", record, serde_json::json!({}))?;
         io::stdout().flush()?;
         let mut last_check = Instant::now();
         let task = loop {
@@ -243,6 +245,7 @@ pub fn serve(
         );
         buyer.record.assigned = Some(task);
         buyer.record.save(buyer.store)?;
+        ctx.order_event("generating", &buyer.record, serde_json::json!({}))?;
         println!(
             "Order {id} · requesting group {} · collection {} · member {}",
             short(task.group),
@@ -256,6 +259,11 @@ pub fn serve(
             .pending
             .as_ref()
             .context("Missing signed delivery")?;
+        ctx.order_event(
+            "receiving",
+            &buyer.record,
+            serde_json::json!({"bytes":delivery.body.bytes}),
+        )?;
         let (file, verified) = plot::receive_member(
             engine,
             order,
@@ -279,6 +287,11 @@ pub fn serve(
             "Verified {} full proofs · waiting for fill to accept this member",
             verified.proofs
         );
+        ctx.order_event(
+            "handoff",
+            &buyer.record,
+            serde_json::json!({"proofs":verified.proofs}),
+        )?;
         let (digest, bytes) = (delivery.body.digest, delivery.body.bytes);
         buyer.record.buyer_mut()?.handoff = Some(slot.pending(current.pid, verified)?);
         buyer.record.save(buyer.store)?;
@@ -287,6 +300,7 @@ pub fn serve(
             wait(engine, buyer.record.order())?;
         }
         finish_handoff(buyer, true)?;
+        ctx.order_event("receipt", &buyer.record, serde_json::json!({}))?;
         slot.complete();
         drop(file);
         buyer.send_receipts()?;

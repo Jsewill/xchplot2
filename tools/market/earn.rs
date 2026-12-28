@@ -306,6 +306,14 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
     let price = price.as_deref().map(|s| asset.amount(s)).transpose()?;
     let payout = payout.as_deref().map(puzzle_hash).transpose()?;
     if check {
+        ctx.event(
+            "hardware",
+            serde_json::json!({
+                "devices": resources.devices, "k":ctx.network.k(), "strength":strength,
+                "asset":asset.label(), "assetId":asset.identifier(), "maxGroup":group_members,
+                "price":price.map(|p| asset.units(p)), "payout":payout.map(address),
+            }),
+        );
         println!(
             "Device and temporary space checks passed · {} · k{} · strength {strength}",
             resources.devices,
@@ -456,6 +464,28 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
             "A confirmed deposit is required. The buyer still needs to acknowledge each file."
         );
     }
+    let automatic = provider.auto_settle;
+    let report_offer = |board: Option<Link>| -> Result<()> {
+        if !ctx.progress_json {
+            return Ok(());
+        }
+        let link = if board.is_none() {
+            Some(tls.link(addr, Role::Provider)?.to_string())
+        } else {
+            None
+        };
+        ctx.event(if link.is_some() { "invitation" } else { "seller" }, serde_json::json!({
+            "kind":"provider", "link":link, "route":board.map_or(addr, |pool| pool.endpoint.addr),
+            "public":board.is_some_and(Link::is_public_pool),
+            "provider":hex::encode(key.public_key().to_bytes()),"devices":resources.devices,
+            "k":ctx.network.k(), "strength":strength, "maxGroup":group_members, "capacity":max_members,
+            "asset":asset.label(), "assetId":asset.identifier(), "price":asset.units(price),
+            "payout":address(payout), "continuous":continuous, "autoSettle":automatic,
+            "wallet":allow_wallet, "relayOnly":relay_only,
+        }));
+        Ok(())
+    };
+    report_offer(board)?;
     if board.is_some() {
         guide::transfers(relay_only);
         println!("Joining pool at {addr} · outbound connections only");
@@ -464,7 +494,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
                 "Public offer · your price, provider ID and payout address are visible to anyone."
             );
         }
-    } else {
+    } else if !ctx.progress_json {
         println!(
             "Share this private link only with your buyer.\nProvider link  {}",
             tls.link(addr, Role::Provider)?
@@ -574,6 +604,7 @@ fn offer(ctx: &ContextHost, options: Earn, engine: Engine) -> Result<()> {
                             board = Some(next);
                             provider.terms.pool = next.pool_id()?;
                             provider.terms.endpoint.addr = next.endpoint.addr;
+                            report_offer(board)?;
                             eprintln!("Trying another public pool at {}. Price and order limit unchanged.",next.endpoint.addr);
                         }
                     }
@@ -643,6 +674,7 @@ pub fn cancel(ctx: &ContextHost, prefix: &str) -> Result<()> {
         record.cancelled = true;
         record.save(&store)?;
     }
+    ctx.order_event("cancelled", &record, serde_json::json!({}))?;
     println!(
         "Provider stopped order {}. Review the payout and any refund with {} settle {}.",
         short(id),

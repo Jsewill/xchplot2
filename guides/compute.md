@@ -107,7 +107,8 @@ worker progress.
 
 | What you want to do | Command |
 |---|---|
-| See nearby pools and saved memberships | `xchplot2 compute discover` (add `--json` for scripts) |
+| See nearby volunteer pools and saved memberships | `xchplot2 compute discover` (add `--json` for scripts) |
+| Find [paid pools such as Switchboard](paid-compute.md#try-switchboard) using test coins | `xchplot2 market find --public` |
 | Pick a pool interactively and lend to it | `xchplot2 compute join --tui` |
 | Watch a worker that is already lending | `xchplot2 compute status --tui` |
 | Watch the broker for a saved pool | `xchplot2 compute status --broker auto --tui` (add `--pool ID` to choose the enrollment) |

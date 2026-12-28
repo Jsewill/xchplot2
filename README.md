@@ -21,6 +21,11 @@ the experimental **Metal** download supports single-member CPU and GPU plotting.
 
 ## Quick start
 
+**Using a development build with the app?** [Open xchplot2](INSTALL.md#open-the-app)
+and choose **Try a practice plot** or **Fill my farm**. The
+[illustrated app guide](guides/app.md) walks through both. For 0.18.0, use
+the commands below.
+
 To try xchplot2 without keys, [make a small practice plot](guides/first-plot.md)
 or [preview a farm layout](guides/first-plan.md).
 
@@ -176,6 +181,7 @@ This build uses the PoS2 1.0 format and pins pos2-chip 1.0.1. Plots and job mani
 
 | Goal | Guide |
 |---|---|
+| Use the desktop app or check a farm from another device | [Open xchplot2 and fill a test drive](guides/app.md) (development builds) |
 | <a name="plotting-jobs"></a>Make one file or resume a batch | [Plot a fixed number of files](guides/plot.md) |
 | <a name="storage-planning-and-filling"></a>Fill one directory or several drives | [Choose destinations and limits](guides/fill.md) · [Size groups for your harvester](guides/farm-layout.md) |
 | Number files `m001` through `m050` on each drive | [Set a starting collection](guides/farm-layout.md#start-a-collection-sequence-on-each-drive) · [How members and collections work](guides/plot-groups.md) |

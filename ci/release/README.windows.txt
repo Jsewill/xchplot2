@@ -5,9 +5,13 @@ Chia Network says this plot format works on testnet11 and expects changes
 before testnet12. These plots will not be valid on mainnet. Replotting can
 permanently delete old plots. Only use a separate test farm.
 
-Open a PowerShell window in the extracted directory containing bin. Run
+Extract the whole ZIP and double-click bin\xchplot2-gui.exe to open
+xchplot2. Keep the extracted tree together. The window uses Microsoft
+Edge WebView2 Runtime. Closing the window leaves running jobs active.
+
+For the command line, open PowerShell in the extracted directory and run
 .\bin\xchplot2.exe devices -v to see the supported adapters and available memory.
-Keep the extracted tree together. Use --version to identify the build.
+Use --version to identify the build. The CLI works without WebView2.
 
 Try it without Chia or keys
 

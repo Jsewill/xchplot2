@@ -9,6 +9,7 @@
 #  include <unistd.h>  // write(2)
 #elif defined(_WIN32)
 #  include <windows.h>
+#  include <cwchar>
 #endif
 
 namespace pos2gpu {
@@ -63,6 +64,20 @@ extern "C" void cancel_handler(int sig) noexcept
 }
 
 #ifdef _WIN32
+// A GUI-launched child has no console to receive CTRL_C_EVENT. Its
+// per-process event uses the same cooperative checkpoint as a soft cancel.
+VOID CALLBACK request_stop(PVOID, BOOLEAN) { request_cancel(); }
+void install_stop_event()
+{
+    wchar_t name[64];
+    std::swprintf(name, 64, L"Local\\xchplot2-stop-%lu", ::GetCurrentProcessId());
+    HANDLE event = ::CreateEventW(nullptr, TRUE, FALSE, name);
+    if (!event) return;
+    HANDLE wait = nullptr;
+    // Both handles live for the process lifetime, like the console handler.
+    if (!::RegisterWaitForSingleObject(&wait, event, request_stop, nullptr, INFINITE, WT_EXECUTEONLYONCE))
+        ::CloseHandle(event);
+}
 BOOL WINAPI console_cancel_handler(DWORD event)
 {
     if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) return FALSE;
@@ -79,6 +94,7 @@ void install_cancel_signal_handlers()
     std::signal(SIGTERM, cancel_handler);
 #ifdef _WIN32
     ::SetConsoleCtrlHandler(console_cancel_handler, TRUE);
+    if (!::GetConsoleWindow()) { static bool const installed = (install_stop_event(), true); (void)installed; }
 #endif
     // SIGHUP — sent when the controlling terminal disappears (SSH
     // disconnect, terminal closed). Without explicit handling, the

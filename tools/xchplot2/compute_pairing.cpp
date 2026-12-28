@@ -356,7 +356,11 @@ int run_compute_approval(int argc, char** argv) try
     auto pending = authority.pending(Clock::now() + std::chrono::seconds(3));
     if (code.empty())
     {
-        if (json) std::cout << "{\"pending\":[";
+        if (json)
+        {
+            std::cout << "{\"pool_id\":"; write_json_text(std::cout, member->pool_id);
+            std::cout << ",\"pending\":[";
+        }
         for (size_t i = 0; i < pending.size(); ++i)
         {
             auto const& req = pending[i].request;
@@ -395,7 +399,11 @@ int run_compute_approval(int argc, char** argv) try
     require(found != pending.end(), "no pending request matches. Check the code on the requesting machine. " + authority.diagnostic());
     require(std::count_if(pending.begin(), pending.end(), matches) == 1, "several requests match; start pairing again");
     authority.decide(*found, approve, code.size() == 12 ? std::string_view{} : code);
-    if (json) std::cout << "{\"approved\":" << (approve ? "true" : "false") << "}\n";
+    if (json)
+    {
+        std::cout << "{\"pool_id\":"; write_json_text(std::cout, member->pool_id);
+        std::cout << ",\"approved\":" << (approve ? "true" : "false") << "}\n";
+    }
     else std::cout << (approve ? "Approved " : "Declined ") << found->request.name << ".\n";
     return 0;
 }

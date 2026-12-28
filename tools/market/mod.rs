@@ -63,6 +63,9 @@ struct Options {
     /// Only test networks are supported.
     #[arg(long, global = true, value_enum, default_value = "testnet11")]
     network: Network,
+    /// Write live market events as JSON text sequences on stderr. Keep this private. It includes new invitations.
+    #[arg(long, global = true)]
+    progress_json: bool,
 }
 
 #[derive(Subcommand)]
@@ -115,6 +118,9 @@ enum Command {
         id: Option<String>,
         #[arg(long)]
         chain: bool,
+        /// Show the order journal as JSON. Add --chain for deposits and settlements.
+        #[arg(long)]
+        json: bool,
     },
     /// Continue a buyer's order, including interrupted receipts.
     Resume {
@@ -157,6 +163,9 @@ enum Command {
         /// Compare sellers across live community pools.
         #[arg(long, conflicts_with = "links")]
         public: bool,
+        /// Return current provider terms as JSON. Private invitations are never included.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -238,9 +247,53 @@ struct ContextHost {
     network: Network,
     profile: String,
     groups: bool,
+    progress_json: bool,
 }
 
 impl ContextHost {
+    // Never serialize a record or the buyer's private target. Only an
+    // explicit invitation event can contain a newly issued link.
+    fn event(&self, event: &str, mut data: serde_json::Value) {
+        if self.progress_json {
+            data["market"] = true.into();
+            data["event"] = event.into();
+            if event != "demo" {
+                data["network"] = serde_json::json!(self.network);
+                data["profile"] = self.profile.as_str().into();
+            }
+            eprintln!("\x1e{data}");
+        }
+    }
+
+    fn order_event(
+        &self,
+        event: &str,
+        record: &ledger::Record,
+        mut data: serde_json::Value,
+    ) -> Result<()> {
+        if self.progress_json {
+            let order = record.order();
+            let asset = order.offer().asset;
+            data["orderId"] = record.id()?.to_string().into();
+            data["role"] = if record.local.is_some() {
+                "buyer"
+            } else {
+                "provider"
+            }
+            .into();
+            data["asset"] = asset.label().into();
+            data["assetId"] = serde_json::json!(asset.identifier());
+            data["unit"] = order.unit().into();
+            data["total"] = order.units().into();
+            data["accepted"] = record.completed.len().into();
+            data["authorized"] = asset.units(record.authorized()?).into();
+            data["payment"] = serde_json::json!(order.payment);
+            data["delivery"] = order.deliver_by.into();
+            self.event(event, data);
+        }
+        Ok(())
+    }
+
     fn store(&self, role: &str, write: bool) -> Result<Store> {
         Store::open(
             self.host.host_path,
@@ -364,6 +417,7 @@ pub(crate) fn run(program: &str, args: &[&str], groups: bool, host: DesktopHost)
         network,
         profile: opts.profile,
         groups,
+        progress_json: opts.progress_json,
     };
     match opts.action {
         Some(Command::Estimate(options))
@@ -397,14 +451,32 @@ fn execute(ctx: &ContextHost, command: Command) -> Result<()> {
             } else {
                 catalog::resolve(ctx, &pool)?
             };
-            pool::check(link, network, ctx.host.cancelled)
+            pool::check(link, network, ctx.host.cancelled)?;
+            ctx.event(
+                "checked",
+                serde_json::json!({
+                    "route":link.endpoint.addr, "id":link.endpoint.pin.to_string(),
+                }),
+            );
+            Ok(())
         }
         Command::Save {
             name,
             link,
             directory,
-        } => catalog::save_input(ctx, &name, link.as_deref(), directory.as_deref()),
-        Command::Forget { name } => catalog::forget(ctx, &name),
+        } => {
+            catalog::save_input(ctx, &name, link.as_deref(), directory.as_deref())?;
+            ctx.event(
+                "saved",
+                serde_json::json!({"name":name,"directory":directory.is_some()}),
+            );
+            Ok(())
+        }
+        Command::Forget { name } => {
+            catalog::forget(ctx, &name)?;
+            ctx.event("forgotten", serde_json::json!({"name":name}));
+            Ok(())
+        }
         Command::Room { name, pool } => {
             let relay = if let Some(text) = pool {
                 let link = catalog::resolve(ctx, &text)?;
@@ -415,7 +487,14 @@ fn execute(ctx: &ContextHost, command: Command) -> Result<()> {
             };
             let room = relay.new_room()?;
             catalog::save(ctx, &name, catalog::Saved::Link(room))?;
-            println!("Private room · both sides connect out. Anyone with this invitation can participate.\nRoom link  {room}");
+            if ctx.progress_json {
+                ctx.event(
+                    "invitation",
+                    serde_json::json!({"kind":"room", "name":name, "link":room.to_string()}),
+                );
+            } else {
+                println!("Private room · both sides connect out. Anyone with this invitation can participate.\nRoom link  {room}");
+            }
             Ok(())
         }
         Command::Pool { options, announce } => options.serve(
@@ -424,11 +503,15 @@ fn execute(ctx: &ContextHost, command: Command) -> Result<()> {
             Some((ctx, announce)),
             || (ctx.host.cancelled)(),
         ),
-        Command::Offers { links, public } => hire::display(ctx, &links, public),
+        Command::Offers {
+            links,
+            public,
+            json,
+        } => hire::display(ctx, &links, public, json),
         Command::Earn(args) => earn::run(ctx, args),
         Command::Estimate(args) => estimate::run(ctx, args),
         Command::Hire(args) => hire::hire(ctx, args),
-        Command::Status { id, chain } => billing::status(ctx, id.as_deref(), chain),
+        Command::Status { id, chain, json } => billing::status(ctx, id.as_deref(), chain, json),
         Command::Resume { id, link } => hire::resume(ctx, &id, false, link.as_deref()),
         Command::Cancel {
             id, provider: true, ..

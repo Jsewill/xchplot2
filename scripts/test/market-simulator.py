@@ -255,6 +255,20 @@ class Lab:
     async def run(self, *args, expect=0):
         return await self.finish(await self.start(*args), expect)
 
+    async def event(self, proc, event):
+        async def next_event():
+            while line := await proc.stdout.readline():
+                if line.startswith(b"\x1e"):
+                    report = json.loads(line[1:])
+                    if report.get("event") == event:
+                        assert report["market"] and report["network"] == self.network
+                        return report
+                else:
+                    assert b"Send to" not in line and b"Provider link" not in line
+            raise AssertionError(f"Missing {event} event")
+
+        return await asyncio.wait_for(next_event(), 45)
+
     async def read(self, proc, fragment):
         lines = []
         while True:
@@ -436,6 +450,8 @@ class Lab:
         self.chain.rates = [9, 6, 5]
         preview = await self.run(label, *base, "--preview")
         assert "0.000288 TXCH maximum" in preview and "Wallet fees" in preview, preview
+        estimate = json.loads(await self.run(label, *base, "--preview", "--json"))
+        assert estimate["liveFees"] and not estimate["ready"]
         before = len(self.chain.submitted)
         too_low = await self.run(label, *base, "--max-fee", "0.00001", "--preview", expect=1)
         assert "below the current" in too_low and "Send to" not in too_low, too_low
@@ -1688,6 +1704,7 @@ class Lab:
         print("PASS mistaken deposit returned before expiry without starting work", flush=True)
 
     async def order(self, label, board=None, wallet=False, use_cat=False, public=False, relay_only=False, relays=None):
+        app = not (wallet or board or public)
         asset = "XCH"
         unit = "0.000000000123"
         cap = "0.000000000246"
@@ -1702,7 +1719,7 @@ class Lab:
         seller = await self.start(label, "earn", "--price", unit, "--payout", address(SELLER),
             "--max-members", 2, "--group-members", 2, "--asset", asset,
             *(["--pool", board] if board else []), *(["--allow-wallet"] if wallet else []),
-            *(["--public"] if public else []))
+            *(["--public"] if public else []), *(["--progress-json"] if app else []))
         if board or public:
             route = await self.read(seller, "Joining pool at ")
             link = "--public" if public else board
@@ -1710,6 +1727,10 @@ class Lab:
                 if "per member" in await self.run(label, "offers", link):
                     break
                 await asyncio.sleep(0.12)
+        elif app:
+            event = await self.event(seller, "invitation")
+            assert event["kind"] == "provider"
+            link = event["link"]
         else:
             link = await self.read(seller, "Provider link")
         dest = self.folder / f"plots with spaces {label}"
@@ -1727,9 +1748,32 @@ class Lab:
         rejected = await self.run(label, *purchase, "--budget", unit, "--preview", expect=1)
         assert "budget" in rejected, rejected
         before = len(self.chain.submitted)
-        buyer = await self.start(label, *purchase, "--budget", cap, "-f", FARMER, "-c", POOL,
-            "--refund", address(BUYER), "-o", dest)
-        invoice = decode_puzzle_hash(await self.read(buyer, "Send to"))
+        terms = [*purchase, "--budget", cap, "-f", FARMER, "-c", POOL,
+                 "--refund", address(BUYER), "-o", dest]
+        if not board and not public:
+            # The app consumes structured terms. A refreshed offer can have a
+            # new expiry but a changed order must require a fresh decision.
+            listing = json.loads(await self.run(label, "offers", link, "--json"))
+            provider, = listing["offers"]
+            assert provider["price"] == unit and link not in json.dumps(listing)
+            report = json.loads(await self.run(label, *terms, "--preview", "--json"))
+            assert report["price"] == cap and report["liveFees"] and report["ready"]
+            assert report["providers"][0]["id"] == provider["id"]
+            assert link not in json.dumps(report)
+            terms.extend(["--if-quote", report["quote"]])
+            changed = terms.copy()
+            changed[changed.index("--collection") + 1] = "8"
+            rejected = await self.run(label, *changed, expect=1)
+            assert "Nothing was reserved" in rejected, rejected
+            assert not list(dest.iterdir()) and len(self.chain.submitted) == before
+        buyer = await self.start(label, *terms, *(["--progress-json"] if app else []))
+        if app:
+            payment = await self.event(buyer, "invoice")
+            assert payment["amount"] == cap and payment["invoice"] == 1
+            assert payment["profile"] == label and link not in json.dumps(payment)
+            invoice = decode_puzzle_hash(payment["send"])
+        else:
+            invoice = decode_puzzle_hash(await self.read(buyer, "Send to"))
         assert bool(list(dest.glob("*.gplot"))) == wallet
         if relays:
             first = relays[route.split()[0]]
@@ -1759,12 +1803,30 @@ class Lab:
         match = re.search(r"([a-f0-9]{12}) · provider", status)
         assert match, status
         order_id = match.group(1)
+        journal = json.loads(await self.run(label, "status", order_id, "--json"))
+        assert {row["role"] for row in journal["orders"]} == {"buyer", "provider"}
+        assert all(row["authorized"] == cap and row["accepted"] == 1 for row in journal["orders"])
+        assert link == "--public" or link not in json.dumps(journal)
         preview = await self.run(label, "settle", order_id)
         assert "Preview only" in preview and len(self.chain.submitted) == before
         early = await self.run(label, "refund", order_id, "--submit")
         assert "Refund available" in early and len(self.chain.submitted) == before
-        result = await self.run(label, "settle", order_id, "--submit")
-        assert "Submitted" in result and len(self.chain.submitted) == before+1, result
+        if app or use_cat:
+            chain = json.loads(await self.run(label, "status", order_id, "--chain", "--json"))
+            assert chain["chain"] and link not in json.dumps(chain)
+            assert any(row["coin"] == deposit.name().hex()
+                       for order in chain["orders"] for payment in order["invoices"] for row in payment["deposits"])
+            action = ("settle", order_id, "--json")
+            review = json.loads(await self.run(label, *action))
+            assert review["market"] and review["settlement"] == "payout" and len(review["transactions"]) == 1
+            refused = await self.run(label, *action, "--submit", "--if-quote", "00" * 32, expect=1)
+            assert "Nothing was submitted" in refused and len(self.chain.submitted) == before
+            result = json.loads(await self.run(label, *action, "--submit", "--if-quote", review["quote"]))
+            assert len(result["submitted"]) == 1
+        else:
+            result = await self.run(label, "settle", order_id, "--submit")
+            assert "Submitted" in result, result
+        assert len(self.chain.submitted) == before+1
         funding, = self.chain.submitted[-1].coin_spends
         assert funding.coin == deposit
         result = await self.run(label, "settle", order_id, "--submit")

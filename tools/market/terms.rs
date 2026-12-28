@@ -155,6 +155,22 @@ impl Asset {
         10u64.pow(self.decimals() as u32)
     }
 
+    /// Keep decimals as strings in app reports, including values beyond the
+    /// exact integer range of a JavaScript number.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Xch => "TXCH",
+            Self::Cat(_) => "CAT",
+        }
+    }
+
+    pub fn identifier(self) -> Option<String> {
+        match self {
+            Self::Xch => None,
+            Self::Cat(id) => Some(id.to_string()),
+        }
+    }
+
     pub fn display(self, amount: u64) -> String {
         let units = self.units(amount);
         match self {

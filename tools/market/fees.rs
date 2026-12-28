@@ -176,26 +176,37 @@ pub struct Priced {
 }
 
 impl Priced {
-    pub fn describe(&self, network: Network) {
-        let label = match self.tier {
+    pub fn target(&self) -> &'static str {
+        match self.tier {
             Some(0) => "fast · 1 min target",
             Some(1) => "standard · 5 min target",
             Some(_) => "economy · 1 hour target",
             None => "manual",
-        };
+        }
+    }
+
+    pub fn warning(&self, network: Network) -> Option<String> {
+        if self.fee == 0 {
+            return Some("No network fee. Farmers may skip this transaction.".into());
+        }
+        if self.tier.is_none() {
+            let baseline = Rates::baseline(network).fee(2, self.cost).ok()?;
+            if self.fee < baseline {
+                return Some(format!("Below the usual {} for this transaction. It may not confirm. Review --fee auto.", Asset::Xch.display(baseline)));
+            }
+        }
+        None
+    }
+
+    pub fn describe(&self, network: Network) {
+        let label = self.target();
         println!(
             "  Network fee  {} · {label} · {} cost units",
             Asset::Xch.display(self.fee),
             self.cost
         );
-        if self.fee == 0 {
-            println!("  No network fee. Farmers may skip this transaction.");
-        } else if self.tier.is_none() {
-            if let Ok(baseline) = Rates::baseline(network).fee(2, self.cost) {
-                if self.fee < baseline {
-                    println!("  Below the usual {} for this transaction. It may not confirm. Review --fee auto.", Asset::Xch.display(baseline));
-                }
-            }
+        if let Some(warning) = self.warning(network) {
+            println!("  {warning}");
         }
     }
 }

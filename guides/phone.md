@@ -1,5 +1,9 @@
 # Connect a phone
 
+To **watch or manage a farm**, use a private [farm invitation](app.md#connect-a-second-machine)
+in the development app. The phone link below is for practice and
+contributing compute. It grants no farm controls.
+
 To try one small plot without a computer, [open the browser demo](https://jsewill.github.io/xchplot2/#try).
 To help a job that's already plotting, [connect to its pool](#help-a-running-fill).
 

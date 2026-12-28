@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSCameraUsageDescription</key>
+  <string>Scan a pairing code displayed by your xchplot2 farm controller.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Read progress and manage farms you pair with on this network.</string>
+</dict>
+</plist>

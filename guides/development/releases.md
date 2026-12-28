@@ -14,13 +14,39 @@ publishing, review the final notes and asset list for relevance to users.
 
 The release workflow builds Linux archives and experimental Windows ZIPs
 for x86-64 and ARM64 through the standalone CMake executable and CPack.
-It also packages the [experimental Apple Silicon CLI](#build-the-apple-silicon-zip).
+It also packages the [experimental Apple Silicon app and CLI](#build-the-apple-silicon-zip).
 The SYCL x86-64 Linux image pins Ubuntu 24.04, AdaptiveCpp
 25.10, CUDA 12.9.1, ROCm 7.1.1, and LLVM 20, with Level Zero.
 All three platforms use the same [release Rust version](../../ci/release/rust-toolchain).
 ROCm 7.1.1 provides the LLVM 20 runtime compiler needed by the shared generic
 build; the former AMD-only archive used ROCm 6.2 with LLVM 18.
 Keep `INSTALL.md` and the archive README in sync with these pins.
+
+## Stage the desktop app
+
+For a Linux or Windows release, run this step on the target OS and CPU
+before packaging either backend. On Linux, run it on the host before
+starting the plotting container. Regular Cargo and CMake CLI builds skip
+this step.
+
+Install the [release Rust version](../../ci/release/rust-toolchain), Python 3,
+Node.js 24 with npm, CMake and the [Tauri build prerequisites](https://v2.tauri.app/start/prerequisites/).
+For Linux releases, use Ubuntu 22.04 with `libwebkit2gtk-4.1-dev`,
+`libdbus-1-dev`, `librsvg2-dev` and `libssl-dev` to preserve the native CUDA
+runtime baseline. On Windows, use the native MSVC Rust toolchain and
+replace `python3` with `python`.
+
+```bash
+cargo install --locked --features cli cargo-about --version 0.9.2
+python3 ci/release/build-gui.py
+```
+
+This checks the Svelte interface, bundles its local assets, builds the
+launcher and controller, and writes their notices to `build/desktop`.
+Both plotting backends reuse that directory for the same checkout.
+Restage after changing the app or its assets. The release workflow passes
+the matching desktop files to each packaging job. Keep the intermediate
+desktop artifact in Actions.
 
 ## Build the Linux archive
 
@@ -80,7 +106,8 @@ Manual runs of `Binary release` let you select a backend, platform and
 host architecture. Each defaults to `all`. PR checks select jobs from
 changed paths. Only a tag push attaches files to a draft.
 
-1. Keep `Cargo.toml`, `Cargo.lock` and `CMakeLists.txt` at the same version.
+1. Keep the version in `CMakeLists.txt`, the root and `gui/src-tauri`
+   Cargo manifests and lockfiles, and `gui/src-tauri/tauri.conf.json` in sync.
    Tag the reviewed commit once as `vVERSION` to build all nine archives.
 2. Start hardware checks as soon as each archive, checksum and matching
    qualification kit appear. Use the same run, backend, platform and
@@ -98,10 +125,14 @@ Use `all` or `sycl` for the backend and `all` or `aarch64` for the architecture.
 gh workflow run release.yml --ref main -f platform=macos
 ```
 
-The [Apple workflow](../../.github/workflows/apple-silicon.yml) bundles the
-ARM64 CLI, Metal runtime, kernel bitcode and licenses. A fresh macOS 26
-runner checks the extracted signatures, version, CPU plots and Metal
-proofs. Publish only the ZIP and checksum from `macos-aarch64-metal`.
+The [Apple workflow](../../.github/workflows/apple-silicon.yml) builds the
+desktop app alongside the Metal plotter. It uses `build-gui.py --apple-kit`
+to put the launcher, controller, ARM64 CLI, Metal runtime, kernel bitcode
+and licenses inside `xchplot2.app`. Preserve the ZIP's symbolic links so
+the existing `bin/xchplot2` command and the hardware tester can find them.
+A fresh macOS 26 runner checks the extracted ad hoc signatures, architecture,
+version, CPU plots and Metal proofs. Publish only the ZIP and checksum from
+`macos-aarch64-metal`.
 Keep the [hardware tester](ci.md#apple-silicon) in Actions.
 
 ## Publish container images
@@ -224,6 +255,47 @@ on OpenMP against the CPU reference, covering CUDA-enabled builds without
 an NVIDIA driver.
 Add `--sycl-probe build/release-linux/tools/sanity/hellosycl` to test kernel execution
 (use `build/release-windows/tools/sanity/hellosycl.exe` on Windows).
+
+The archive check validates the launcher, controller, architecture and
+notices. It also runs the controller without a desktop session.
+
+### Check the packaged interface
+
+The Linux x86-64 CUDA job exercises the extracted app with CPU plots.
+To repeat the checks from the repository root on Ubuntu 24.04, install
+`webkit2gtk-driver`, `libwebkit2gtk-4.1-0`, `xvfb`, `xauth`, `dbus-x11` and
+`openssl`. Use a disk-backed temporary directory and set `package` to the
+extracted directory containing `bin`.
+
+```bash
+package="/path/to/extracted/package"
+for suite in gui gui_accessibility gui_access; do
+    xvfb-run -a -s '-screen 0 1600x1100x24 -nolisten tcp' dbus-run-session -- \
+        python3 "scripts/test/$suite.py" "$package" || break
+done
+```
+
+The native checks cover drive changes after review, fill, replot, keyboard
+navigation, narrow windows and startup without the plotter. The browser
+check pairs a viewer and an operator over loopback HTTPS, reloads the page,
+pauses the test job and checks revocation.
+
+For the paid order check, activate a Python 3.12 virtual environment with
+the [SpendSim dependencies](../../CONTRIBUTING.md#test-paid-orders-without-a-wallet).
+It verifies delivery and payout using simulated coins.
+
+```bash
+xvfb-run -a -s '-screen 0 1600x1100x24 -nolisten tcp' dbus-run-session -- \
+    python scripts/test/gui_market.py "$package"
+```
+
+On each desktop, open the extracted launcher from the file manager and
+check the matching backend with another build on the search path. Test
+closing and reopening the window during a disposable job, then check the
+missing-backend message using a separate copy without the plotter.
+
+### Check the packaged GPU backend
+
 For GPU qualification, use the exact archive and its matching build or
 retained qualification tools on the target operating system.
 

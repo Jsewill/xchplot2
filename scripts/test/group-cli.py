@@ -31,7 +31,9 @@ COMPUTE_FARMING_PLOT_KEY = fixtures["COMPUTE_FARMING_PLOT_KEY"]
 farming_plan_rows = fixtures["farming_plan_rows"]
 header = fixtures["header"]
 inspection_path = fixtures["inspection_path"]
+local_reader = fixtures["local_reader"]
 private_record = fixtures["private_record"]
+pos1_source = fixtures["pos1_source"]
 replot_rpc_fixture = fixtures["replot_rpc_fixture"]
 
 # Controls that start idle jobs select devices afresh and have no --devices
@@ -2377,7 +2379,8 @@ def check_farm_updates(run, command, verify, root):
     assert json.loads(run("status", staged[1], "--json").stdout)["control"] == "paused"
     assert not any(list(drive.glob("*.gplot")) for drive in staged)
     run("resume", staged[1], "--policy-only")
-    assert json.loads(run("status", staged[0], "--json").stdout)["control"] == "active"
+    other_job = json.loads(run("status", staged[0], "--json").stdout)
+    assert other_job["control"] == "active"
     unused = root / "other reviewed destination"
     unused.mkdir()
     unstarted = root / "two unstarted destinations.plan"
@@ -2391,6 +2394,9 @@ def check_farm_updates(run, command, verify, root):
     original = next(directory.glob("*.gplot"))
     original_hash = digest(original)
     before = snapshot(directory)
+    for action in (["pause", directory, "--policy-only"], ["fill", directory, "--cancel-update"]):
+        refused = run(*action, "--if-scope", other_job["control_scope"], code=2)
+        assert "Refresh its status" in refused.stderr and snapshot(directory) == before, refused
     for selector in (("status", unstarted), ("plan", "--status", "--from-plan", unstarted)):
         unrelated = json.loads(run(*selector, "--inspect", "--json", code=2).stdout)
         assert not unrelated["inspection_complete"] and unrelated["status"] == "unavailable"
@@ -2419,11 +2425,15 @@ def check_farm_updates(run, command, verify, root):
     assert snapshot(directory) == before
     status_review = root / "status.plan"
     run("plan", directory, "--save-plan", status_review)
+    selected = json.loads(run("status", "--from-plan", status_review, "--json").stdout)
+    assert Path(selected["job_directory"]).samefile(directory)
+    assert selected["control_scope"] == status["control_scope"] and selected["job_id"] == status["job_id"]
     offline = root / "offline future policy"
     directory.rename(offline)
     try:
         status = json.loads(run("plan", "--status", status_review, "--json", code=2).stdout)
         assert status["read_only"] and not status["inspection_complete"] and status["status"] == "unavailable"
+        assert "job_directory" not in status and "control_scope" not in status
     finally:
         offline.rename(directory)
     assert snapshot(directory) == before
@@ -2489,7 +2499,10 @@ def check_farm_updates(run, command, verify, root):
         refused = run("fill", "--replot", action, directory, code=2)
         assert "--replot requires" in refused.stderr, refused
     assert snapshot(directory) == before and SEED not in review.read_text(encoding="utf-8")
-    run("fill", review, *runtime, "--quiet", point="farm-plan-all-staged", code=86)
+    replay = json.loads(run("fill", "--from-plan", review, *runtime, "--plan-only", "--json").stdout)
+    assert replay["fill_scope"] == planned["fill_scope"]
+    assert planned["existing_job"] and planned["job_id"] == selected["job_id"] == replay["job_id"]
+    run("fill", review, *runtime, "--quiet", "--if-scope", planned["fill_scope"], point="farm-plan-all-staged", code=86)
     assert digest(original) == original_hash and private_record(directory, "grow-farm.plan.next").is_file()
     def diagnose_job():
         unchanged = snapshot(directory)
@@ -2509,7 +2522,9 @@ def check_farm_updates(run, command, verify, root):
         assert damaged["status"] == "warning" and "checksum" in damaged["detail"], damaged
     finally:
         staged.write_bytes(intact)
-    run("fill", "-r", directory, *runtime, "--quiet")
+    recovery = json.loads(run("fill", "-r", directory, *runtime, "--plan-only", "--json").stdout)
+    assert recovery["existing_job"] and recovery["job_id"] == selected["job_id"]
+    run("fill", "-r", directory, *runtime, "--quiet", "--if-scope", recovery["fill_scope"])
     clean = diagnose_job()
     assert clean["status"] == "info" and "Saved fill" in clean["detail"], clean
     added_plot, = set(directory.glob("*.gplot")) - {original}
@@ -2536,10 +2551,20 @@ def check_farm_updates(run, command, verify, root):
         fd = os.open(directory, os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            queued = json.loads(run("fill", "--update", directory, "--capacity-bytes", "80M", *runtime, "--json").stdout)
+            update = ["fill", "--update", directory, "--capacity-bytes", "80M", *runtime, "--json"]
+            preview = json.loads(run(*update, "--plan-only").stdout)
+            later = ["fill", "--update", directory, "--capacity-bytes", "84M", *runtime, "--json"]
+            reviewed = json.loads(run(*later, "--plan-only").stdout)
+            queued = json.loads(run(*update, "--if-scope", preview["fill_scope"]).stdout)
             assert queued["status"] == "queued"
+            assert "fill_scope" not in json.loads(run(*later, "--plan-only").stdout)
+            refused = run(*later, "--if-scope", reviewed["fill_scope"], code=2)
+            assert "update is pending" in refused.stderr, refused
             waiting = json.loads(run("plan", "--status", directory, "--json").stdout)
             assert waiting["update_status"] == waiting["diagnosis"]["status"] == "queued"
+            assert status["control_scope"] != waiting["control_scope"]
+            refused = run("fill", "--cancel-update", directory, "--if-scope", status["control_scope"], code=2)
+            assert "pending requests changed" in refused.stderr, refused
             for operation in ("plan", "fill"):
                 assert "update is pending" in run(operation, directory, "--repair-only", *runtime, code=2).stderr
             assert json.loads(run("status", directory, "--json").stdout)["update_status"] == "queued"
@@ -2548,7 +2573,7 @@ def check_farm_updates(run, command, verify, root):
                 refused = run("fill", "--cancel-update", directory, "--json", code=2)
                 assert "Nothing was cancelled" in refused.stderr and not refused.stdout, refused
             assert json.loads(run("status", directory, "--json").stdout)["update_status"] == "queued"
-            cancelled = run("fill", "--cancel-update", directory, "--json")
+            cancelled = run("fill", "--cancel-update", directory, "--if-scope", waiting["control_scope"], "--json")
             assert json.loads(cancelled.stdout)["status"] == "cancelled" and not cancelled.stderr, cancelled
             assert json.loads(run("fill", "--cancel-update", directory, "--json").stdout)["status"] == "none"
             cancelled = json.loads(run("status", directory, "--json").stdout)
@@ -2563,10 +2588,22 @@ def check_farm_updates(run, command, verify, root):
 
     added = root / "added future policy"
     added.mkdir()
-    run("fill", "--extend", directory, added, "--farming-max-eligible-groups", 4,
-        *runtime, "--quiet", point="farm-plan-all-staged", code=86)
+    extension = ["fill", "--extend", directory, added, "--farming-max-eligible-groups", 4, *runtime]
+    preview = json.loads(run(*extension, "--plan-only", "--json").stdout)
+    extension += ["--if-scope", preview["fill_scope"]]
+    # Even an empty folder at the same path can now belong to a different drive.
+    original_folder = added.rename(root / "reviewed extension")
+    added.mkdir()
+    before = snapshot(directory)
+    refused = run(*extension, code=2)
+    assert "changed after preview" in refused.stderr and snapshot(directory) == before and not list(added.iterdir())
+    added.rmdir()
+    original_folder.rename(added)
+    run(*extension, "--quiet", point="farm-plan-all-staged", code=86)
     assert list(private_record(directory, "grow-farm.plan").parent.glob("grow-farm.update-*.request"))
-    run("fill", "-r", added, *runtime, "--quiet")
+    recovery = json.loads(run("fill", "-r", added, *runtime, "--plan-only", "--json").stdout)
+    assert recovery["job_id"] == selected["job_id"]
+    run("fill", "-r", added, *runtime, "--quiet", "--if-scope", recovery["fill_scope"])
     applied = json.loads(run("status", added, "--json").stdout)
     assert applied["update_status"] == "applied" and any(record["status"] == "applied" for record in applied["updates"])
     assert [digest(path) for path in paths] == saved_hashes
@@ -2854,13 +2891,18 @@ def check_paused_destination(run, verify, root):
             "--max-groups", 1, "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL,
             "-S", SEED, point="farm-plan-published", code=86)
         if mode == "incremental":
-            run("drain", left, "--policy-only", "--quiet")
+            active = json.loads(run("status", left, "--json", code=(0, 2)).stdout)
+            run("drain", left, "--policy-only", "--quiet", "--if-scope", active["control_scope"])
             draining = run("plan", left, *runtime).stdout
             assert "Plan: draining" in draining and "Next:" not in draining and "After resuming:" in draining, draining
             report = json.loads(run("plan", left, *runtime, "--json").stdout)
             assert report["control"] == "draining" and all(d["control"] == "draining" for d in report["destinations"])
-            run("resume", left, "--policy-only", "--quiet")
-        run("pause", left, "--destination", right, "--policy-only", "--quiet")
+            refused = run("resume", left, "--policy-only", "--if-scope", active["control_scope"], code=2)
+            assert "Refresh its status" in refused.stderr, refused
+            status = json.loads(run("status", right, "--json", code=(0, 2)).stdout)
+            run("resume", left, "--policy-only", "--quiet", "--if-scope", status["control_scope"])
+        status = json.loads(run("status", left, "--json", code=(0, 2)).stdout)
+        run("pause", left, "--destination", right, "--policy-only", "--quiet", "--if-scope", status["control_scope"])
         partial_plan = run("plan", left, *runtime).stdout
         assert "partly on hold" in partial_plan and "Next:" in partial_plan and "--destination" in partial_plan, partial_plan
         run("pause", left, "--policy-only", "--quiet")
@@ -2931,13 +2973,16 @@ def check_farm_remounts(run, verify, root, runtime):
     run("fill", review, *runtime)
 
     # One selector must find both owners after exchanging mount points.
+    previous = json.loads(run("status", a, "--json", code=(0, 2)).stdout)
     a.rename(b)
     c.rename(a)
+    refused = run("pause", a, "--destination", a, "--policy-only", "--if-scope", previous["control_scope"], code=2)
+    assert "Refresh its status" in refused.stderr, refused
     run("pause", a, "--destination", a, "--policy-only")
     status = json.loads(run("status", a, "--inspect", "--json").stdout)
     assert [(d["directory"], d["control"]) for d in status["destinations"]] == [
         (str(b), "active"), (str(a), "paused")]
-    run("resume", b, "--destination", a, "--policy-only")
+    run("resume", b, "--destination", a, "--policy-only", "--if-scope", status["control_scope"])
     run("fill", a, "-r", "--allow-missing", *runtime)
     assert [digest(next(d.glob("*.gplot"))) for d in (b, a)] == original
 
@@ -2950,7 +2995,8 @@ def check_farm_remounts(run, verify, root, runtime):
         retired.mkdir()
         live.mkdir()
         run("fill", retired, live, *keys, *limits, *runtime)
-        run("retire", live, "--destination", retired, "--policy-only", "--quiet")
+        active = json.loads(run("status", live, "--json").stdout)
+        run("retire", live, "--destination", retired, "--policy-only", "--quiet", "--if-scope", active["control_scope"])
         run("fill", live, "-r", *runtime)
         previous = snapshot(retired)
         fd = os.open(retired, os.O_RDONLY)
@@ -3013,7 +3059,9 @@ def check_farm_remounts(run, verify, root, runtime):
             run("fill", current, *external)
         else:
             handoff = dict(point="farm-plan-published", code=86) if mode == "interrupted" else {}
-            run("fill", current, "-r", "--relocate", old, current, *external, **handoff)
+            relocate = ["fill", current, "-r", "--relocate", old, current, *external]
+            preview = json.loads(run(*relocate, "--plan-only", "--json").stdout)
+            run(*relocate, "--if-scope", preview["fill_scope"], **handoff)
             lane, = json.loads(run("status", current, "--inspect", "--json").stdout)["destinations"]
             assert lane["pending_files"] == 1 and lane["directory"] == str(current), lane
             if mode == "paused":
@@ -3659,7 +3707,8 @@ def check_repair_only(run, verify, root):
     # Nothing needs generation, even though there is capacity to grow.
     idle = json.loads(run("plan", directory, *runtime, "--repair-only", "-M", "16M", "--json").stdout)
     assert idle["feasible"] and idle["completion_forecast"]["remaining_members"] == 0
-    run(*fill, "--repair-only", "-M", "16M")
+    assert idle["existing_job"] and idle["job_id"] == status["job_id"]
+    run(*fill, "--repair-only", "-M", "16M", "--if-scope", idle["fill_scope"])
     assert list(directory.glob("*.gplot")) == [rebuilt] and rebuilt.stat().st_mtime_ns == written
 
     # Identification comes from the sealed membership and memo even
@@ -3714,7 +3763,12 @@ def check_repair_only(run, verify, root):
     backup.unlink()
     refused = run(*fill, "--repair-damaged", suspect, "-M", "16M", code=2)
     assert "--max-host-ram" in refused.stderr and digest(suspect) == damaged and not backup.exists()
-    run(*fill, "--repair-damaged", suspect, point="farm-damaged-preserved", code=86)
+    # The same bytes at the same path can belong to a replacement file.
+    outside.replace(suspect)
+    refused = run(*fill, "--repair-damaged", suspect, "--if-scope", preview["fill_scope"], code=2)
+    assert "changed after preview" in refused.stderr and digest(suspect) == damaged and not backup.exists()
+    current = json.loads(run(*fill, "--repair-damaged", suspect, "--plan-only", "--json").stdout)
+    run(*fill, "--repair-damaged", suspect, "--if-scope", current["fill_scope"], point="farm-damaged-preserved", code=86)
     assert digest(backup) == damaged and not suspect.exists()
     assert "--repair-only" in run(*fill, "--repair-damaged", suspect, code=2).stderr
     assert "Repair complete" in run(*fill, "--repair-only").stderr
@@ -8472,29 +8526,13 @@ def check_replot(binary, root, reference=None):
 
     farm = directory / "old and new plots"
     farm.mkdir()
-    reader = directory / "reader"
-    (reader / "config").mkdir(parents=True)
-    (reader / "config" / "config.yaml").write_text("self_hostname: localhost\nharvester:\n  num_threads: 1\n  plot_directories:\n  - " +
-                                                  json.dumps(str(farm)) + "\n", encoding="utf-8")
-    executable = directory / "chia-fixture"
-    executable.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + " " +
-                          shlex.quote(str(Path(__file__).resolve().with_name("group_fixtures.py"))) + ' "$@"\n', encoding="utf-8")
-    executable.chmod(0o700)
+    reader, executable = local_reader(directory, farm)
     fixture = {"roots": [str(farm)]}
 
     def flags(**values):
         temporary = reader / "fixture.next"
         temporary.write_text(json.dumps({**fixture, **values}), encoding="utf-8")
         temporary.replace(reader / "fixture.json")
-
-    def pos1_source(route):
-        plot_id = hashlib.sha256(bytes.fromhex(route + FARMER)).digest()
-        memo = bytes.fromhex(route + FARMER + "9a" * 32)
-        legacy = (b"Proof of Space Plot" + plot_id + bytes([18]) + struct.pack(">H", 4) + b"v1.0" +
-                  struct.pack(">H", len(memo)) + memo)
-        first_table = len(legacy) + 80
-        legacy += b"".join(struct.pack(">Q", first_table + 8 * i) for i in range(10)) + bytes(128)
-        return plot_id, legacy
 
     flags()
     source = farm / "legacy.plot"
@@ -8684,6 +8722,7 @@ def check_replot(binary, root, reference=None):
     reviewed = review.read_bytes()
     replay = json.loads(run("fill", "--plan-only", "--from-plan", review, "--chia-root", automatic_reader,
                             "--chia-executable", executable, "-M", ram, "--json").stdout)
+    assert continuity["fill_scope"] == replay["fill_scope"]
     for layout in (continuity, replay):
         assert (layout["objective"], layout["standby_seconds"], layout["wake_ms"]) == ("idle", 720, 500)
     assert review.read_bytes() == reviewed
@@ -8966,7 +9005,7 @@ def check_replot(binary, root, reference=None):
             assert detail in blocked.stderr, (policy, selector, blocked.stderr)
             assert snapshot(direct) == protected
     controls.write_text("[fill]\nreplot-confirmation=directory\nreplot-max-source-bytes=1G\n", encoding="utf-8")
-    run("fill", "--resume", direct, "--config", controls, "--plan-only", "--compute", "off")
+    online = json.loads(run("fill", "--resume", direct, "--config", controls, "--plan-only", "--compute", "off", "--json").stdout)
     assert snapshot(direct) == protected
     controls.write_text("[fill]\nreplot=true\n", encoding="utf-8")
     for operation in ("plan", "fill"):
@@ -9007,8 +9046,11 @@ def check_replot(binary, root, reference=None):
     direct_alias = directory / "direct alias"
     direct_alias.symlink_to(direct, target_is_directory=True)
     run("status", "--from-plan", direct_alias / ".xchplot2" / prepared.name, "--json", code=2)
-    run("fill", direct, "--compute", "off", point="replot-journal-all-staged", code=86)
+    run("fill", "--resume", direct, "--if-scope", online["fill_scope"], "--compute", "off",
+        point="replot-journal-all-staged", code=86)
     staged = snapshot(direct)
+    refused = run("pause", direct, "--policy-only", "--if-scope", online["fill_scope"], code=2)
+    assert "migration or its controls changed" in refused.stderr and snapshot(direct) == staged, refused
     for stop in ("--no-resume", "--no-replot"):
         assert stop in run("fill", direct, stop, "--compute", "off", code=2).stderr
         assert snapshot(direct) == staged
@@ -9031,6 +9073,9 @@ def check_replot(binary, root, reference=None):
         assert "exceeding the requested --replot-delete-ahead off" in blocked.stderr
         assert snapshot(direct) == paused
     stopped = json.loads(run("status", direct, "--json", "--config", controls).stdout)
+    journal = private_record(direct, "grow-replot.plan.next")
+    selected = json.loads(run("status", "--manifest", journal, "--json").stdout)
+    assert selected["control_scope"] == stopped["control_scope"] and Path(selected["review_path"]).samefile(prepared)
     # The all-staged interruption still needs reconciliation. Finishing it
     # will not clear the pause, so show both actions in the right order.
     assert stopped["effective_control"] == "paused" and stopped["diagnosis"]["blocking"]
@@ -9043,7 +9088,7 @@ def check_replot(binary, root, reference=None):
     assert "excluded" in blocked.stderr and str(direct) in blocked.stderr and snapshot(direct) == paused
     controls.write_text("[defaults]\nreplot-delete-ahead=off\n[fill]\nreplot-delete-ahead=auto\npaths-from=absent.list\n",
                         encoding="utf-8")
-    run("resume", direct, "--policy-only", "--config", controls)
+    run("resume", direct, "--policy-only", "--config", controls, "--if-scope", stopped["control_scope"])
     check_wait_dashboard(command("fill", direct_alias, "--compute", "off", "--tui"))
     assert digest(direct / "legacy.plot") == source_hash
     waiting_log = directory / "direct waiting.log"
@@ -9137,7 +9182,7 @@ def check_replot(binary, root, reference=None):
                                "--replot-delete-ahead", "off", "--save-plan", queue_review, "--json").stdout)
     assert queue_plan["feasible"] and len(queue_plan["batches"]) == 10
     queue_execute = ["fill", "--from-plan", queue_review, *queue_options]
-    run(*queue_execute, "--harvester", queue_profile_file, *queue_adapter,
+    run(*queue_execute, "--if-scope", queue_plan["fill_scope"], "--harvester", queue_profile_file, *queue_adapter,
         "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="replot-controller-authority-durable", code=86)
     # A control can reach a drive before the controller copy is written.
     # Losing that drive must not let another command reuse its sequence.
@@ -9158,10 +9203,16 @@ def check_replot(binary, root, reference=None):
     advice = shlex.split(conflict["next_safe_action"])
     action = advice[advice.index("pause"):advice.index("--policy-only") + 1]
     assert action == ["pause", "--from-plan", str(queue_review), "--policy-only"], advice
-    run(*action)
+    refused = run(*action, "--if-scope", queue_plan["fill_scope"], code=2)
+    assert "migration or its controls changed" in refused.stderr, refused
+    run(*action, "--if-scope", conflict["control_scope"])
     resolved = json.loads(run("status", queue_review, "--json").stdout)
     assert not resolved["control_conflicts"] and resolved["effective_control"] == "paused"
-    run("resume", "--from-plan", queue_review, "--policy-only")
+    assert resolved["control_scope"] != conflict["control_scope"]
+    resume = ["resume", "--from-plan", queue_review, "--policy-only"]
+    refused = run(*resume, "--if-scope", conflict["control_scope"], code=2)
+    assert "migration or its controls changed" in refused.stderr, refused
+    run(*resume, "--if-scope", resolved["control_scope"])
     parked = queue_dirs[0].with_name("queue left offline")
     queue_dirs[0].rename(parked)
     queue_flags(farmer_unloaded=True)
@@ -9233,7 +9284,7 @@ def check_replot(binary, root, reference=None):
             assert state["controller_authority"]["available"] and state["pending_output_limit"] == 3
             healthy_hashes = {path: digest(path) for path in queue_dirs[1].glob("*.gplot")}
             assert len(healthy_hashes) == 2 and digest(parked / "legacy.plot") == source_hash
-            run("pause", "--from-plan", queue_review)
+            run("pause", "--from-plan", queue_review, "--if-scope", state["control_scope"])
             await_queue(process, lambda value: value["effective_control"] == "paused")
             process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
             assert process.wait(timeout=30) != 0

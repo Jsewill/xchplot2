@@ -320,6 +320,7 @@ struct BatchOptions {
     // CLI defaults this to isatty(stderr); `--progress`/`--no-progress`
     // force it either way.
     bool progress          = false;
+    bool progress_json     = false;
 
     // Quiet (CLI: -q/--quiet): suppress info-level stderr lines —
     // streaming-tier selection notes, multi-device worker banner.

@@ -34,6 +34,15 @@ Look for **64 KiB verified and acknowledged**. That means both ends
 connected through the relay. Run `xchplot2 market offers --public` to
 check prices. A healthy pool may have no sellers available.
 
+In the [desktop preview](app.md#try-paid-compute), choose **Lend this
+device → Find paid pools**, then **Check relay** under Switchboard. Select
+**Continue** and look for **Relay verified**. The **Volunteer pool** search
+only checks saved and nearby pools.
+
+Buying instead? In **Paid compute → Buy**, choose **Help my fill** or
+**Buy plot files**. Select **Find paid pools → Switchboard → Compare offers**.
+You can check prices without placing an order.
+
 | I want to… | Next step |
 |---|---|
 | [Sell spare compute](#keep-offering-this-computer) | Choose **Offer this computer** and enter `public` when asked where to offer. |

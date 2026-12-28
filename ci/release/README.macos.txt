@@ -1,13 +1,18 @@
 xchplot2 for Apple Silicon — experimental
 
-Use macOS 26 or later on an Apple Silicon Mac. Keep bin, lib and licenses
-together. The CPU plotter and the Metal GPU plotter share this download.
+Use macOS 26 or later on an Apple Silicon Mac. The CPU plotter and the
+Metal GPU plotter share this download.
 
 Keep your mainnet plots. This format works on Chia testnet11 and will not
 be valid on mainnet. Use a separate test directory and a v2 Plot NFT,
 including for self-pooling.
 
-Open Terminal in the extracted directory. Check the build and the GPU.
+Open xchplot2.app in Finder. The app includes the plotter and runtime.
+This experimental build is ad hoc signed. If macOS blocks it, see the
+installation guide below. Closing the window leaves running jobs active.
+
+Keep the extracted folder together to use the bin and lib shortcuts.
+For the command line, open Terminal there and check the build and GPU.
 
   ./bin/xchplot2 --version
   ./bin/xchplot2 devices -v

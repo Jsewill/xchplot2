@@ -11,7 +11,7 @@ build = "build.rs"
 # Cargo's source scan even in a checkout without usable Git metadata.
 exclude = [
     "/build/", "/build-*/", "/third_party/", "/tmp/", "__pycache__/",
-    "/site/", "/contrib/android/", "/contrib/browser/",
+    "/site/", "/gui/", "/contrib/android/", "/contrib/browser/",
     "/docs/", "/FEATURES.md", "*.log", "xchplot2-diag-*.txt",
     "*.gplot", "*.plot2", "xchplot2-job-*.tsv*",
 ]
@@ -25,7 +25,7 @@ path = "src/main.rs"
 [workspace]
 members = ["backends/cuda"]
 default-members = ["."]
-exclude = ["keygen-rs"]
+exclude = ["keygen-rs", "gui/src-tauri"]
 
 [workspace.package]
 version = "0.18.0"

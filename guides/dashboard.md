@@ -1,5 +1,8 @@
 # Monitor a live job
 
+In the [development app](app.md#follow-a-job), choose **Open job** and
+pick a saved destination. For the terminal dashboard, use the keys below.
+
 Press **Enter** on an empty line during an interactive fill to open the
 dashboard. Press **q** to return to normal output and **Enter** to reopen it.
 In a second terminal, use `xchplot2 status DIR --tui` with a directory in the job.

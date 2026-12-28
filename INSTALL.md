@@ -40,6 +40,27 @@ Both archives contain `bin/xchplot2` (`bin\xchplot2.exe` on Windows).
 To keep both, extract them into separate directories and use the full path to
 the one you want. [CMake installs](#cmake) use distinct command names.
 
+### Open the app
+
+The graphical launcher is in [development builds](gui/README.md). The
+0.18.0 archives, CLI-only builds and containers still use the command line.
+If you have a launcher, extract the whole package first. You don't need
+a terminal, Node.js or an external browser to use it.
+
+| System | What to open | What the window needs |
+|---|---|---|
+| Linux | `bin/xchplot2-gui` | WebKitGTK 4.1, e.g. `libwebkit2gtk-4.1-0` on Ubuntu |
+| Windows | `bin\xchplot2-gui.exe` | Microsoft Edge WebView2 Runtime |
+| Apple Silicon | `xchplot2.app` | macOS 26 or later. See [Apple Silicon](#apple-silicon) for launch restrictions. |
+
+On Linux, choose **Settings → Add or update shortcut** to put xchplot2
+in your application menu. The SYCL and CUDA builds get separate entries.
+Repeat after moving or replacing the extracted directory.
+Each launcher uses the plotter in its own package. Keep the controller,
+plotter and runtime from that build together.
+
+[Try the app](guides/app.md) or [start the CLI](#verify-the-download-and-start-the-cli).
+
 ### Apple Silicon
 
 Download the files ending in `macos-aarch64-metal.zip` and

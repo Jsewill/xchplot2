@@ -1,9 +1,15 @@
 # xchplot2 GUI plan
 
-**Design proposal.** The screenshots use a fictional farm. The native GUI,
-remote administration and multi-farm view are planned. For the current
-tools, see [installation](../../INSTALL.md), the [terminal and browser
-dashboards](../dashboard.md) and [phone support](../phone.md).
+**Development build.** [Use the app](../app.md) or
+[build and test it](../../gui/README.md). The desktop window, local
+controller and opt-in remote access share a single interface. Android
+and iOS use it as companion clients. Phone compute has its own
+[pairing and limits](../phone.md).
+
+This document records the design goals and acceptance checks. Its mockups
+use fictional data. They don't establish platform coverage or measured
+performance. For the 0.18.0 downloads, see the [terminal and browser
+dashboards](../dashboard.md).
 
 A farmer should be able to open **xchplot2**, select a folder, review the
 drives and start filling. They can close the window, check progress from a
@@ -20,7 +26,7 @@ Switchboard is the visual design's working name and the name of the
 [public compute pool](../paid-compute.md#try-switchboard). Reserve that
 label in the app for the pool.
 
-| Platform | Proposed entry point |
+| Platform | Entry point |
 |---|---|
 | Windows | Double-click `xchplot2-gui.exe`. Start the GUI and its background processes without a console window. |
 | Linux | Run `xchplot2-gui` directly from the archive. Include an `xchplot2.desktop` entry and icon for the application menu. |

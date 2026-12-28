@@ -52,6 +52,9 @@ pub(super) fn after_help(program: &str) -> String {
 
 #[derive(Args, PartialEq)]
 pub struct Estimate {
+    /// Return the estimate as JSON. All prices use exact decimal strings.
+    #[arg(long)]
+    json: bool,
     /// Seconds to prepare one member, including assembly. No plotting.
     #[arg(long, value_parser=speed_or_time, value_name="SECONDS", conflicts_with="sample")]
     seconds_per_member: Option<u64>,
@@ -187,8 +190,17 @@ fn local_cost(amount: u64) -> String {
     }
 }
 
+struct Pricing {
+    minimum: u64,
+    suggested: u64,
+    current: u64,
+    gross: u64,
+    comparison: &'static str,
+    net_per_hour: f64,
+}
+
 impl Estimate {
-    fn report(&self, preparation: u64, bytes: u64) -> Result<Option<String>> {
+    fn report(&self, ctx: &ContextHost, preparation: u64, bytes: u64) -> Result<Option<String>> {
         let n = self.group_members;
         let costs = &self.costs;
         let bill = costs.bill(preparation, bytes)?;
@@ -203,6 +215,63 @@ impl Estimate {
         } else {
             "planner estimate"
         };
+        let one = Asset::Xch.scale();
+        let local_rate =
+            |percent| per_member(bill.total, n, percent, Asset::Xch, one).map(local_cost);
+        let asset = self.asset;
+        let pricing = self
+            .asset_value
+            .filter(|_| bill.total > 0)
+            .map(|value| -> Result<_> {
+                let minimum = per_member(bill.total, n, 0, asset, value)?;
+                let suggested = per_member(bill.total, n, margin, asset, value)?;
+                let current = self
+                    .price
+                    .as_deref()
+                    .map(|s| asset.amount(s))
+                    .transpose()?
+                    .unwrap_or(suggested);
+                let gross = current.checked_mul(n.into()).context(OVERFLOW)?;
+                let comparison = if current < minimum {
+                    "below cost"
+                } else if current < suggested {
+                    "covers cost, below target"
+                } else {
+                    "meets target"
+                };
+                let net = gross as f64 * value as f64 / asset.scale() as f64 - bill.total as f64;
+                Ok(Pricing {
+                    minimum,
+                    suggested,
+                    current,
+                    gross,
+                    comparison,
+                    net_per_hour: net / one as f64 * output / members,
+                })
+            })
+            .transpose()?;
+        if self.json {
+            let priced = pricing.as_ref().filter(|_| costs.upload_mbps.is_some());
+            let suggested = priced.map(|p| asset.units(p.suggested));
+            println!(
+                "{}",
+                serde_json::json!({
+                    "estimate":true, "profile":ctx.profile, "network":ctx.network, "strength":self.strength,
+                    "k":ctx.network.k(), "members":n, "bytes":bytes,"sizeBasis":size,
+                    "preparation":seconds(preparation),"upload": costs.upload_mbps.map(|_|seconds(bill.upload)),
+                    "elapsed":seconds(bill.elapsed),"perHour":output,
+                    "wh":costs.watts.map(|_|bill.watt_micros as f64/HOUR as f64/members),
+                    "electricity":local_cost(bill.electricity),"hardware":local_cost(bill.time),
+                    "traffic":local_cost(bill.traffic), "total":(bill.total>0).then(||local_cost(bill.total)),
+                    "cost":local_rate(0)?, "target":local_rate(margin)?, "margin":format_units(margin,2),
+                    "asset":asset.label(),"assetId":asset.identifier(), "assetValue":self.asset_value.map(|v|format_units(v,12)),
+                    "minimum":pricing.as_ref().map(|p| asset.units(p.minimum)),"suggested":suggested,
+                    "current":self.price,"comparison":priced.and_then(|p|self.price.as_ref().map(|_|p.comparison)),
+                    "afterCosts":priced.map(|p|format!("{:.5}",p.net_per_hour))
+                })
+            );
+            return Ok(suggested);
+        }
         println!(
             "  File              {:.4} GB · {size} · {n} {label}",
             bytes as f64 / GB as f64
@@ -248,9 +317,6 @@ impl Estimate {
             local_cost(bill.traffic)
         );
         println!("  Total cost        {} per file", local_cost(bill.total));
-        let one = Asset::Xch.scale();
-        let local_rate =
-            |percent| per_member(bill.total, n, percent, Asset::Xch, one).map(local_cost);
         println!("  Break-even        {} per member", local_rate(0)?);
         if margin > 0 {
             println!(
@@ -260,14 +326,22 @@ impl Estimate {
             );
         }
         println!("Only the costs you entered are included. The buyer funds network fees.");
-        let Some(value) = self.asset_value else {
+        let (
+            Some(value),
+            Some(Pricing {
+                minimum,
+                suggested,
+                current,
+                gross,
+                comparison,
+                net_per_hour,
+            }),
+        ) = (self.asset_value, pricing)
+        else {
             println!("To price in test coins, supply your own --asset-value. No exchange rate is assumed.");
             return Ok(None);
         };
-        let asset = self.asset;
-        let minimum = per_member(bill.total, n, 0, asset, value)?;
-        let suggested = per_member(bill.total, n, margin, asset, value)?;
-        let unit = if asset == Asset::Xch { "TXCH" } else { "CAT" };
+        let unit = asset.label();
         println!(
             "\nTest pricing · {} valued at {} in your currency",
             asset.display(asset.scale()),
@@ -286,31 +360,16 @@ impl Estimate {
                 asset.units(suggested * u64::from(n))
             );
         }
-        let current = self
-            .price
-            .as_deref()
-            .map(|s| asset.amount(s))
-            .transpose()?
-            .unwrap_or(suggested);
-        let gross = current.checked_mul(n.into()).context(OVERFLOW)?;
         if self.price.is_some() {
             let revenue = u128::from(gross) * u128::from(value);
             let scale = u128::from(asset.scale());
             let paid = u128::from(bill.total) * scale;
-            let comparison = if current < minimum {
-                "below cost"
-            } else if current < suggested {
-                "covers cost, below target"
-            } else {
-                "meets target"
-            };
             println!(
                 "  Your price        {} {unit}/member · {comparison} · {:.2}% margin",
                 asset.units(current),
                 100. * (1. - paid as f64 / revenue as f64)
             );
         }
-        let net = gross as f64 * value as f64 / asset.scale() as f64 - bill.total as f64;
         let at = if self.price.is_some() {
             "your price"
         } else {
@@ -318,7 +377,7 @@ impl Estimate {
         };
         println!(
             "  After costs       ~{:.5} per busy hour in your currency at {at}",
-            net / one as f64 * output / members
+            net_per_hour
         );
         if n > 1 {
             println!(
@@ -339,7 +398,9 @@ impl Estimate {
                 .checked_mul(n.into())
                 .context(OVERFLOW)?;
         }
-        println!("Seller estimate · k{k} · strength {strength} · no offer or wallet access");
+        if !self.json {
+            println!("Seller estimate · k{k} · strength {strength} · no offer or wallet access");
+        }
         let expected = (ctx.host.file_bytes)(k, strength, n);
         ensure!(
             expected > 0,
@@ -347,6 +408,7 @@ impl Estimate {
         );
         if let Some(us) = self.seconds_per_member {
             return self.report(
+                ctx,
                 us.checked_mul(n.into()).context(OVERFLOW)?,
                 self.file_bytes.unwrap_or(expected),
             );
@@ -358,11 +420,13 @@ impl Estimate {
         let limits = &self.resources;
         let engine = plot::engine(ctx, limits.temp_dir.as_deref())?;
         plot::check_resources(ctx, engine.root(), Some(limits), strength, n, 1)?;
-        println!(
-            "Timing one temporary file on {} · about {:.3} GB plus scratch. Ctrl+C to stop.",
-            limits.devices,
-            expected as f64 / GB as f64
-        );
+        if !self.json {
+            println!(
+                "Timing one temporary file on {} · about {:.3} GB plus scratch. Ctrl+C to stop.",
+                limits.devices,
+                expected as f64 / GB as f64
+            );
+        }
         let job = plot::FileSpec {
             k,
             strength,
@@ -379,14 +443,17 @@ impl Estimate {
             .max(1);
         let bytes = prepared.bytes;
         drop(prepared);
-        println!("One local sample includes startup, assembly and file checks. Upload speed is an input.");
-        self.report(us, bytes)
+        if !self.json {
+            println!("One local sample includes startup, assembly and file checks. Upload speed is an input.");
+        }
+        self.report(ctx, us, bytes)
     }
 }
 
 impl Default for Estimate {
     fn default() -> Self {
         Self {
+            json: false,
             sample: false,
             seconds_per_member: None,
             file_bytes: None,

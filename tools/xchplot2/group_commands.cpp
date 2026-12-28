@@ -24,6 +24,7 @@ constexpr std::string_view replot_delete_ahead_help =
     "                           Deleting an old plot is irreversible.\n";
 constexpr std::string_view dashboard_start_help =
     "  --tui / --no-tui          open the dashboard immediately or keep ordinary output\n"
+    "  --progress-json           send framed dashboard records to stderr\n"
     "                            By default, press Enter on an empty line during a foreground fill or grow to open it\n"
     "                            During a fill, b finds pools and q hides the dashboard\n";
 constexpr std::string_view chia_path_help =
@@ -131,7 +132,7 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --manifest FILE          locate an existing farming job directly\n"
         "  --save-plan FILE         save a plan without private plot keys under a new filename\n"
         "  -F, --from-plan FILE     explicit alternative to supplying PLAN directly\n"
-        "  --save-profile FILE      export reusable harvester or migration setup\n"
+        "  --save-profile FILE      plan: export reusable harvester or migration setup\n"
         "  --resource-setting SETTING  advanced reviewed resource bound by stable ID; repeatable\n"
         "  --metadata-only          plan: inspect saved metadata without checking destinations or recovery\n"
         "  --assess-jobs             plan: check saved plans together against one harvester budget\n"
@@ -162,7 +163,7 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --farm-adapter-timeout-ms N  farm snapshot deadline, default 180000 ms (30000 per RPC)\n"
         "  --extend                 add destinations or refresh capacity, including during fill\n"
         "  --update                 revise capacity and parameters for future groups\n"
-        "  --cancel-update          cancel a queued ordinary-job update\n"
+        "  --cancel-update          fill: cancel a queued ordinary-job update\n"
         "  --allow-missing          with --resume, continue available destinations; incomplete exit 4\n"
         "  --repair-only            rebuild missing groups from a saved fill, then stop before new work\n"
         "  --repair-damaged FILE    preserve one identified group in .xchplot2 and include it in --repair-only\n"
@@ -177,6 +178,8 @@ void command_help_all(std::string_view command, std::string_view program)
         "  -r, --resume              recover interrupted work before growing (always enabled)\n";
     else std::cout << farm_size_help <<
         "  --plan-only               preview a fill without writing\n"
+        "  --if-scope HEX            require fill_scope from fill --plan-only --json or, for\n"
+        "                            --cancel-update, control_scope from status --json\n"
         "  -r, --resume              load keys and all destinations from any directory in the job\n"
         << fill_key_help <<
         "  -S, --seed HEX            optional 32-byte seed; otherwise generated and saved privately\n";
@@ -243,11 +246,11 @@ void configuration_help(std::string_view command)
     else if (command == "plan" || command == "fill")
     {
         std::cout << "  --no-directory-only  --no-allow-missing\n"
-            "  --no-status  --no-watch  --no-inspect  --no-live  --no-metadata-only\n"
-            "  --no-extend  --no-update  --no-cancel-update\n";
+            "  --no-status  --no-watch  --no-inspect  --no-live\n"
+            "  --no-extend  --no-update\n";
         if (command == "plan")
-            std::cout << "  --no-assess-jobs  --no-inventory  --no-revalidate  --no-calibrate  --no-upgrade-job  --no-compare\n";
-        else std::cout << "  --no-plan-only\n";
+            std::cout << "  --no-metadata-only  --no-assess-jobs  --no-inventory  --no-revalidate  --no-calibrate  --no-upgrade-job  --no-compare\n";
+        else std::cout << "  --no-plan-only  --no-cancel-update\n";
     }
     else if (command != "grow") std::cout << "  --no-policy-only\n";
 }
@@ -261,6 +264,7 @@ void command_help(std::string_view command, bool all, std::string_view program)
             "Supply a saved member or its recorded parent. Without a selector, use the current directory.\n\n"
             "  --watch                  refresh until interrupted\n"
             "  --tui                    watch in an interactive dashboard (q closes)\n"
+            "  --progress-json          send framed dashboard records to stderr\n"
             "  --web                    watch using a private local HTML page (Ctrl-C removes it, no server)\n"
             "  --web-dir DIR            create the page inside an existing private folder, such as a mounted share\n"
             "                           readers can see farm paths, job progress and worker names\n"
@@ -270,7 +274,11 @@ void command_help(std::string_view command, bool all, std::string_view program)
             "  --timeout-ms N           total live query time in milliseconds, 100..3600000; default 5000\n"
             "  --compute off|auto       select whether live status inspects shared compute\n"
             "  --compute-directory DIR  saved pool to inspect\n"
+            "  --compute-broker HOST:PORT  query this broker during live status\n"
             "  --harvester FILE          local migration profile with selected readers and service settings\n"
+            "  --farm-adapter NAME      chia, gigahorse or drchia for live migration checks\n"
+            "  --chia-root DIR          reader configuration for live migration checks\n"
+            "  --chia-executable FILE   installed reader CLI for live migration checks\n"
             "  -F, --from-plan FILE     inspect a saved plan\n"
             "  --manifest FILE          locate a saved farming job directly\n"
             "  -M, --max-host-ram SIZE   inspection memory budget\n"
@@ -298,6 +306,7 @@ void command_help(std::string_view command, bool all, std::string_view program)
             std::cout << "  -F, --from-plan REVIEW   select a started replot by its saved review (also accepts positional REVIEW)\n";
         std::cout << "  --destination DIR        select a saved destination; repeat for more destinations\n"
             "  --policy-only            save the control setting without starting an idle job\n"
+            "  --if-scope HEX           require the current control_scope from status --json\n"
             "  --manifest FILE          locate the saved farming job directly\n"
             "  -M, --max-host-ram SIZE   host memory budget\n"
             "  --json                    machine-readable result\n"
@@ -439,7 +448,8 @@ pos2gpu::GroupOptions pos2gpu::group_batch_options(pos2gpu::BatchOptions const& 
     if (options.skip_existing) tokens.emplace_back("--resume");
     if (options.quiet) tokens.emplace_back("--quiet");
     if (options.verbose) tokens.emplace_back("--verbose");
-    tokens.emplace_back(options.tui == group_grow::DashboardStart::open ? "--tui" : options.progress ? "--progress" : "--no-progress");
+    tokens.emplace_back(options.progress_json ? "--progress-json" : options.tui == group_grow::DashboardStart::open ? "--tui" :
+        options.progress ? "--progress" : "--no-progress");
     if (options.tui == group_grow::DashboardStart::off) tokens.emplace_back("--no-tui");
     tokens.insert(tokens.end(), extra.begin(), extra.end());
     auto args = command_arguments("plot", std::move(tokens));

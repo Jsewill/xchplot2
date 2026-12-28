@@ -68,6 +68,7 @@ void help(std::string_view command, bool all)
         "If several pools are available, choose one in the terminal or supply --pool ID.\n"
         "Lending runs in the foreground. Ctrl-C stops it after accepted work finishes.\n"
         "  --background            lend now and at login through this user's worker service\n"
+        "  --no-background         lend in the foreground even when background lending is configured\n"
         "  --pool ID               select a pool by ID or unique prefix\n"
         "  --tui                   choose a pool interactively and open the foreground worker dashboard\n"
         "                          Press Enter during ordinary lending to open the dashboard, or q to hide it.\n" << group_grow::dashboard_appearance_help <<

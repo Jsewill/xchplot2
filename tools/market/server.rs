@@ -92,6 +92,10 @@ impl Pool {
         let tls = Listener::new(&store.identity, !self.public)?;
         let invitation = tls.link(advertised, Role::Pool)?;
         let meter = Meter::start(store, self.relay_limit, self.public)?;
+        let progress = desktop
+            .as_ref()
+            .map(|(ctx, _)| *ctx)
+            .filter(|ctx| ctx.progress_json);
         let standalone = desktop.is_none();
         let _lan = if let Some((ctx, announce)) = desktop {
             lan::Lan::announce(ctx, announce, invitation, socket.local_addr()?)?
@@ -119,7 +123,14 @@ impl Pool {
                 path.display()
             );
         }
-        if !standalone || self.public {
+        if let Some(ctx) = progress {
+            ctx.event(
+                "invitation",
+                serde_json::json!({
+                    "kind":"pool", "public":self.public, "link":invitation.to_string(),
+                }),
+            );
+        } else if !standalone || self.public {
             println!("Pool link  {invitation}");
         }
         io::stdout().flush()?;

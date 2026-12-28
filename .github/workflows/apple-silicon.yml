@@ -51,7 +51,7 @@ jobs:
           retention-days: 30
 
   metal:
-    name: Build the macOS 26 Metal plotter
+    name: Build the macOS 26 app and Metal plotter
     runs-on: macos-26
     timeout-minutes: 75
     outputs:
@@ -62,12 +62,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
       - name: Install native build tools
         id: tools
         run: |
           brew install llvm@20 lld@20 libomp boost ninja cargo-about
-          rustup toolchain install "$(cat ci/release/rust-toolchain)" --profile minimal --component rust-docs
-          echo "RUSTUP_TOOLCHAIN=$(cat ci/release/rust-toolchain)" >> "$GITHUB_ENV"
+          rust_version="$(cat ci/release/rust-toolchain)-aarch64-apple-darwin"
+          rustup toolchain install "$rust_version" --profile minimal --component rust-docs
+          echo "RUSTUP_TOOLCHAIN=$rust_version" >> "$GITHUB_ENV"
           { xcodebuild -version; brew list --versions llvm@20 lld@20 libomp boost; } > "$RUNNER_TEMP/metal-tools"
           echo "versions=$(shasum -a 256 "$RUNNER_TEMP/metal-tools" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
@@ -92,8 +98,10 @@ jobs:
             -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DCMAKE_EXE_LINKER_FLAGS=-Wl,-headerpad_max_install_names \
             -DAdaptiveCpp_DIR="$GITHUB_WORKSPACE/.apple-toolchain/lib/cmake/AdaptiveCpp"
           cmake --build "$RUNNER_TEMP/xchplot2" --parallel 3 --target xchplot2 hellosycl sycl_g_x_parity sycl_t1_parity
-      - name: Package the standalone Apple Silicon CLI
+      - name: Package the Apple Silicon app and CLI
         id: package
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '26.0'
         run: |
           set -euo pipefail
           version=$(sed -n 's/^project([^ ]* VERSION \([^ ]*\) .*/\1/p' CMakeLists.txt)
@@ -123,8 +131,9 @@ jobs:
           cp -R "$rust_docs/licenses" "$kit/licenses/rust-standard-library/"
           cargo about generate --locked --fail --features "phone market" --manifest-path keygen-rs/Cargo.toml --target aarch64-apple-darwin \
             --output-file "$kit/licenses/rust.txt" ci/release/licenses.hbs
+          python3 ci/release/build-gui.py --apple-kit "$kit"
           cd "$RUNNER_TEMP/runtime"
-          zip -qr "$package.zip" "$package"
+          zip -qry "$package.zip" "$package"
           shasum -a 256 "$package.zip" > "$package.zip.sha256"
       - uses: actions/upload-artifact@v7
         with:
@@ -159,20 +168,31 @@ jobs:
         with:
           name: macos-aarch64-metal
           path: inputs
-      - name: Check the extracted CLI, signatures and CPU proofs without Homebrew
+      - name: Check the extracted app, CLI, signatures and CPU proofs without Homebrew
         run: |
           set -euo pipefail
           cd inputs
           shasum -a 256 -c "$PACKAGE.zip.sha256"
           unzip -q "$PACKAGE.zip" -d "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/$PACKAGE"
-          for image in bin/xchplot2 lib/*.dylib lib/hipSYCL/*.dylib lib/hipSYCL/llvm-to-backend/*.dylib; do
+          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          codesign --verify --deep --strict xchplot2.app
+          plutil -lint xchplot2.app/Contents/Info.plist
+          test -x bin/xchplot2-gui
+          test -s xchplot2.app/Contents/Resources/icon.icns
+          test -s lib/hipSYCL/bitcode/libkernel-sscp-metal-full.bc
+          for notice in gui-rust.txt svelte.txt esm-env.txt tauri-js.txt plugin-{barcode-scanner,notification}.spdx {Barlow,FiraMono}-OFL.txt; do
+            test -s "licenses/$notice"
+          done
+          grep -F '  objc2-web-kit ' licenses/gui-rust.txt
+          bin/xchplot2-controller --help
+          for image in bin/xchplot2 bin/xchplot2-gui bin/xchplot2-controller lib/*.dylib lib/hipSYCL/*.dylib lib/hipSYCL/llvm-to-backend/*.dylib; do
+            test "$(lipo -archs "$image")" = arm64
             codesign --verify --strict "$image"
           done
           # The 7 GiB runner caches its image. Free that file cache before
           # the CPU practice check applies the normal memory limits.
           sudo -n purge
-          export PATH=/usr/bin:/bin:/usr/sbin:/sbin
           cli="$PWD/bin/xchplot2"
           version=${PACKAGE#xchplot2-}
           "$cli" --version | grep -Fx "xchplot2 ${version%-macos-aarch64-metal} (${GITHUB_SHA:0:12})"
@@ -192,7 +212,7 @@ jobs:
           cd "$RUNNER_TEMP"
           unzip -q "$GITHUB_WORKSPACE/inputs/xchplot2-apple-test.zip"
           mv "$PACKAGE" xchplot2-apple-test/metal
-          zip -q -r xchplot2-apple-silicon.zip xchplot2-apple-test
+          zip -qry xchplot2-apple-silicon.zip xchplot2-apple-test
       - name: Prepare the extracted kit on a fresh Metal device
         run: |
           cd "$RUNNER_TEMP"

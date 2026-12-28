@@ -44,12 +44,25 @@ fn describe(state: Usage) -> String {
     )
 }
 
-pub fn status(ctx: &ContextHost) -> Result<()> {
+fn usage(ctx: &ContextHost) -> Result<Option<Usage>> {
     let root = Store::path(ctx.host.host_path, ctx.network, &ctx.profile, "pool", false)?;
-    if !root.as_os_str().is_empty() {
-        if let Some(state) = store::read::<Usage>(&root.join("relay.json"))? {
-            println!("{}", describe(state));
-        }
+    if root.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    store::read(&root.join("relay.json"))
+}
+
+pub fn report(ctx: &ContextHost) -> Result<Option<serde_json::Value>> {
+    Ok(usage(ctx)?.map(|s| serde_json::json!({
+        "month": format!("{:04}-{:02}", s.month / 100, s.month % 100),
+        "charged":s.charged.to_string(),
+        "remaining": (s.limit != u64::MAX).then(|| s.limit.saturating_sub(s.charged).to_string()),
+    })))
+}
+
+pub fn status(ctx: &ContextHost) -> Result<()> {
+    if let Some(state) = usage(ctx)? {
+        println!("{}", describe(state));
     }
     Ok(())
 }

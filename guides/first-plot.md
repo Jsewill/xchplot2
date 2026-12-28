@@ -12,6 +12,11 @@ window to discard it. Practice plots can't be farmed.
 
 ## Try the desktop app
 
+With the [development app](app.md), choose **Try a practice plot**.
+To keep the file, choose **Keep** and select a new filename.
+
+## Try the command line
+
 If you installed native CUDA with Cargo or CMake, use `xchplot2-cuda`
 in place of `xchplot2` throughout this guide.
 

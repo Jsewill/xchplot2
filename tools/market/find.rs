@@ -18,6 +18,9 @@ use std::time::Instant;
 
 #[derive(Args, Default)]
 pub struct Find {
+    /// List routes as JSON. Private invitations are identified only by their saved name.
+    #[arg(long)]
+    json: bool,
     /// Find live public relays, using saved directories or the project list.
     #[arg(long, conflicts_with_all=["saved_only","discovery","interface"])]
     pub public: bool,
@@ -135,17 +138,18 @@ fn load_sources(ctx: &ContextHost, dirs: &[(String, String)]) -> Result<Vec<Pool
     Ok(pools)
 }
 
-pub fn local(ctx: &ContextHost, args: &Find) -> Result<Vec<Pool>> {
-    let book = catalog::saved(ctx)?;
+fn local(ctx: &ContextHost, args: &Find, book: &catalog::Book) -> Result<Vec<Pool>> {
     let mut pools = Vec::new();
-    for (name, saved) in &book {
+    for (name, saved) in book {
         match saved {
             Saved::Link(link) => pools.push(Pool {
                 name: name.clone(),
                 source: "Saved".into(),
                 link: *link,
             }),
-            Saved::Directory(_) if args.saved_only => println!("  {name} · Community directory"),
+            Saved::Directory(_) if args.saved_only && !args.json => {
+                println!("  {name} · Community directory")
+            }
             _ => {}
         }
     }
@@ -161,14 +165,14 @@ pub fn local(ctx: &ContextHost, args: &Find) -> Result<Vec<Pool>> {
                 Err(e) => eprintln!("{e:#}"),
             }
         }
-        let dirs = directories(ctx, args, &book)?;
+        let dirs = directories(ctx, args, book)?;
         match load_sources(ctx, &dirs) {
             Ok(rows) => pools.extend(rows),
             Err(e) if !pools.is_empty() => eprintln!("{e:#}"),
             Err(e) => return Err(e),
         }
         unique(&mut pools);
-    } else if book.is_empty() {
+    } else if book.is_empty() && !args.json {
         println!(
             "No saved names in this profile. Save an invitation with {} save NAME -.",
             ctx.command()
@@ -308,11 +312,42 @@ fn print(rows: &[Pool], show_links: bool) {
 }
 
 pub fn run(ctx: &ContextHost, args: Find) -> Result<()> {
+    let mut names = Vec::new();
     let rows = if args.public {
         public(ctx, &args)?
     } else {
-        local(ctx, &args)?
+        let book = catalog::saved(ctx)?;
+        if args.json && args.saved_only {
+            names.extend(
+                book.iter()
+                    .filter(|(_, saved)| matches!(saved, Saved::Directory(_)))
+                    .map(|(name, _)| name.clone()),
+            );
+        }
+        local(ctx, &args, &book)?
     };
+    if args.json {
+        let pools: Vec<_> = rows
+            .iter()
+            .map(|pool| {
+                let public = pool.link.is_public_pool();
+                serde_json::json!({
+                    "name": pool.name, "scope": pool.scope(), "source": pool.source,
+                    "route": pool.link.endpoint.addr, "id": pool.link.endpoint.pin.to_string(),
+                    "direct": pool.link.role == Role::Provider, "public": public,
+                    "link": public.then(|| pool.link.to_string()),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "market": true, "network": ctx.network, "profile": ctx.profile, "pools": pools,
+                "directories": names, "savedOnly": args.saved_only, "public": args.public,
+            })
+        );
+        return Ok(());
+    }
     print(&rows, true);
     if rows.is_empty() && !args.saved_only {
         println!(
@@ -332,7 +367,7 @@ pub fn pick(ctx: &ContextHost, public_search: bool) -> Result<Pool> {
     let mut rows = if public_search {
         public(ctx, &args)?
     } else {
-        local(ctx, &args)?
+        local(ctx, &args, &catalog::saved(ctx)?)?
     };
     ensure!(
         !rows.is_empty(),
@@ -399,7 +434,7 @@ pub fn guided(ctx: &ContextHost) -> Result<()> {
         _ => anyhow::bail!("Select one of the available actions."),
     })?;
     match action.as_str() {
-        "1" => super::hire::display(ctx, &[row.link.to_string()], false),
+        "1" => super::hire::display(ctx, &[row.link.to_string()], false, false),
         "2" | "5" => super::hire::guided(ctx, action == "5", selected),
         "3" => catalog::save(ctx, &guide::ask("Save as", None)?, Saved::Link(row.link)),
         "4" => super::earn::guided(ctx, false, selected),

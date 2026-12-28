@@ -129,7 +129,7 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
     } else {
         None
     };
-    thread::scope(|scope| -> Result<()> {
+    let (proofs, amount) = thread::scope(|scope| -> Result<(u64, u64)> {
         let board_task = if direct {
             None
         } else {
@@ -272,10 +272,24 @@ pub fn run(ctx: &ContextHost, direct: bool) -> Result<()> {
             "  4   Receipt accepted. The provider would receive {}.",
             terms.asset.display(contract.amount)
         );
-        Ok(())
+        let buyer = Record::load(&customer, id)?;
+        let file = buyer
+            .buyer()?
+            .files
+            .first()
+            .context("Missing verified file")?;
+        Ok((file.proofs, contract.amount))
     })?;
     drop((customer, provider, board, producer));
     root.close()?;
+    ctx.event(
+        "demo",
+        serde_json::json!({
+            "network": network, "direct": direct, "members": members, "k": network.k(),
+            "proofs": proofs, "asset": terms.asset.label(), "price": terms.asset.units(terms.price),
+            "paid": terms.asset.units(amount)
+        }),
+    );
     println!("\nDone. Temporary files removed. No wallet was accessed.");
     Ok(())
 }

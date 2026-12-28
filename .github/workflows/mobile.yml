@@ -1,0 +1,91 @@
+name: Mobile app
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/mobile.yml
+      - ci/release/rust-toolchain
+      - gui/**
+      - '!gui/src-tauri/src/controller/**'
+      - '!gui/src-tauri/src/local.rs'
+      - '!gui/xchplot2.desktop'
+      - site/assets/*.svg
+      - site/assets/fonts.css
+      - site/assets/*.ttf
+      - site/assets/*.otf
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build the ${{ matrix.platform }} app
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Android
+            runner: ubuntu-24.04
+            target: aarch64-linux-android
+          - platform: iOS
+            runner: macos-26
+            target: aarch64-apple-ios
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install the native target and interface dependencies
+        run: |
+          version=$(cat ../ci/release/rust-toolchain)
+          rustup toolchain install "$version" --profile minimal --target ${{ matrix.target }}
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+          npm ci --ignore-scripts --no-fund --no-audit
+      - name: Build and inspect the unsigned Android APK
+        if: matrix.platform == 'Android'
+        run: |
+          set -euo pipefail
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          export NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export ANDROID_NDK_HOME="$NDK_HOME" ANDROID_NDK_ROOT="$NDK_HOME" ANDROID_NDK="$NDK_HOME"
+          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865"
+          npm run android:init
+          npm run tauri -- android build --ci --apk --target aarch64 -- --locked
+          apk=(src-tauri/gen/android/app/build/outputs/apk/universal/release/*.apk)
+          unzip -Z1 "${apk[0]}" | grep -Fx 'lib/arm64-v8a/libxchplot2_gui.so'
+          "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump permissions "${apk[0]}" > "$RUNNER_TEMP/permissions"
+          grep -F 'android.permission.ACCESS_LOCAL_NETWORK' "$RUNNER_TEMP/permissions"
+          grep -F 'android.permission.CAMERA' "$RUNNER_TEMP/permissions"
+      - name: Build and inspect the unsigned iOS archive
+        if: matrix.platform == 'iOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          set -euo pipefail
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v xcodegen || brew install xcodegen
+          command -v pod || brew install cocoapods
+          npm run ios:init
+          npm run tauri -- ios build --ci --debug --target aarch64 --no-sign --archive-only -- --locked
+          app=$(find src-tauri/gen/apple -path '*.xcarchive/Products/Applications/*.app' -type d)
+          test -d "$app"
+          plutil -extract NSCameraUsageDescription raw "$app/Info.plist"
+          plutil -extract NSLocalNetworkUsageDescription raw "$app/Info.plist"
+          test "$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$app/Info.plist")" = AppIcon
+          binary=$(plutil -extract CFBundleExecutable raw "$app/Info.plist")
+          test "$(lipo -archs "$app/$binary")" = arm64

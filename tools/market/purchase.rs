@@ -15,6 +15,7 @@ use super::{
 use crate::desktop::Engine;
 use anyhow::{ensure, Context, Result};
 use coin_protocol::Coin;
+use serde_json::json;
 use std::io::{self, IsTerminal, Write};
 use std::thread;
 use std::time::Duration;
@@ -208,6 +209,15 @@ fn show_invoice(
     } else {
         buyer.record.buyer()?.destination.check(ctx)?;
     }
+    if ctx.progress_json {
+        return ctx.order_event("invoice", &buyer.record, json!({
+            "amount":asset.units(amount), "send":address(dest), "currency":asset.label(),
+            "walletEstimate":hint.ok().map(|fee|Asset::Xch.units(fee)), "confirmBy":end,
+            "undoBlocks":ticket.undo_blocks, "claim":order.deadline()?, "refund":address(order.refund),
+            "allowance":waiting_note, "separateAllowance":ticket.fee_note.is_some(),
+            "provider":hex::encode(order.offer().provider.to_bytes()), "invoice":index+1,
+        }));
+    }
     // Keep the payment and address together, including concurrent orders.
     let _out = io::stdout().lock();
     println!("\nOrder {id} · {what} · {:?}", order.offer().network);
@@ -320,6 +330,7 @@ fn funding(
                 return Ok(None);
             }
             if !returning {
+                ctx.order_event("returning", &buyer.record, json!({}))?;
                 println!("Order {id} · checking the return of your deposit. No work will start.");
                 returning = true;
             }
@@ -351,8 +362,14 @@ fn funding(
                 println!(
                     "Order {id} · undo window closed. Waiting for the remaining confirmations."
                 );
+                if ctx.progress_json {
+                    detected = None;
+                }
             }
             if ready {
+                if matches!(chain, Chain::Local(_)) {
+                    ctx.order_event("funded", &buyer.record, json!({}))?;
+                }
                 return Ok(payment.map(|p| p.coin));
             }
             let current = if waiting_note { note } else { payment };
@@ -364,6 +381,14 @@ fn funding(
                         "payment"
                     };
                     println!("Order {id} · {kind} detected. Waiting for confirmations. Do not send it again.");
+                    ctx.order_event(
+                        "confirming",
+                        &buyer.record,
+                        json!({
+                            "coin":d.coin.coin_id().to_string(), "allowance":waiting_note,
+                            "undoUntil": d.undo_until,
+                        }),
+                    )?;
                     detected = Some(d.coin.coin_id());
                 }
             } else if printed != Some(waiting_note) {
@@ -551,6 +576,7 @@ pub fn run(
             );
             if !demo {
                 println!("Waiting for the provider to produce the file…");
+                ctx.order_event("generating", record, json!({}))?;
             }
             let mut peer = buyer.fetch()?;
             let record = &buyer.record;
@@ -559,6 +585,7 @@ pub fn run(
             let delivery = record.pending.as_ref().context("Missing signed delivery")?;
             if !demo {
                 println!("Receiving {} bytes from the provider…", delivery.body.bytes);
+                ctx.order_event("receiving", record, json!({"bytes":delivery.body.bytes}))?;
             }
             let part = plot::receive(
                 ctx,
@@ -577,6 +604,7 @@ pub fn run(
                 println!("  2   Plot delivered. Checking every member on the buyer’s CPU…");
             } else {
                 println!("Checking full proofs from every member…");
+                ctx.order_event("checking", record, json!({}))?;
             }
             let published = plot::publish(ctx, engine, part, order, &local.destination, &name)?;
             if !escrow {
@@ -627,6 +655,13 @@ pub fn run(
         );
         buyer.record.issue(coin, &buyer.store.identity.key())?;
         buyer.record.save(buyer.store)?;
+        if !demo {
+            ctx.order_event(
+                "receipt",
+                &buyer.record,
+                json!({"proofs":buyer.record.buyer()?.files[index].proofs}),
+            )?;
+        }
         buyer.send_receipts()?;
         if !demo {
             println!("Order {id} · provider acknowledged file {}", index + 1);

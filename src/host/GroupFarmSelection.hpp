@@ -177,11 +177,11 @@ inline FarmSelection resolve_farm_selection(Arguments const& supplied)
     select_positional_farming_mounts(args, result.explicit_mounts);
     discover_farm_destinations(args, result.explicit_mounts);
     check_discovered_mounts(args);
-    if (!args.farm_action.empty() && !args.manifest.empty() &&
+    if ((!args.farm_action.empty() || args.replot_status) && !args.manifest.empty() &&
         (args.manifest.filename() == "grow-replot.plan" || args.manifest.filename() == "grow-replot.plan.next"))
     {
         args.from_plan = args.manifest.parent_path() / "grow-replot.review";
-        require(fs::exists(args.from_plan), "migration manifest controls require its saved private review beside the journal");
+        require(fs::exists(args.from_plan), "migration manifest requires its saved private review beside the journal");
         args.manifest.clear();
     }
     if (args.from_plan.empty() && args.manifest.empty() &&

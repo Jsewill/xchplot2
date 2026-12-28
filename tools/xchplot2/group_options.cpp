@@ -622,6 +622,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         if (key == "--status") { result.replot_status = true; continue; }
         if (key == "--no-status") { result.replot_status = command == "status"; continue; }
         if (key == "--tui" || key == "--no-tui") { result.tui = key == "--tui" ? DashboardStart::open : DashboardStart::off; continue; }
+        if (key == "--progress-json") { result.progress_json = true; continue; }
         if (key == "--watch") { result.status_watch = true; continue; }
         if (key == "--no-watch") { result.status_watch = false; continue; }
         if (key == "--web" || key == "--no-web")
@@ -690,6 +691,13 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             if (replot_check(key, value)) continue;
             if (group_grow::DashboardAppearanceOptions::accepts(key)) result.appearance.set(key, value);
             else if (key == "--group-id") result.group = value;
+            else if (key == "--if-scope")
+            {
+                require((command == "fill" || action) && result.expected_scope.empty() && value.size() == 64 &&
+                    value.find_first_not_of("0123456789abcdef") == std::string::npos,
+                    "--if-scope requires one lower-case scope digest from a fill preview or status");
+                result.expected_scope = value;
+            }
             else if (key == "--pace")
             {
                 require(command == "fill", "--pace is a fill option");
@@ -986,6 +994,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     bool const open_dashboard = result.tui == DashboardStart::open;
     require(!open_dashboard || result.replot_status || command == "plan" || command == "fill" || command == "grow" || command == "plot",
         "--tui is available for planning, plotting or status");
+    require(!result.progress_json || (!open_dashboard && !result.status_web && progress < 0),
+        "use --progress-json separately from --progress, --no-progress, --web and --tui");
     require(!open_dashboard || progress != 0, "choose --tui or --no-progress");
     require((!result.status_watch && !result.status_inspect) || result.replot_status, "--watch and --inspect require status");
     require(!result.status_web || result.replot_status, "--web requires status");
@@ -1050,6 +1060,7 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
             else result.from_plan = std::move(result.target);
             result.target.clear();
         }
+        require(result.expected_scope.empty() || action, "--if-scope requires a control command");
         if (action && !result.from_plan.empty())
         {
             require(group_grow::farm::inventory_detail::is_replot_review(result.from_plan),
@@ -1138,6 +1149,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
         result.replot_inventory = path(defaults.replay_inventory);
     std::sort(result.harvester_logs.begin(), result.harvester_logs.end());
     result.harvester_logs.erase(std::unique(result.harvester_logs.begin(), result.harvester_logs.end()), result.harvester_logs.end());
+    require(result.expected_scope.empty() || (!result.plan_only && !result.replot),
+        "--if-scope requires a reviewed fill. Start a reviewed migration with --from-plan.");
     require(!result.cancel_update || (command == "fill" && !result.update && !result.extend && result.from_plan.empty() &&
         result.relocations.empty() && !result.plan_only && !result.allow_missing),
         "--cancel-update requires fill with one existing job, without another action");
@@ -1189,7 +1202,8 @@ pos2gpu::GroupOptions pos2gpu::parse_group_options(int argc, char** argv, std::s
     require(command.empty() || !result.quiet || !result.verbose, "--quiet and --verbose are mutually exclusive");
     // Match plot/batch: an explicit progress choice wins; otherwise use stderr
     // TTY detection, with quiet suppressing the automatic progress display.
-    if (open_dashboard || progress >= 0) result.progress = open_dashboard || progress != 0;
+    if (result.progress_json) result.progress = false;
+    else if (open_dashboard || progress >= 0) result.progress = open_dashboard || progress != 0;
 #ifdef _WIN32
     else result.progress = !result.quiet && ::_isatty(::_fileno(stderr)) != 0;
 #else

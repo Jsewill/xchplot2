@@ -88,6 +88,7 @@ struct GroupOptions : GroupComputeOptions
     std::map<std::string, std::string> runtime_settings;
     std::set<std::string> specified;
     bool json = false, quiet = false, verbose = false, progress = false, report_metrics = true;
+    bool progress_json = false;
     group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     std::chrono::steady_clock::time_point command_started = std::chrono::steady_clock::now();
@@ -120,6 +121,7 @@ struct GroupOptions : GroupComputeOptions
     std::filesystem::path status_web_directory;
     uint64_t status_timeout_ms = 5000;
     std::string farm_action;
+    std::string expected_scope;
     std::string farming_alternative;
     std::vector<std::string> farming_resource_settings;
     bool policy_only = false, upgrade_job = false;

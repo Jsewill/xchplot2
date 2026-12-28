@@ -1,6 +1,7 @@
 #include "group_commands.hpp"
 #include "compute_output.hpp"
 #include "host/ComputeIdentity.hpp"
+#include "host/Json.hpp"
 #include "host/ShellArgument.hpp"
 #include <iostream>
 
@@ -16,7 +17,7 @@ void help(std::string const& command)
     if (command == "revoke") std::cout << " NODE";
     else if (command == "renew-sign") std::cout << " REQUEST REPLACEMENT";
     else if (command != "members") std::cout << " FILE";
-    std::cout << " [--directory DIR]\n";
+    std::cout << " [--directory DIR]" << (command == "members" ? " [--json]" : "") << '\n';
     std::cout << pos2gpu::compute_output_help;
     if (command == "members") std::cout << "Show the signed member registry. Older enrollments appear after renewal.\n";
     else if (command == "revoke") std::cout << "Revoke a node on the authority machine. Connected members exchange the signed policy automatically.\n"
@@ -40,11 +41,14 @@ int pos2gpu::run_compute_membership(int argc, char** argv)
             command == "renew-import" || command == "policy-export" || command == "policy-import", "unknown compute membership command");
         auto directory = pool::pool_directory(); std::vector<std::string> arguments;
         ComputeOutputOptions output;
+        bool json = false;
         for (int i = 1; i < argc; ++i)
         {
             std::string value = argv[i];
             if (value == "--help" || value == "-h" || value == "--help-all") { help(command); return 0; }
             if (output.parse(value)) continue;
+            if (command == "members" && (value == "--json" || value == "--no-json"))
+            { json = value == "--json"; continue; }
             if (value == "--directory") { require(i + 1 < argc, "missing --directory value"); directory = path(argv[++i]); }
             else { require(!value.starts_with('-'), "unknown option: " + value + "; use compute " + command + " --help"); arguments.push_back(std::move(value)); }
         }
@@ -54,6 +58,30 @@ int pos2gpu::run_compute_membership(int argc, char** argv)
         auto identity = pool::load_pool(directory); require(bool(identity), "shared compute is not configured; use compute create on the broker host or compute join on a worker");
         if (command == "members")
         {
+            if (json)
+            {
+                auto text = [](std::string const& value) { write_json_text(std::cout, value); };
+                std::cout << std::boolalpha << "{\"pool_id\":"; text(identity->pool_id);
+                std::cout << ",\"node_id\":"; text(identity->node_id);
+                std::cout << ",\"can_invite\":" << identity->can_invite
+                          << ",\"policy_generation\":" << identity->policy_generation
+                          << ",\"certificate_expired\":" << identity->certificate_expired
+                          << ",\"authority_expired\":" << identity->authority_expired
+                          << ",\"certificate_expires\":"; text(identity->certificate_expires);
+                std::cout << ",\"authority_expires\":"; text(identity->authority_expires);
+                std::cout << ",\"members\":[";
+                bool comma = false;
+                for (auto const& member : pool::pool_members(*identity))
+                {
+                    if (comma) std::cout << ',';
+                    comma = true;
+                    std::cout << "{\"node_id\":"; text(member.node_id);
+                    std::cout << ",\"name\":"; text(member.name);
+                    std::cout << ",\"revoked\":" << member.revoked << '}';
+                }
+                std::cout << "]}\n";
+                return 0;
+            }
             if (output.details()) std::cout << "Policy generation: " << identity->policy_generation << '\n';
             if (!identity->policy_generation) std::cout << "Legacy enrollment: export policy on the authority machine to migrate.\n";
             for (auto const& member : pool::pool_members(*identity))

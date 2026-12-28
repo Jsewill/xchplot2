@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=xchplot2
+GenericName=Chia plotter
+Comment=Plot drives and manage compute workers
+Exec=xchplot2-gui
+Icon=xchplot2
+Terminal=false
+Categories=Utility;
+StartupNotify=true

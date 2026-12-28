@@ -74,7 +74,7 @@ inline unsigned group_option_values(std::string_view option)
         option == "--calibrate" || option == "--no-calibrate" || option == "--calibration-worker" || option == "--replot-proof-worker" || option == "--replot-structure-worker" || option == "--replot-content-digest" ||
         option == "--json" || option == "--no-json" || option == "--quiet" || option == "--no-quiet" ||
         option == "-q" || option == "--verbose" || option == "--no-verbose" || option == "-v" ||
-        option == "--tui" || option == "--no-tui" || option == "--progress" || option == "--no-progress" || option == "--help" || option == "--help-all" || option == "-h" ||
+        option == "--tui" || option == "--no-tui" || option == "--progress" || option == "--no-progress" || option == "--progress-json" || option == "--help" || option == "--help-all" || option == "-h" ||
         option == "--extend" || option == "--no-extend" || option == "--update" || option == "--no-update" ||
         option == "--cancel-update" || option == "--no-cancel-update" ||
         option == "--policy-only" || option == "--no-policy-only" || option == "--upgrade-job" || option == "--no-upgrade-job" ||
@@ -144,12 +144,12 @@ struct FarmOptionScope
             if (key == "--timeout-ms" && status && !live) return "--timeout-ms requires status --live";
             bool const status_input = status && (key == "--status" || key == "--no-status" || key == "--watch" ||
                 key == "--web" || key == "--no-web" || key == "--web-dir" ||
-                key == "--no-watch" || key == "--tui" || key == "--no-tui" || group_grow::DashboardAppearanceOptions::accepts(key) || key == "--inspect" || key == "--no-inspect" ||
+                key == "--no-watch" || key == "--progress-json" || key == "--tui" || key == "--no-tui" || group_grow::DashboardAppearanceOptions::accepts(key) || key == "--inspect" || key == "--no-inspect" ||
                 key == "--live" || key == "--no-live" || key == "--timeout-ms" || (live && (key == "--compute" ||
                 key == "--compute-directory" || key == "--compute-broker" || key == "--harvester" || key == "--farm-adapter" ||
                 key == "--chia-root" || key == "--chia-executable")));
             bool const action_input = action && (key == "--destination" || key == "--exclude-destination" ||
-                key == "--policy-only" || key == "--no-policy-only");
+                key == "--policy-only" || key == "--no-policy-only" || key == "--if-scope");
             if (!status_input && !action_input && key != "--from-plan" && key != "-F" && key != "--manifest")
                 return action ? "farm control accepts one job selector, --destination, --policy-only, display or memory controls and, for resume or retire, --exclude-destination" :
                     "farm status accepts a job selector, display or memory controls, and explicit --live query inputs";

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 type Result<T> = std::result::Result<T, String>;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
-const USAGE: &str = "phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE]
+const USAGE: &str = "phone [--address IP] [--port PORT] [--broker IP:PORT] [--apk FILE] [--json]
 
 Scan the QR code on a trusted network. Make a practice plot, lend a
 browser CPU or pair the Android app. Plotting keys stay on the computer.
@@ -26,6 +26,7 @@ browser CPU or pair the Android app. Plotting keys stay on the computer.
   --port PORT       page port (default 18447, or another available port)
   --broker IP:PORT  lend to an existing pool instead of testing
   --apk FILE        offer your Android test APK to phones with the link
+  --json            print one private session record instead of a QR code
 
 Linux and Windows host the browser worker and temporary test pool.
 On macOS use --broker to pair the Android app. Full-size k28 work can
@@ -38,6 +39,7 @@ struct Options {
     port: Option<u16>,
     broker: Option<SocketAddrV4>,
     apk: Option<PathBuf>,
+    json: bool,
 }
 
 fn private(ip: Ipv4Addr) -> bool {
@@ -47,10 +49,15 @@ fn private(ip: Ipv4Addr) -> bool {
 impl Options {
     fn parse(program: &str, args: &[&str]) -> Result<Self> {
         let mut opts = Self::default();
-        for pair in args.chunks(2) {
-            let flag = pair[0];
-            let value = || {
-                pair.get(1)
+        let mut tokens = args.iter().copied();
+        while let Some(flag) = tokens.next() {
+            if flag == "--json" && !opts.json {
+                opts.json = true;
+                continue;
+            }
+            let mut value = || {
+                tokens
+                    .next()
                     .filter(|s| !s.is_empty() && !s.starts_with("--"))
                     .ok_or_else(|| {
                         format!("Supply a value for {flag}. Run {program} phone --help.")
@@ -208,11 +215,19 @@ fn bind(ip: Ipv4Addr, port: Option<u16>) -> Result<(TcpListener, Option<TcpListe
         .map_err(|e| format!("Cannot listen on {ip}. {e}. Check --address and --port."))
 }
 
-// The practice and phone commands take option/value pairs. A filename
-// in the value position must never be interpreted as an option.
+// A filename in a value position must never be interpreted as an option.
 fn help_requested(args: &[&str]) -> bool {
-    args.chunks(2)
-        .any(|pair| matches!(pair[0], "-h" | "--help" | "--help-all"))
+    let mut tokens = args.iter().copied();
+    while let Some(flag) = tokens.next() {
+        match flag {
+            "-h" | "--help" | "--help-all" => return true,
+            "--json" => continue,
+            _ => {
+                tokens.next();
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn run(
@@ -244,40 +259,52 @@ pub(crate) fn run(
     let engine = checks::Engine::new(cancelled, available, "phone")?;
     let lab = checks::Practice::prepare(&engine, opts.broker.is_some())?;
     let pool = pool::Pool::start(&engine, ip, opts.broker, groups, browser_worker);
-    if ip != LOCAL && io::stdout().is_terminal() {
-        let color = std::env::var_os("NO_COLOR").is_none()
-            && std::env::var("TERM").as_deref() != Ok("dumb");
-        if color {
-            print!("\x1b[97;40m{code}\x1b[0m");
-        } else {
-            print!("{code}");
-        }
-    }
-    println!("Open on your phone   {url}");
-    println!(
-        "On this computer     http://{}/",
-        http::authority(&local_host)
-    );
-    if let Some(note) = pool.forwarding {
-        println!("{note}");
-    }
-    if ip == LOCAL {
-        println!("Local test only. Omit --address to open the page over Wi-Fi.");
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "phone": true, "url": url, "port": port, "local": ip == LOCAL,
+                "lending": opts.broker.is_some() && pool.can_lend(), "apk": apk.is_some(),
+                "android": opts.broker.is_some() && pool.forwarding.is_none(),
+                "note": pool.forwarding,
+            })
+        );
     } else {
-        if opts.broker.is_some() && pool.can_lend() {
-            println!("Use the same trusted Wi-Fi. Tap Start lending, then match the request on the pool owner’s computer.");
-        } else if opts.broker.is_some() && pool.forwarding.is_none() {
-            println!("Use the same trusted Wi-Fi. Tap Open the Android app to pair.");
-        } else if lab.size(18).is_some() {
-            println!(
+        if ip != LOCAL && io::stdout().is_terminal() {
+            let color = std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").as_deref() != Ok("dumb");
+            if color {
+                print!("\x1b[97;40m{code}\x1b[0m");
+            } else {
+                print!("{code}");
+            }
+        }
+        println!("Open on your phone   {url}");
+        println!(
+            "On this computer     http://{}/",
+            http::authority(&local_host)
+        );
+        if let Some(note) = pool.forwarding {
+            println!("{note}");
+        }
+        if ip == LOCAL {
+            println!("Local test only. Omit --address to open the page over Wi-Fi.");
+        } else {
+            if opts.broker.is_some() && pool.can_lend() {
+                println!("Use the same trusted Wi-Fi. Tap Start lending, then match the request on the pool owner’s computer.");
+            } else if opts.broker.is_some() && pool.forwarding.is_none() {
+                println!("Use the same trusted Wi-Fi. Tap Open the Android app to pair.");
+            } else if lab.size(18).is_some() {
+                println!(
                 "Use the same trusted Wi-Fi. Tap Make a practice plot and keep the tab visible."
             );
-        }
-        println!(
+            }
+            println!(
             "If the page won't load, check LAN access to TCP {port} and the selected IP address."
         );
+        }
+        println!("Keep the link private. Ctrl+C ends this session.");
     }
-    println!("Keep the link private. Ctrl+C ends this session.");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let app = http::App::new(engine, lab, pool, apk, prefix, url, svg);
     http::serve(lan, local, app)
@@ -311,6 +338,11 @@ mod tests {
         ])
         .is_ok());
         assert!(parse(&["--port", "1", "--port", "2"]).is_err());
+        assert!(parse(&["--json", "--port", "1"]).unwrap().json);
+        assert!(parse(&["--address", "127.0.0.1", "--json"]).unwrap().json);
+        assert!(parse(&["--json", "--json"]).is_err());
+        assert!(parse(&["--apk", "--json"]).is_err());
+        assert!(help_requested(&["--json", "--help"]));
         assert!(parse(&["--apk"]).is_err());
         assert!(parse(&["--key", "abc"]).is_err());
         assert!(parse(&["--address", "127.0.0.1"]).is_ok());

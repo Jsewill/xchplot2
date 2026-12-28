@@ -5,9 +5,14 @@ Chia Network says this plot format works on testnet11 and expects changes
 before testnet12. These plots will not be valid on mainnet. Replotting can
 permanently delete old plots. Only use a separate test farm.
 
-Open a terminal in the extracted directory containing bin. Run
+Open bin/xchplot2-gui to start xchplot2. Keep the extracted tree together.
+The window uses WebKitGTK 4.1 (libwebkit2gtk-4.1-0 on Ubuntu). To launch
+it from your application menu, choose Settings → Add or update shortcut.
+Repeat if you move the folder. Closing the window leaves jobs active.
+
+For the command line, open a terminal in the extracted directory and run
 ./bin/xchplot2 devices -v to see the supported adapters and available memory.
-Keep the extracted tree together. Use --version to identify the build.
+Use --version to identify the build. The CLI works without WebKitGTK.
 
 Try it without Chia or keys
 

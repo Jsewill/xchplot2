@@ -10,6 +10,7 @@ the CLI, farm policy, saved jobs or plot formats.
 | CLI parsing, defaults or host policy | [Host tests](#building-and-running-tests) and actual `--help` output |
 | GPU kernels, encoding or output format | [Reference parity and full proofs](#check-proofs-and-publication) on the target backend |
 | Group construction, storage or compute | [Construction and recovery tests](#building-and-running-tests) and the saved-state compatibility rules |
+| App, controller and mobile clients | [Build the app and run its tests](gui/README.md) · [Design and access rules](guides/development/gui.md) |
 | Documentation | [Link and example checks](#documentation-checks) |
 | Release packaging | [Build and qualify a release](guides/development/releases.md) |
 

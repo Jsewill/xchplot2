@@ -14,6 +14,12 @@ on:
       - LICENSE
       - NOTICE
       - cmake/**
+      - gui/**
+      - site/assets/*.svg
+      - site/assets/fonts.css
+      - site/assets/*.ttf
+      - site/assets/*.otf
+      - site/assets/*-OFL.txt
       - ci/release/**
       - keygen-rs/**
       - src/host/**
@@ -28,6 +34,8 @@ on:
       - scripts/test/recovery.py
       - scripts/test/release.py
       - scripts/test/group-cli.py
+      - scripts/test/gui*.py
+      - scripts/test/market-simulator.py
       - scripts/test/group_fixtures.py
       - scripts/test/compute-cli.py
       - scripts/test/group-pool-test.py
@@ -131,6 +139,24 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+      gui_tests: ${{ steps.filter.outputs.gui_tests }}
+      desktop_platforms: >-
+        ${{ (inputs.platform == 'linux' || inputs.platform == 'windows') && format('["{0}"]', inputs.platform) ||
+            (github.event_name != 'pull_request' || steps.filter.outputs.desktop == 'true' ||
+             steps.filter.outputs.shared == 'true' || steps.filter.outputs.cuda == 'true' ||
+             ((steps.filter.outputs.linux == 'true' || steps.filter.outputs.gui_tests == 'true') &&
+              steps.filter.outputs.windows == 'true')) && '["linux", "windows"]' ||
+            (steps.filter.outputs.linux == 'true' || steps.filter.outputs.gui_tests == 'true') && '["linux"]' ||
+            steps.filter.outputs.windows == 'true' && '["windows"]' || '[]' }}
+      # The window tests need only the x86-64 Linux CUDA archive. Keep both
+      # architectures for PRs that also change a desktop, engine or package.
+      architectures: >-
+        ${{ inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) ||
+            (steps.filter.outputs.gui_tests == 'true' && steps.filter.outputs.desktop != 'true' &&
+             steps.filter.outputs.shared != 'true' && steps.filter.outputs.cuda != 'true' &&
+             steps.filter.outputs.linux != 'true' && steps.filter.outputs.windows != 'true') && '["x86_64"]' ||
+            '["x86_64", "aarch64"]' }}
       shared: ${{ steps.filter.outputs.shared }}
       cuda: ${{ steps.filter.outputs.cuda }}
       linux: ${{ steps.filter.outputs.linux }}
@@ -160,7 +186,17 @@ jobs:
               - '!backends/cuda/**/*.rs'
               - 'ci/release/cuda/**'
               - 'scripts/build-release-cuda.*'
+            desktop:
+              - 'gui/**'
+              - '!gui/mobile/**'
+              - '!gui/src-tauri/Info.ios.plist'
+              - '!gui/src-tauri/icons/{ios,android}/**'
+              - 'site/assets/{mark.svg,exchange.svg,network.svg,fonts.css,*.ttf,*.otf,*-OFL.txt}'
+            gui_tests:
+              - 'scripts/test/gui*.py'
+              - 'scripts/test/market-simulator.py'
             shared:
+              - 'ci/release/build-gui.py'
               - '.github/workflows/release.yml'
               - '{CMakeLists.txt,LICENSE,NOTICE}'
               - 'cmake/**'
@@ -198,10 +234,81 @@ jobs:
               - 'contrib/adaptivecpp-windows-*.patch'
               - 'contrib/cccl-windows-ptx.patch'
 
-  linux-sycl:
+  # The controller and native window are identical across plotting backends.
+  # Build each once. The plotting packages keep separate engines and runtimes.
+  desktop:
     needs: changes
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
+      needs.changes.outputs.toolchain_only != 'true' && inputs.platform != 'macos' &&
+      needs.changes.outputs.desktop_platforms != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.changes.outputs.desktop_platforms) }}
+        arch: ${{ fromJSON(needs.changes.outputs.architectures) }}
+    runs-on: >-
+      ${{ matrix.platform == 'windows' && (matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2022') ||
+          (matrix.arch == 'aarch64' && 'ubuntu-22.04-arm' || 'ubuntu-22.04') }}
+    timeout-minutes: 60
+    env:
+      CARGO_ABOUT_VERSION: '0.9.2'
+      CARGO_TOOLS: ${{ matrix.platform == 'windows' && 'build/windows-cargo-tools' || 'build/gui-tools' }}
+    steps:
+      - name: Preserve source line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: gui/package-lock.json
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libdbus-1-dev librsvg2-dev libssl-dev desktop-file-utils
+          desktop-file-validate gui/xchplot2.desktop
+      - name: Set release Rust toolchain
+        shell: bash
+        run: |
+          target="${{ matrix.arch }}-${{ matrix.platform == 'windows' && 'pc-windows-msvc' || 'unknown-linux-gnu' }}"
+          version="$(cat ci/release/rust-toolchain)-$target"
+          rustup toolchain install "$version" --profile minimal
+          rustup default "$version"
+      - uses: actions/cache@v6
+        id: notices
+        with:
+          path: ${{ env.CARGO_TOOLS }}/bin/cargo-about${{ runner.os == 'Windows' && '.exe' || '' }}
+          key: ${{ matrix.platform }}-${{ matrix.arch }}-cargo-about-${{ env.CARGO_ABOUT_VERSION }}-${{ hashFiles('ci/release/rust-toolchain') }}
+      - name: Install license report tool
+        if: steps.notices.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo install --root "$CARGO_TOOLS" --locked --features cli cargo-about --version "$CARGO_ABOUT_VERSION"
+      - name: Stage launcher and controller
+        shell: bash
+        run: |
+          export PATH="$PWD/$CARGO_TOOLS/bin:$PATH"
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} ci/release/build-gui.py
+      - name: Test controller roles, isolation and review lifetime
+        env:
+          # Reuse the Windows release artifacts with the same static CRT.
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: cargo test --manifest-path gui/src-tauri/Cargo.toml --locked --release --features custom-protocol,web --lib
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.platform }}-${{ matrix.arch }}
+          path: build/desktop
+          if-no-files-found: error
+
+  linux-sycl:
+    needs: [changes, desktop]
+    if: >-
+      !cancelled() && needs.changes.result == 'success' &&
+      needs.desktop.result == 'success' &&
       inputs.backend != 'cuda' && needs.changes.outputs.toolchain_only != 'true' &&
       inputs.platform != 'windows' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
@@ -209,7 +316,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) || '["x86_64", "aarch64"]') }}
+        arch: ${{ fromJSON(needs.changes.outputs.architectures) }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
@@ -218,6 +325,10 @@ jobs:
         run: |
           docker build --build-arg BASE_IMAGE=${{ matrix.arch == 'aarch64' && 'ubuntu:26.04' || 'nvidia/cuda:12.9.1-devel-ubuntu24.04' }} \
             -t xchplot2-release -f ci/release/Containerfile ci/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-linux-${{ matrix.arch }}
+          path: build/desktop
       - name: Build and package
         id: package
         env:
@@ -267,20 +378,21 @@ jobs:
       inputs.backend != 'cuda' && inputs.architecture != 'x86_64' && needs.changes.outputs.toolchain_only != 'true' &&
       inputs.platform != 'linux' && inputs.platform != 'windows' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
-       needs.changes.outputs.macos == 'true')
+       needs.changes.outputs.macos == 'true' || needs.changes.outputs.desktop == 'true')
     uses: ./.github/workflows/apple-silicon.yml
 
   windows-sycl:
-    needs: changes
+    needs: [changes, desktop]
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
+      (needs.changes.outputs.toolchain_only == 'true' || needs.desktop.result == 'success') &&
       inputs.backend != 'cuda' && inputs.platform != 'linux' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' ||
        needs.changes.outputs.windows == 'true')
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) || '["x86_64", "aarch64"]') }}
+        arch: ${{ fromJSON(needs.changes.outputs.architectures) }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2022' }}
     timeout-minutes: 240
     env:
@@ -409,6 +521,11 @@ jobs:
           ./build/windows-toolchain/install/bin/llvm-dis.exe --version
           ./build/windows-openssl/install/bin/openssl.exe version
           cargo about --version
+      - uses: actions/download-artifact@v8
+        if: needs.changes.outputs.toolchain_only != 'true'
+        with:
+          name: desktop-windows-${{ matrix.arch }}
+          path: build/desktop
       - name: Build and package
         if: needs.changes.outputs.toolchain_only != 'true'
         id: package
@@ -471,23 +588,28 @@ jobs:
           }
 
   linux-cuda:
-    needs: changes
+    needs: [changes, desktop]
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
+      needs.desktop.result == 'success' &&
       inputs.backend != 'sycl' && needs.changes.outputs.toolchain_only != 'true' &&
       inputs.platform != 'windows' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.cuda == 'true' ||
-       needs.changes.outputs.linux == 'true')
+       needs.changes.outputs.linux == 'true' || needs.changes.outputs.desktop == 'true' || needs.changes.outputs.gui_tests == 'true')
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) || '["x86_64", "aarch64"]') }}
+        arch: ${{ fromJSON(needs.changes.outputs.architectures) }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
       - name: Build release image
         run: docker build -t xchplot2-release -f ci/release/cuda/Containerfile ci/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-linux-${{ matrix.arch }}
+          path: build/desktop
       - name: Build and package
         id: package
         env:
@@ -519,6 +641,33 @@ jobs:
           path: linux-qualification.tar.gz
           compression-level: 0
           if-no-files-found: error
+      - name: Check native jobs, accessibility and browser access on disposable drives
+        id: gui
+        if: ${{ !cancelled() && steps.package.outcome == 'success' && matrix.arch == 'x86_64' }}
+        timeout-minutes: 15
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            webkit2gtk-driver libwebkit2gtk-4.1-0 xvfb xauth dbus-x11 openssl python3-venv
+          mkdir "$RUNNER_TEMP/gui-test"
+          tar -xzf build/release-cuda/dist/*.tar.gz -C "$RUNNER_TEMP/gui-test"
+          for suite in gui gui_accessibility gui_access; do
+            xvfb-run -a -s '-screen 0 1600x1100x24 -nolisten tcp' dbus-run-session -- \
+              python3 "scripts/test/$suite.py" "$RUNNER_TEMP"/gui-test/xchplot2-*
+          done
+      - name: Verify delivery and payout in the native window with SpendSim
+        if: ${{ !cancelled() && steps.gui.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          /usr/bin/python3.12 -m venv "$RUNNER_TEMP/spendsim"
+          python="$RUNNER_TEMP/spendsim/bin/python"
+          "$python" -m pip install chia-blockchain==2.7.6 clvm_tools_rs==0.4.0 pytest-asyncio==1.5.0
+          xvfb-run -a -s '-screen 0 1600x1100x24 -nolisten tcp' dbus-run-session -- \
+            "$python" scripts/test/gui_market.py "$RUNNER_TEMP"/gui-test/xchplot2-*
       - name: Check extracted archive on the oldest supported runtime
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
@@ -529,9 +678,10 @@ jobs:
           '
 
   windows-cuda:
-    needs: changes
+    needs: [changes, desktop]
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
+      needs.desktop.result == 'success' &&
       inputs.backend != 'sycl' && needs.changes.outputs.toolchain_only != 'true' &&
       inputs.platform != 'linux' && inputs.platform != 'macos' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.shared == 'true' || needs.changes.outputs.cuda == 'true' ||
@@ -541,7 +691,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architecture && inputs.architecture != 'all' && format('["{0}"]', inputs.architecture) || '["x86_64", "aarch64"]') }}
+        arch: ${{ fromJSON(needs.changes.outputs.architectures) }}
     runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2022' }}
     timeout-minutes: 240
     defaults:
@@ -576,6 +726,10 @@ jobs:
       - name: Install release notice generator
         if: steps.cargo-about.outputs.cache-hit != 'true'
         run: cargo install --root build/windows-cargo-tools --locked --features cli cargo-about --version $env:CARGO_ABOUT_VERSION
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-windows-${{ matrix.arch }}
+          path: build/desktop
       - name: Build and package
         id: package
         env:

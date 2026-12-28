@@ -1,0 +1,66 @@
+[package]
+name = "xchplot2-gui"
+version = "0.18.0"
+edition = "2021"
+license = "MIT"
+publish = false
+default-run = "xchplot2-gui"
+
+# Build without changing the dependency graph for either plotter.
+[workspace]
+
+[lib]
+name = "xchplot2_gui"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["app"]
+app = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-barcode-scanner"]
+custom-protocol = ["tauri/custom-protocol"]
+web = ["dep:rust-embed"]
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true , features = [] }
+
+[dependencies]
+tauri = { version = "2", optional = true , features = [] }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+sha2 = "0.10"
+qrcodegen = "1.8"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
+dirs = "6"
+tempfile = "3"
+base64 = "0.22"
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider", "json"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+axum = { version = "0.8", default-features = false, features = ["json", "http1", "tokio"] }
+tokio-rustls = {version = "0.26", default-features = false, features = ["tls12"] }
+hyper = {version = "1", features = ["server", "http1"] }
+hyper-util = {version = "0.1", features = ["tokio", "service"] }
+rustls-pemfile = "2"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+rust-embed = { version = "8", optional = true, features = ["debug-embed"] }
+async-stream = "0.3"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_Foundation"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+codegen-units = 8
