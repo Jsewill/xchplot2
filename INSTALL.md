@@ -391,7 +391,9 @@ reported by Linux sysfs or `lspci`, in that order. For NVIDIA it includes
 every detected capability from `sm_50` upward and selects CUDA 12.9 when a
 Maxwell, Pascal or Volta target needs it. For AMD it selects the detected ISA for a
 single supported target and uses AdaptiveCpp's generic target for RDNA1
-or a mixture of AMD architectures.
+or a mixture of AMD architectures. The Intel image includes the Level Zero
+driver. On an x86-64 Linux host, pass the GPU through with `--device /dev/dri`
+or use the `intel` Compose service. You don't need the oneAPI SDK.
 
 Use explicit build flags to target another machine. Select Docker with
 `--engine docker` or set parallel compilation jobs with `--jobs N`

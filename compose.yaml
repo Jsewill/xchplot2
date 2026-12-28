@@ -101,8 +101,9 @@ services:
       context: .
       dockerfile: Containerfile
       args:
-        BASE_DEVEL:           docker.io/intel/oneapi-basekit:latest
-        BASE_RUNTIME:         docker.io/intel/oneapi-runtime:latest
+        # Build with LLVM 18. Use the release image's newer Intel driver at runtime.
+        BASE_DEVEL:           docker.io/ubuntu:24.04
+        BASE_RUNTIME:         docker.io/ubuntu:26.04
         ACPP_TARGETS:         "generic"
         WITH_LEVEL_ZERO_BACKEND: "ON"
         XCHPLOT2_BUILD_CUDA:  "OFF"

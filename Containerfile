@@ -32,10 +32,10 @@
 #       -v $PWD/plots:/out xchplot2:rocm plot -k 28 -n 10 ... -o /out
 #   (Adjust ACPP_TARGETS for your card: rocminfo | grep gfx.)
 #
-# ── Intel oneAPI (experimental, untested) ────────────────────────────────────
+# ── Intel Level Zero (experimental) ──────────────────────────────────────────
 #   podman build -t xchplot2:intel \
-#       --build-arg BASE_DEVEL=docker.io/intel/oneapi-basekit:latest \
-#       --build-arg BASE_RUNTIME=docker.io/intel/oneapi-runtime:latest \
+#       --build-arg BASE_DEVEL=docker.io/ubuntu:24.04 \
+#       --build-arg BASE_RUNTIME=docker.io/ubuntu:26.04 \
 #       --build-arg ACPP_TARGETS=generic \
 #       --build-arg WITH_LEVEL_ZERO_BACKEND=ON \
 #       --build-arg XCHPLOT2_BUILD_CUDA=OFF \
@@ -116,7 +116,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
             lld-18 libomp-18-dev libclang-rt-18-dev; \
     fi \
  && if [ "${WITH_LEVEL_ZERO_BACKEND}" = "ON" ]; then \
-        apt-get install -y --no-install-recommends libze-dev; \
+        apt-get install -y --no-install-recommends libze-dev ocl-icd-opencl-dev; \
     fi \
  && if [ "${INSTALL_CUDA_HEADERS}" = "1" ]; then \
         apt-get install -y --no-install-recommends nvidia-cuda-toolkit-headers \
@@ -233,7 +233,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
         llvm-18 lld-18 libnuma1 libomp5-18 libboost-context1.83.0 libssl3t64 ocl-icd-libopencl1 \
     && if [ "${WITH_LEVEL_ZERO_BACKEND}" = "ON" ]; then \
-        apt-get install -y --no-install-recommends libze1; \
+        apt-get install -y --no-install-recommends libze1 libze-intel-gpu1 intel-opencl-icd; \
     fi \
     && rm -rf /var/lib/apt/lists/*
 
@@ -246,6 +246,9 @@ COPY --from=builder /opt/adaptivecpp                           /opt/adaptivecpp
 
 ENV LD_LIBRARY_PATH=/opt/adaptivecpp/lib:${LD_LIBRARY_PATH}
 ENV PATH=/opt/adaptivecpp/bin:${PATH}
+# As in the release image, keep Level Zero enumeration in the loader when
+# the Intel driver is installed but no render device is passed through.
+ENV ZE_ENABLE_LOADER_INTERCEPT=1
 
 ENTRYPOINT ["/usr/local/bin/xchplot2"]
 CMD ["--help"]

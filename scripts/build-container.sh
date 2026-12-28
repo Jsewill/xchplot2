@@ -176,7 +176,7 @@ case "$GPU" in
         ;;
     intel)
         SERVICE=intel
-        echo "[build-container] vendor=intel service=$SERVICE (experimental, untested)"
+        echo "[build-container] vendor=intel service=$SERVICE (Level Zero, experimental)"
         ;;
     cpu)
         # CPU-only build: native C++ plotter and OpenMP kernel qualification.
