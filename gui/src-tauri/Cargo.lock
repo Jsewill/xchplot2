@@ -5105,7 +5105,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dirs 6.0.0",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "hyper",
  "hyper-util",
  "libc",
