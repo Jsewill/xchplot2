@@ -18,6 +18,10 @@ On Android or iPhone, you can also [check a fill over SSH](../dashboard.md#check
 For a full job dashboard, use the plotting computer. The Chia farmer and
 harvester still handle farming.
 
+The [xchplot2 GUI plan](gui.md) covers the proposed Android and iOS apps,
+optional browser access and the separate permissions for managing a farm
+and lending a phone.
+
 This page covers the first phone trial and what to test next. The
 [low-memory CPU path](cpu-memory.md#can-one-k28-member-fit-in-3-gib)
 makes smaller devices worth testing. The practical question is whether
@@ -27,7 +31,7 @@ a phone can help the whole farm finish sooner.
 
 | Role | What the phone would do | Where the work should live |
 |---|---|---|
-| Monitor | Show progress, lookup delays and problems | Android, iPhone or tablet browser |
+| Monitor | Show progress, lookup delays and problems | The xchplot2 app or an authorized browser on a phone or tablet |
 | Manage | Request a pause or resume and show its outcome | The controller validates and applies the request |
 | Lend compute | Generate one member or encode a small chunk | A willing device with a measured benefit |
 | Check a file | Inspect a selected plot or validate a test result | On the device holding the data where possible |
@@ -74,11 +78,14 @@ verified replacement capacity visible during a replot. Use text labels
 alongside graphs and color. Let people opt in to alerts for problems that
 need action and one follow-up when the problem clears.
 
-The existing [browser view](../dashboard.md#watch-in-a-browser) writes
-private HTML files. Preserve that offline option. A separate, opt-in
-HTTPS service could use the same dashboard data for an installable web
-app. It would open on the local network from a link or QR code, with
-access approved on the controller. No cloud account would be necessary.
+In the proposed app, a user would tap **xchplot2** on the home screen
+and pair directly with a controller. An optional HTTPS view would offer
+the same data in a browser. Both would require
+[separate approval for farm access](gui.md#who-can-control-a-farm)
+and work without a cloud account. Preserve the existing
+[browser view](../dashboard.md#watch-in-a-browser) for private HTML files
+without a server.
+
 On iOS, [web push](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers)
 requires a supported Home Screen web app. The dashboard should work
 without notifications.

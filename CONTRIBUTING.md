@@ -295,6 +295,10 @@ The user-facing tier models are in [hardware requirements](guides/hardware.md#me
 Measured throughput and memory use are in
 [BENCHMARKS.md](BENCHMARKS.md).
 
+For graphical clients, follow the [xchplot2 GUI plan](guides/development/gui.md).
+It covers native launchers, controller ownership, farm permissions and
+feature parity with the CLI.
+
 For work on constrained devices, see the [mobile design proposal](guides/development/mobile.md),
 the [CPU memory study](guides/development/cpu-memory.md) and
 the [GPU memory layouts](guides/development/gpu-memory.md).
