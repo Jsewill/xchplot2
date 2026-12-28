@@ -84,14 +84,14 @@ if ($arm64) {
     Copy-Item "$prefix/opencl-*-license.txt" $licenses
 } else {
     $cudart = Join-Path $BuildDir 'cuda-cudart.zip'
-    Invoke-WebRequest 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip' -OutFile $cudart
+    Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.9.79-archive.zip' -OutFile $cudart
     if ((Get-FileHash $cudart -Algorithm SHA256).Hash -ne '179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8') {
         throw 'CUDA runtime archive checksum mismatch'
     }
     Expand-Archive $cudart -DestinationPath (Join-Path $BuildDir 'cudart') -Force
     Copy-Item (Join-Path $BuildDir 'cudart/cuda_cudart-windows-x86_64-12.9.79-archive/LICENSE') (Join-Path $licenses 'cuda.txt')
     Copy-Item (Join-Path $BuildDir 'cudart/cuda_cudart-windows-x86_64-12.9.79-archive/bin/cudart64_12.dll') $runtime
-    Invoke-WebRequest 'https://raw.githubusercontent.com/NVIDIA/cccl/v2.8.2/LICENSE' `
+    Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 'https://raw.githubusercontent.com/NVIDIA/cccl/v2.8.2/LICENSE' `
         -OutFile (Join-Path $licenses 'cuda-cccl.txt')
     # AMD's graphics driver supplies amdhip64_6.dll. Bundle the compiler
     # libraries and device bitcode so end users do not need the HIP SDK.
@@ -99,13 +99,13 @@ if ($arm64) {
         Copy-Item "$env:HIP_PATH/bin/$name" $runtime
     }
     Copy-Item ci/release/amd-runtime.txt $licenses
-    Invoke-WebRequest 'https://raw.githubusercontent.com/ROCm/HIP/rocm-6.4.2/LICENSE.txt' `
+    Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 'https://raw.githubusercontent.com/ROCm/HIP/rocm-6.4.2/LICENSE.txt' `
         -OutFile (Join-Path $licenses 'hip-headers.txt')
-    Invoke-WebRequest 'https://raw.githubusercontent.com/ROCm/clr/123eb5128769ba30fda8f84414421bc858e8c695/LICENSE.txt' `
+    Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 'https://raw.githubusercontent.com/ROCm/clr/123eb5128769ba30fda8f84414421bc858e8c695/LICENSE.txt' `
         -OutFile (Join-Path $licenses 'hiprtc.txt')
-    Invoke-WebRequest 'https://raw.githubusercontent.com/ROCm/llvm-project/d366fa84f3fdcbd4b10847ebd5db572ae12a34fb/amd/comgr/LICENSE.txt' `
+    Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 'https://raw.githubusercontent.com/ROCm/llvm-project/d366fa84f3fdcbd4b10847ebd5db572ae12a34fb/amd/comgr/LICENSE.txt' `
         -OutFile (Join-Path $licenses 'rocm-comgr.txt')
-    Invoke-WebRequest 'https://raw.githubusercontent.com/ROCm/llvm-project/d366fa84f3fdcbd4b10847ebd5db572ae12a34fb/amd/device-libs/LICENSE.TXT' `
+    Invoke-WebRequest -MaximumRetryCount 3 -RetryIntervalSec 5 'https://raw.githubusercontent.com/ROCm/llvm-project/d366fa84f3fdcbd4b10847ebd5db572ae12a34fb/amd/device-libs/LICENSE.TXT' `
         -OutFile (Join-Path $licenses 'rocm-device-libs.txt')
 }
 # AdaptiveCpp 25.10 has no Level Zero deployment component.
