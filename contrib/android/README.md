@@ -1,11 +1,11 @@
-# Try an Android worker
+# Lend CPU time with xchplot2 Worker
 
 Use a plugged-in Android phone to make three small plot members. The
 computer joins them into one file, compares every byte with a known CPU
 result and checks a sample of full proofs. It then discards the file.
 You need **no Chia installation, farm keys or plot drives**.
 
-This is an experimental foreground app. It runs the same CPU worker as
+Keep xchplot2 Worker open while lending. It runs the same CPU worker as
 the desktop build. The lab uses an isolated pool and synthetic test data.
 Use a trusted LAN or [a private VPN](#use-a-private-vpn) with a route
 to the computer. Choose **xchplot2 Worker** to lend CPU time. The

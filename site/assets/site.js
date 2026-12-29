@@ -1,4 +1,16 @@
 const byId = (name) => document.getElementById(name);
+
+const picker = document.querySelector(".screen-picker");
+for (const button of picker.children) {
+  button.addEventListener("click", () => {
+    for (const choice of picker.children) {
+      choice.setAttribute("aria-pressed", String(choice === button));
+      byId(choice.getAttribute("aria-controls")).hidden = choice !== button;
+    }
+  });
+}
+picker.hidden = false;
+
 // A deliberately small, illustrative example for one unassigned member.
 const slow = byId("slow"),
   busy = byId("busy"),

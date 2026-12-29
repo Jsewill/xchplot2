@@ -62,8 +62,8 @@ plotter and runtime from that build together.
 
 ### Android
 
-Choose the app for the job. Both are experimental and require a 64-bit Arm device.
-You can install either or both. Each has its own pairing and permissions.
+Choose the app for the job. Both require a 64-bit Arm device.
+Install either or both. Each has its own pairing and permissions.
 
 | I want to… | Start on the farm computer | Install on the phone |
 |---|---|---|
@@ -83,6 +83,12 @@ store and reopen xchplot2. The Worker app runs without WebView.
 If Android reports a conflict with a **local test build** of the same app,
 it has a different signature. Removing that test build clears its settings
 and pairings. You can then install the release and pair again.
+
+### iPhone and iPad
+
+Use Safari to [make a practice plot or lend CPU time](guides/phone.md).
+No app is required. For a running fill, scan the code from the Linux or
+Windows computer and keep the tab visible while lending.
 
 ### Apple Silicon
 

@@ -1,6 +1,16 @@
 @page {
   size: A4;
   margin: 11mm;
+  @bottom-left {
+    content: "jsewill.github.io/xchplot2/";
+    font: 9pt Barlow, sans-serif;
+    color: #263956;
+  }
+  @bottom-right {
+    content: "xchplot2   /   " counter(page) " of " counter(pages);
+    font: 9pt Barlow, sans-serif;
+    color: #263956;
+  }
 }
 html.switchboard {
   --ink: #111b32;
@@ -84,22 +94,29 @@ header nav {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
 }
-#farm {
+#terminal {
   align-items: start;
 }
-#farm .map {
+#terminal .map {
   max-width: 290px;
   margin-inline: auto;
 }
-#practice {
+#worker,
+#android,
+#terminal {
   break-before: page;
-  padding-bottom: 12px;
 }
-#android {
-  padding-top: 12px;
+#practice .shot {
+  max-width: 270px;
+  margin-inline: auto;
 }
-.phone-shot {
-  width: 250px;
+.launchers {
+  font-size: 14px;
+  margin-bottom: 8px;
+}
+.launchers dd,
+.launchers dt {
+  padding-block: 0;
 }
 .shot figcaption {
   font-size: 13px;

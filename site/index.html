@@ -6,7 +6,7 @@
     <title>xchplot2 · Many machines. One full farm.</title>
     <meta
       name="description"
-      content="Fill a Chia testnet farm with CPUs and GPUs across your network. Hire a remote worker or offer spare compute through Switchboard on Testnet11."
+      content="Use the xchplot2 desktop app to fill Chia testnet11 drives, share work across computers and follow each job from your phone."
     />
     <meta name="theme-color" content="#0c1224" />
     <link rel="canonical" href="https://jsewill.github.io/xchplot2/" />
@@ -15,7 +15,7 @@
     <meta property="og:title" content="xchplot2 · Many machines. One full farm." />
     <meta
       property="og:description"
-      content="Fill a Chia testnet farm with CPUs and GPUs across your network. Hire a remote worker or offer spare compute through Switchboard on Testnet11."
+      content="Use the xchplot2 desktop app to fill Chia testnet11 drives, share work across computers and follow each job from your phone."
     />
     <meta property="og:url" content="https://jsewill.github.io/xchplot2/" />
     <meta property="og:image" content="https://jsewill.github.io/xchplot2/assets/social-preview.jpg" />
@@ -60,15 +60,15 @@
           <span class="kicker">Distributed Chia plotting &nbsp; / &nbsp; Testnet11</span>
           <h1 lang="en"><span>Many machines</span><em>.</em> <br /><span>One full farm</span><em>.</em></h1>
           <p>
-            Start a fill on the computer with your drives. xchplot2 shares the work across CPUs and GPUs,
+            Choose your drives in the desktop app. xchplot2 shares the work across CPUs and GPUs,
             accounting for network speed and busy disks.
           </p>
           <div class="cta">
-            <a class="primary" data-try href="guide.html#practice"
-              >Try it now <span aria-hidden="true">▶</span></a
-            ><a href="guide.html#farm">Fill a farm <span aria-hidden="true">↗</span></a>
+            <a class="primary" href="https://github.com/Jsewill/xchplot2/releases/latest"
+              >Get xchplot2 <span aria-hidden="true">↗</span></a
+            ><a data-try href="guide.html#practice">Try in browser <span aria-hidden="true">▶</span></a>
           </div>
-          <small class="demo-note">One small plot in this browser. No install, keys or upload.</small>
+          <small class="demo-note">Linux · Windows · Apple Silicon · <a href="guide.html#app">Which download?</a></small>
         </div>
         <figure class="diagram">
           <img
@@ -76,10 +76,10 @@
             src="assets/network.svg"
             width="978"
             height="530"
-            alt="A desktop, laptop, remote server and experimental phone worker send results to one plotting computer connected to the farm drives."
+            alt="A desktop, laptop, remote server and phone send results to one plotting computer connected to the farm drives."
           />
           <figcaption>
-            <div><b class="status-dot"></b>Android CPU worker · experimental</div>
+            <div><b class="status-dot"></b>Android and browser workers</div>
             <a class="phone-switch" href="guide.html#android"
               >Connect a phone <span aria-hidden="true">↗</span></a
             >
@@ -92,6 +92,54 @@
           <span>Keep your mainnet plots. The current Chia v2 plot format won’t be valid on mainnet.</span>
         </div>
       </aside>
+      <section class="wrap showcase" id="app" aria-labelledby="app-title">
+        <div>
+          <span class="kicker">Desktop app &nbsp; / &nbsp; 0.19.0</span>
+          <h2 id="app-title">Your farm at a glance.</h2>
+          <p>
+            Open xchplot2 and choose <strong>Take the tour</strong> to explore a sample farm.
+            Or choose <strong>Try a practice plot</strong> to make and verify one on your CPU.
+            Neither needs a wallet or keys.
+          </p>
+          <div class="screen-picker" role="group" aria-label="Desktop screenshots" hidden>
+            <button aria-controls="screen-overview" aria-pressed="true">Overview</button>
+            <button aria-controls="screen-fill" aria-pressed="false">Fill drives</button>
+            <button aria-controls="screen-lend" aria-pressed="false">Lend compute</button>
+            <button aria-controls="screen-hire" aria-pressed="false">Hire a worker</button>
+          </div>
+          <a href="guide.html#app">Get started in the app →</a>
+        </div>
+        <div class="app-screens" aria-live="polite">
+          <figure class="shot" id="screen-overview">
+            <a href="screens/app-tour.png">
+              <img src="screens/app-tour.png" width="1320" height="860"
+                alt="Cedar Farm in the app tour. Four workers contribute to a fill across twelve drives." />
+            </a>
+            <figcaption><b>Sample farm</b> · See plotting pace, worker contributions and drive progress.</figcaption>
+          </figure>
+          <figure class="shot" id="screen-fill" hidden>
+            <a href="screens/app-fill.png">
+              <img loading="lazy" src="screens/app-fill.png" width="1380" height="958"
+                alt="Fill available space with Use free space selected and a separate Replot option." />
+            </a>
+            <figcaption><b>Fill my farm</b> · Choose folders and review the selected drives before writing.</figcaption>
+          </figure>
+          <figure class="shot" id="screen-lend" hidden>
+            <a href="screens/app-lend.png">
+              <img loading="lazy" src="screens/app-lend.png" width="1320" height="860"
+                alt="Lend this computer with volunteer pool search, lending schedule and resource limits." />
+            </a>
+            <figcaption><b>Lend this device</b> · Choose a pool and decide when this computer can work.</figcaption>
+          </figure>
+          <figure class="shot" id="screen-hire" hidden>
+            <a href="screens/app-hire.png">
+              <img loading="lazy" src="screens/app-hire.png" width="1380" height="958"
+                alt="Hire for a running fill with Switchboard in the list of paid pools." />
+            </a>
+            <figcaption><b>Paid compute</b> · Compare offers for a running fill. Test coins only.</figcaption>
+          </figure>
+        </div>
+      </section>
       <section class="lab wrap" id="how">
         <div class="section-top">
           <div>
@@ -156,9 +204,8 @@
             </p>
             <p class="tip">
               <strong>Experimental · test coins only.</strong>
-              <a href="https://github.com/Jsewill/xchplot2/releases/latest"
-                >Get xchplot2 0.18.0 or later</a
-              >, then check the connection without a wallet.
+              In the app, choose <strong>Paid compute → Try both sides</strong> for a demo without a wallet.
+              To check the public pool from a terminal, run
             </p>
             <div class="terminal">
               <pre id="check-pool"><code>xchplot2 market check --public</code></pre>
@@ -211,8 +258,8 @@
               Sell compute
             </h3>
             <p>
-              Run <code>xchplot2 market</code>. Choose <strong>Offer this computer</strong> and enter
-              <code>public</code>. Set your price per member and a work limit. In continuous mode,
+              Open <strong>Paid compute → Sell → Offer this computer</strong>.
+              Choose <strong>Find paid pools</strong>, then Switchboard. Set a price per member and a work limit. In continuous mode,
               xchplot2 waits for each payout before taking another order.
             </p>
             <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md#work-out-what-to-charge"
@@ -233,9 +280,9 @@
               Hire a worker
             </h3>
             <p>
-              Keep <code>fill</code> running. In a second terminal, run <code>xchplot2 market</code>.
-              Choose <strong>Help a running fill</strong>, select a destination and enter
-              <code>public</code>. Compare rates and prepay a small order.
+              Choose <strong>Paid compute → Buy → Help my fill</strong> and select a running job’s folder.
+              Find Switchboard under <strong>Find paid pools</strong>. Compare offers and review the
+              quote before funding a small order.
             </p>
             <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/paid-compute.md#hire-a-worker-for-a-running-fill"
               >Add compute to a fill ↗</a
@@ -248,36 +295,45 @@
             >Read the payment and privacy limits ↗</a
           >
           <br />
-          Just exploring? Run <code>xchplot2 market</code> and press <kbd>Enter</kbd> for a local demo
-          without Chia or a wallet.
+          <a href="guide.html#paid">See the app screens</a> or run <code>xchplot2 market</code>
+          and press <kbd>Enter</kbd> for a local demo in the terminal.
         </p>
       </section>
-      <section class="wrap showcase">
+      <section class="wrap showcase" id="phones">
         <div>
-          <span class="kicker">From the lab &nbsp; / &nbsp; Android</span>
-          <h2>Follow a member home.</h2>
+          <span class="kicker">Android &nbsp; / &nbsp; iPhone</span>
+          <h2>Check in from your phone.</h2>
           <p>
-            In this test, an Android emulator generated each member. The computer with the drives assembled
-            the files. “Members on disk” shows how much work reached its destination.
+            Use <strong>xchplot2</strong> on Android to follow a job. The farm owner can separately
+            allow you to pause or resume a fill.
           </p>
-          <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/phone.md#help-a-running-fill">Help a running fill from Android ↗</a>
+          <p>
+            To lend CPU time, use Safari on iPhone, a browser on Android or the separate
+            <strong>xchplot2 Worker</strong> Android app. Lending gives no control over the farm.
+          </p>
+          <a href="guide.html#android">Connect your phone →</a>
         </div>
-        <figure class="shot">
-          <a href="screens/dashboard.png"
-            ><img
-              loading="lazy"
-              src="screens/dashboard.png"
-              width="1500"
-              height="976"
-              alt="Operations in a bounded test fill with the Android emulator as its only generator."
-          /></a>
-          <figcaption>Live test run · k22 · select the screenshot to enlarge</figcaption>
-        </figure>
+        <div class="handsets">
+          <figure class="shot">
+            <a href="screens/app-android.png">
+              <img loading="lazy" src="screens/app-android.png" width="576" height="1280"
+                alt="Android viewer showing a completed test job with two published groups." />
+            </a>
+            <figcaption>Android · Farm viewer</figcaption>
+          </figure>
+          <figure class="shot">
+            <a href="screens/phone.png">
+              <img loading="lazy" src="screens/phone.png" width="390" height="664"
+                alt="Browser practice plot confirmed by the computer with Every byte matches." />
+            </a>
+            <figcaption>Browser · Practice plot</figcaption>
+          </figure>
+        </div>
       </section>
       <section id="start" class="guide wrap">
         <div class="section-top">
           <div>
-            <span class="kicker">Get started &nbsp; / &nbsp; Linux</span>
+            <span class="kicker">Terminal quick start &nbsp; / &nbsp; Linux</span>
             <h2>Two computers, one fill</h2>
           </div>
           <a class="paper" href="guide.pdf"
@@ -322,7 +378,7 @@
             <p class="tip">
               <code>--no-replot</code> keeps existing plots and prevents a saved replot from resuming.
               <strong>If no drives are mounted beneath the folder,
-              it fills the folder itself.</strong> To require mounted drives, replace the path with
+              the folder itself can be selected.</strong> To require mounted drives, replace the path with
               <code>--discover-drives /mnt/farm</code>. Add <code>--compute off</code> to plot locally.
             </p>
             <div class="terminal">
@@ -379,7 +435,8 @@
             <details>
               <summary>Check progress from a phone</summary>
               <p>
-                Use your existing SSH connection. On the plotting machine, run this with a directory from the
+                <a href="guide.html#android">Pair the Android app</a> or use an existing SSH connection.
+                On the plotting machine, run this with a directory from the
                 job.
                 <a
                   href="https://github.com/Jsewill/xchplot2/blob/main/guides/dashboard.md#check-a-fill-from-a-phone"
@@ -452,8 +509,7 @@
             <a href="https://github.com/Jsewill/xchplot2/blob/main/INSTALL.md#binary-archives">install xchplot2</a>
             and run <code>xchplot2 bench</code> or <code>xchplot2 bench --devices cpu</code>.
             On Linux or Windows, xchplot2 0.19.0 also lets you
-            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/phone.md#help-a-running-fill">lend this browser to a testnet11 fill</a>
-            (experimental).
+            <a href="https://github.com/Jsewill/xchplot2/blob/main/guides/phone.md#help-a-running-fill">lend this browser to a testnet11 fill</a>.
           </p>
           <a href="plotter/licenses.txt">Licenses</a>
         </div>

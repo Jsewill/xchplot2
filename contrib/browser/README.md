@@ -8,7 +8,7 @@ computer. It also offers k20 and k22 when memory allows.
 
 ## Lend a browser CPU
 
-The Linux and Windows source builds also support [lending through a private phone link](../../guides/phone.md#help-a-running-fill).
+On Linux or Windows, [connect a browser through a private phone link](../../guides/phone.md#help-a-running-fill).
 The desktop joins the pool as a temporary generation worker. Only the
 assigned plot ID, k and strength go to the browser. The pool credentials
 and plot memo stay on the computer.

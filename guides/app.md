@@ -18,7 +18,7 @@ test file. You don't need Chia, a wallet or any keys.
 To save a copy, open **Find a feature**, choose **Make a practice plot**
 and give **Keep** a new file path.
 
-![The xchplot2 start screen with Fill my farm, Open job, practice, lending and connection options](images/app-start.png)
+![The xchplot2 start screen with Fill my farm, Open job, practice, lending and connection options](../site/screens/app-start.png)
 
 Want to explore first? Select the illustration or **Take the tour**.
 Cedar Farm uses fictional data. The tour doesn't run jobs, connect to other computers or make payments.
@@ -45,7 +45,7 @@ On the Linux or Windows computer with the drives, choose **Fill my farm**.
    on your LAN. See [compute access](compute.md) before using a shared network.
    Filling free space never hires a seller or authorizes deleting old plots.
 
-![Fill setup showing the two plotting modes and destination choices](images/app-fill.png)
+![Fill setup showing the two plotting modes and destination choices](../site/screens/app-fill.png)
 
 **Replacing PoS1 plots?** Read the [replot requirements](replot.md) first.
 A new **Replot** includes Chia’s plot folders by default, even when you add
@@ -73,7 +73,7 @@ To change a drive, open its saved job and confirm the path in **Drives**.
 A group can take many members to finish. If the file count isn't changing,
 check **Activity** for work in progress.
 
-![Cedar Farm example with plotting pace, worker shares and drive activity](images/app-tour.png)
+![Cedar Farm example with plotting pace, worker shares and drive activity](../site/screens/app-tour.png)
 
 | I want to… | Open |
 |---|---|
@@ -121,7 +121,7 @@ can finish. You can add the saved pool again later.
 Looking for **Switchboard**? Choose **Find paid pools** in the lending dialog.
 It uses [test coins](#try-paid-compute). Searching won't list your computer.
 
-![Lend this computer with separate volunteer and paid pool searches, a schedule and resource limits](images/app-lend.png)
+![Lend this computer with separate volunteer and paid pool searches, a schedule and resource limits](../site/screens/app-lend.png)
 
 ### Connect a phone or tablet
 
@@ -153,7 +153,7 @@ On a paired device, select **Compute**, **Plotter** or the drive count
 to see totals. The owner’s computer keeps the worker names and drive
 paths private. The Android example shows a viewer checking a test farm.
 
-![Android farm overview with Viewer access, two published groups and no unavailable drives](images/app-android.png)
+![Android farm overview with Viewer access, two published groups and no unavailable drives](../site/screens/app-android.png)
 
 **If the phone can’t connect**, choose **Can’t connect?** under the
 invitation on the computer. Check local network permission on the phone.
@@ -199,7 +199,7 @@ Live orders are experimental. Use a simulator or testnet11 funds only.
    destination, providers, fees and refund address. Reviewing a quote
    reserves nothing. Approve funding in your wallet.
 
-![Selecting Switchboard while preparing to hire for a running fill](images/app-hire.png)
+![Selecting Switchboard while preparing to hire for a running fill](../site/screens/app-hire.png)
 
 ### Other paid compute tools
 
@@ -225,7 +225,7 @@ that you selected **Testnet11**. If you use a custom directory, try a new
 profile to check the project list without changing your saved connections.
 Switch back to the original profile to manage existing orders.
 
-![Switchboard in the live public pool results with Sell here and Check relay](images/app-paid-pools.png)
+![Switchboard in the live public pool results with Sell here and Check relay](../site/screens/app-paid-pools.png)
 
 See [paid compute](paid-compute.md) for wallet setup, what a prepaid
 order covers and how recovery works.

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A desktop, laptop and offsite server send results to one plotting host and twelve drive bays. A phone can lend its CPU on a trusted LAN with the experimental Android app." viewBox="0 0 978 530" >
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-label="A desktop, laptop and offsite server send results to one plotting host and twelve drive bays. A phone can lend its CPU on a trusted LAN using a browser or xchplot2 Worker on Android." viewBox="0 0 978 530" >
 <style>
   @media (prefers-reduced-motion: no-preference) {
     .packet {animation: arrive 1.9s linear 2}

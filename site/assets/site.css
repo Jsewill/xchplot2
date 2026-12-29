@@ -1064,6 +1064,49 @@ input:focus-visible + .toggle {
   grid-template-columns: minmax(0, 0.76fr) minmax(0, 1.25fr);
   gap: 6%;
 }
+.screen-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-block: 24px;
+}
+.screen-picker button {
+  background: var(--mat);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px 6px;
+  font-size: 16px;
+}
+.screen-picker button:hover {
+  border-color: var(--action);
+  color: var(--action);
+}
+.screen-picker button[aria-pressed="true"] {
+  border-color: var(--action);
+  background: var(--action);
+  color: var(--onAction);
+}
+@media (forced-colors: active) {
+  .screen-picker button[aria-pressed="true"] {
+    outline: 2px solid Highlight;
+  }
+}
+.app-screens .shot img {
+  aspect-ratio: 1320 / 860;
+  object-fit: contain;
+  background: var(--ground);
+}
+.handsets {
+  display: grid;
+  grid-template-columns: 0.766fr 1fr;
+  align-items: start;
+  gap: 6%;
+  max-width: 550px;
+  margin-inline: auto;
+}
+.handsets figcaption {
+  text-align: center;
+}
 .showcase h2,
 .lesson h2 {
   font-size: clamp(40px, 4.2vw, 66px);
@@ -1213,6 +1256,9 @@ input:focus-visible + .toggle {
   }
 }
 @media (max-width: 625px) {
+  .screen-picker button {
+    font-size: 15px;
+  }
   .pitch h1 {
     font-size: 11.4vw;
   }
@@ -1283,9 +1329,30 @@ input:focus-visible + .toggle {
   }
 }
 
-.phone-shot {
-  width: min(100%, 346px);
-  margin-inline: auto;
+.launchers {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 1em;
+  margin: 0 0 1em;
+  padding: 0.5em 1em;
+  background: var(--mat);
+  border-left: 3px solid var(--action);
+}
+.launchers dt,
+.launchers dd {
+  margin: 0;
+  padding-block: 0.25em;
+}
+.launchers dt {
+  font-weight: 600;
+}
+.launchers dd {
+  min-width: 0;
+}
+.lesson figcaption a {
+  display: inline;
+  cursor: pointer;
+  color: var(--action);
 }
 .lesson-top p a {
   color: var(--action);

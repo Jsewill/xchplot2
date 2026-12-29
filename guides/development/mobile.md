@@ -1,15 +1,15 @@
 # Where phones and tablets can help a farm
 
-**Try it now.** The [experimental Android worker](../../contrib/android/README.md)
-can lend CPU time or show live pool activity. Start with the isolated
-test pool. It uses no farm keys or production drives. The app is a
-source build, separate from the desktop releases.
+**On Android**, [choose the app for the task](../../INSTALL.md#android).
+Use xchplot2 to monitor or manage a job and [xchplot2 Worker](../../contrib/android/README.md)
+to lend CPU time or see pool activity. The two release APKs have separate
+pairings. An isolated test pool needs no farm keys or production drives.
 
 **On iPhone or iPad**, [make a practice plot in Safari](../phone.md).
 An iPhone 12 generated complete k18 and k20 files. Both matched independent
 desktop runs byte for byte and passed full-proof checks. That result
 covers practice on the physical phone. [Browser lending](../phone.md#test-a-browser-worker)
-is a separate experiment. It uses one foreground WebAssembly worker and
+uses one foreground WebAssembly worker and
 streams sorted fragments to a Linux or Windows computer. The computer
 joins the pool and returns the packed member. A successful small plot
 does not establish that Safari can keep a full k28 member in memory.
@@ -18,9 +18,9 @@ On Android or iPhone, you can also [check a fill over SSH](../dashboard.md#check
 For a full job dashboard, use the plotting computer. The Chia farmer and
 harvester still handle farming.
 
-The [xchplot2 GUI plan](gui.md) covers the proposed Android and iOS apps,
-optional browser access and the separate permissions for managing a farm
-and lending a phone.
+The [xchplot2 GUI plan](gui.md) covers the Android and iOS interfaces,
+browser access and the separate permissions for managing a farm and
+lending a phone.
 
 This page covers the first phone trial and what to test next. The
 [low-memory CPU path](cpu-memory.md#can-one-k28-member-fit-in-3-gib)
@@ -219,7 +219,7 @@ Share the CPU generator and worker protocol across platforms. Give the
 mobile build a CPU-only target that can run without a GPU runtime. Keep
 permission prompts, power monitoring and task cancellation in the app.
 
-- **Android.** The [test app](../../contrib/android/README.md#build-the-apk)
+- **Android.** [xchplot2 Worker](../../contrib/android/README.md#build-the-apk)
   builds the shared C++ worker with the
   [Android NDK](https://developer.android.com/studio/projects/add-native-code).
   Its Java activity calls the worker through JNI. Check
@@ -230,7 +230,7 @@ permission prompts, power monitoring and task cancellation in the app.
   [thermal headroom](https://developer.android.com/reference/android/os/PowerManager#getThermalHeadroom(int)),
   [LAN permissions](https://developer.android.com/privacy-and-security/local-network-permission)
   and [background service limits](https://developer.android.com/develop/background-work/services/fgs/timeout).
-- **iPhone and iPad.** The [browser lab](../../contrib/browser/README.md)
+- **iPhone and iPad.** The [browser worker](../../contrib/browser/README.md)
   runs a foreground WebAssembly worker. Qualify native
   CPU work on physical devices before considering GPU work.
   [Continued processing](https://developer.apple.com/documentation/backgroundtasks/performing-long-running-tasks-on-ios-and-ipados/)

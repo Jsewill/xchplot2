@@ -1,15 +1,18 @@
 # Connect a phone
 
-To **watch or manage a farm**, use a private [farm invitation](app.md#connect-a-second-machine)
-in the xchplot2 app. The phone link below is for practice and
-contributing compute. It grants no farm controls.
+| I want to… | Use |
+|---|---|
+| Watch or manage a job | [xchplot2 on Android](app.md#connect-a-phone-or-tablet) with a private farm invitation |
+| Lend CPU time without installing an app | [A browser on Android or Safari on iPhone or iPad](#help-a-running-fill) |
+| Lend CPU time with the Android app | [xchplot2 Worker](#lend-cpu-time-from-android) |
+
+The two Android apps pair separately. Lending CPU time grants no farm controls.
 
 To try one small plot without a computer, [open the browser demo](https://jsewill.github.io/xchplot2/#try).
 To help a job that's already plotting, [connect to its pool](#help-a-running-fill).
 
-Use the same trusted Wi-Fi or a [private VPN](#use-a-private-vpn) on both
-devices. Hosting a test pool or lending through a browser requires
-Linux or Windows. Browser lending is experimental.
+For lending, connect the phone and the Linux or Windows computer to the
+same trusted Wi-Fi or a [private VPN](#use-a-private-vpn).
 
 For a test without keys or farm drives, open **Workers → Add worker →
 Connect a phone**. Leave the existing pool blank and choose **Show QR code**.
@@ -110,8 +113,8 @@ the computer's transfer to the pool can add to actual usage.
 
 ## Lend CPU time from Android
 
-To use the [experimental Android worker](../contrib/android/README.md),
-host the test pool on Linux or Windows.
+To use [xchplot2 Worker](../contrib/android/README.md), start a phone
+session on the Linux or Windows computer.
 
 1. If you need the app, open **Need the app?** on the phone page. For
    64-bit Arm phones with Android 11 or later, **Download xchplot2 Worker**

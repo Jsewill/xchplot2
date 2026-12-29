@@ -9,8 +9,8 @@ two. An ordinary `fill` can run its own broker on the plotting machine.
 | Speed up a fill with a second machine | [Join a running fill](#start-the-pool-and-join-a-worker) |
 | Lend from another network | [Use a private VPN](compute-network.md#connect-over-a-private-vpn) |
 | Hire another worker using test coins | [Set a spending limit for a running fill](paid-compute.md#hire-a-worker-for-a-running-fill) (experimental) |
-| Try an Android phone on the LAN | [Pair a phone and verify a test file](../contrib/android/README.md) (experimental) |
-| Lend one browser CPU thread from a phone | [Connect to fill](phone.md#help-a-running-fill) (experimental, Linux or Windows) |
+| Try an Android phone on the LAN | [Pair xchplot2 Worker and verify a test file](../contrib/android/README.md) |
+| Lend one browser CPU thread from a phone | [Connect to a fill running on Linux or Windows](phone.md#help-a-running-fill) |
 | Try a phone without joining a pool | [Connect a phone and make a practice plot](phone.md) |
 | Use another pool's workers for your plots | [Add a pool on the plotting machine](#add-pools-to-a-plotting-machine) |
 | Lend only when idle or reserve RAM | [Limit the worker](#limit-the-resources-a-worker-lends) |
