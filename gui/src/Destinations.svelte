@@ -52,7 +52,7 @@
       ? 'Add each plot folder or drive. The scan includes subfolders on the same filesystem.'
       : only
         ? 'Use each folder itself, even if it contains mounted drives.'
-        : 'Select a parent folder to use the eligible drives mounted beneath it. If there are no mounts, the folder itself is used.'}
+        : 'A parent folder selects the drives mounted beneath it. With no mounts, it selects the folder itself. Check the selected drives before starting.'}
   </p>
   {#if !paste && include.length}
     <div class="list">

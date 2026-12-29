@@ -1947,6 +1947,30 @@ inline StorageDevice storage_device(std::filesystem::path const& directory, std:
     return result;
 }
 
+inline StorageDevice farming_system_storage()
+{
+#ifdef _WIN32
+    std::array<wchar_t, 32768> windows{};
+    auto const length = ::GetWindowsDirectoryW(windows.data(), DWORD(windows.size()));
+    require(length && length < windows.size(), "Cannot identify the Windows system volume. Check the destination and use --directory-only to select it explicitly.");
+    return storage_device(std::filesystem::path(windows.data()));
+#else
+    return storage_device("/");
+#endif
+}
+
+inline bool shares_system_space(StorageDevice const& device, StorageDevice const& system)
+{
+    // Partitions can have independent space on a single disk. Conversely,
+    // subvolume quotas do not reserve free space for the operating system.
+    auto volume = [](std::string_view id) {
+        return id.starts_with("btrfs:") ? id.substr(0, id.find(":subvol:")) : id;
+    };
+    if (volume(device.filesystem) == volume(system.filesystem)) return true;
+    auto pool = [](std::string_view dataset) { return dataset.substr(0, dataset.find('/')); };
+    return !device.zfs_dataset.empty() && pool(device.zfs_dataset) == pool(system.zfs_dataset);
+}
+
 inline void DiskIoGovernor::register_directory(std::filesystem::path const& directory)
 {
     file_io::Stat value{};

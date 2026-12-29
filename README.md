@@ -61,9 +61,11 @@ or [limit a fill to one member](guides/fill.md#start-with-one-member).
 ### Fill drives with one remote worker
 
 **On the machine with the drives**, replace `/mnt/farm` with the parent of
-your mounted drives. A new `fill` selects eligible drives beneath it.
-**If there are no child mounts, it uses the parent itself.** To require
-mounted drives, use `--discover-drives /mnt/farm` in place of the path.
+your mounted drives. A new `fill` selects eligible drives beneath it and
+leaves the parent alone. **With no child mounts, the folder itself can be
+selected.** To require mounted drives, use `--discover-drives /mnt/farm`
+in place of the path. [Check the selection](guides/fill.md#select-destinations)
+before filling a folder on your system drive.
 
 On a fresh setup with enough RAM, `fill` plots locally and advertises a
 compute pool on the LAN. This shares work independently of your Chia pool.

@@ -10338,6 +10338,7 @@ struct FarmingWriterWorkspace
 struct FarmingRun
 {
     std::string fill_scope;
+    std::vector<size_t> system_destinations;
     struct RolloverForecast
     {
         struct File
@@ -14028,6 +14029,7 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
             (!job.saved && !job.preview ? " For a smaller job, select fewer destinations." : ""));
     group_grow::StorageProbeCache probes;
     std::vector<group_grow::StorageDevice> devices(directories.size());
+    std::optional<group_grow::StorageDevice> system;
     std::vector<std::string> identities(directories.size());
     std::vector<fs::path> missing;
     uint64_t topology_bytes = 0;
@@ -14073,6 +14075,9 @@ std::unique_ptr<FarmingRun> prepare_farming_run(Arguments const& args, Keys cons
         {
             run->available[i] = 1;
             devices[i] = group_grow::storage_device(directories[i], nullptr, &probes);
+            if (i >= previous && positional_farming_fallback(args, directories[i]) &&
+                check_system_destination(args, directories[i], devices[i], system))
+                run->system_destinations.push_back(i);
             topology_bytes = sum(topology_bytes, group_grow::storage_snapshot_bytes(devices[i]));
             run->metadata = sum(run->metadata, run->writer_workspace.observe(topology_bytes));
             require(run->metadata < args.max_ram, "Destination storage topology needs more RAM. Free memory or raise --max-host-ram.");
@@ -15434,6 +15439,9 @@ void farming_update_arguments(Arguments& args, group_grow::FarmingUpdate const& 
         directories[i] = path;
     }
     args.target = directories.front(); args.destinations.assign(directories.begin() + 1, directories.end());
+    // Queued destinations were admitted at submission. They are now exact
+    // directory identities, checked again under the writer's locks.
+    args.positional_fallbacks.clear();
     args.manifest = manifest; args.from_plan.clear(); args.mounts_under.clear(); args.relocations.clear();
     args.resume = args.update = true; args.extend = args.allow_missing = false;
     args.k = update.config.k; args.strength = update.config.strength;
@@ -15517,6 +15525,7 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
     update.config = farming_configuration(args); update.profile = farming_profile(args, update.config);
     update.capacity = args.capacity; update.headroom = args.headroom;
     update.max_groups = args.max_groups; update.max_total_members = args.max_total_members; update.directories = job.directories;
+    std::optional<group_grow::StorageDevice> system;
     for (size_t i = 0; i < update.directories.size(); ++i)
     {
         if (i < job.saved->directories.size())
@@ -15525,7 +15534,13 @@ std::string queue_farming_update(Arguments const& args, FarmingJob const& job)
             update.directories[i] = file_io::native_path(saved.directory);
             update.directory_identities.push_back(saved.directory_identity);
         }
-        else update.directory_identities.push_back(group_grow::farming_directory_identity(update.directories[i]));
+        else
+        {
+            auto const& path = update.directories[i];
+            update.directory_identities.push_back(group_grow::farming_directory_identity(path));
+            if (positional_farming_fallback(args, path))
+                check_system_destination(args, path, group_grow::storage_device(path), system);
+        }
     }
     update.action = args.farm_action;
     for (auto const& path : args.action_destinations)
@@ -21437,6 +21452,10 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args, bool chang
         !args.directory_only && args.positional_mount_roots.empty() && args.mounts_under.empty() &&
         args.full_destinations.empty() && args.skipped_destinations.empty() &&
         !args.discover_farm && args.farm_configs.empty() && run.state.directories.size() == 1;
+    auto system_warning = [&](size_t lane) {
+        return file_io::path_text(run.directory_path(lane)) +
+            " shares space with the operating system. Check that the intended drives are mounted before starting.";
+    };
     std::string next;
     // A policy update can need a fill even with no new members to write.
     bool const complete = feasible && available && !needs_repair && run.previous_destinations && !run.repair_only &&
@@ -21483,6 +21502,9 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args, bool chang
         }
         else if (run.review)
             next = "Repeat this preview with --save-plan FILE using a new filename. Review the result, then use the printed fill --from-plan command.";
+        else if (!run.system_destinations.empty())
+            next = "To use the system filesystem, confirm with --directory-only and reserve space with --leave-free SIZE. "
+                "Use --discover-drives DIR for any parents that should select mounted drives.";
         else if (!run.previous_destinations)
             next = "Use " + pos2gpu::shell_program(args.program) + " fill with the same destinations and limits. Add -f FARMER_KEY -c POOL_ADDRESS. Saving a plan is optional.";
         else if (!run.repair_only)
@@ -21588,7 +21610,9 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args, bool chang
             if (advice.empty()) advice = "Check the harvester limits and future group size, then run plan again.";
             frame.add(Frame::overview, run.infeasibility_reason(), std::move(advice), Frame::Section::waiting);
         }
-        if (direct) frame.add(Frame::overview, "Destination   The supplied directory itself",
+        for (auto lane : run.system_destinations)
+            frame.add(Frame::overview, "System filesystem", system_warning(lane), Frame::Section::waiting);
+        if (direct && run.system_destinations.empty()) frame.add(Frame::overview, "Destination   The supplied directory itself",
             "The supplied directory is the destination. To require mounted drives beneath it, use --discover-drives DIR.");
         if (!args.full_destinations.empty() || !args.skipped_destinations.empty())
             frame.add(Frame::overview, "Some destinations were skipped", "Open Resources for the paths and reasons.");
@@ -21673,6 +21697,7 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args, bool chang
             << (retained_layout || complete ? " in the saved layout" : run.state.capacity_fill ? " initially" : "") << "; " << farming_size(capacity) << " budget\n";
         if (retained_layout) out << retained_note << '\n';
         if (common_hold) out << hold_action(*common_hold) << '\n';
+        for (auto lane : run.system_destinations) out << "System filesystem: " << system_warning(lane) << '\n';
         if (direct)
             out << "The supplied directory is the destination. To require mounted drives beneath it, use --discover-drives DIR.\n";
         else out << farming_count(group_grow::farming_member_count(run.state), "required destination", "required destinations") << ".\n";
@@ -21851,6 +21876,18 @@ void print_farming_plan(FarmingRun const& run, Arguments const& args, bool chang
     {
         std::cout << ",\"existing_job\":" << (run.previous_destinations ? "true" : "false");
         if (!run.fill_scope.empty()) std::cout << ",\"fill_scope\":" << json_string(run.fill_scope);
+        if (!run.system_destinations.empty())
+        {
+            std::cout << ",\"system_destinations\":[";
+            bool comma = false;
+            for (auto lane : run.system_destinations)
+            {
+                if (comma) std::cout << ',';
+                std::cout << json_string(file_io::path_text(run.directory_path(lane)));
+                comma = true;
+            }
+            std::cout << ']';
+        }
     }
     if (auto action = run.unavailable_action(); !action.empty()) std::cout << ",\"next_action\":" << json_string(action);
     if (!checkpoint_summary.empty())

@@ -96,7 +96,7 @@ exports a preview to a new file. `fill` plans automatically and starts work.
 
 | New ordinary job | Selection |
 |---|---|
-| `DIR` | Eligible mounted drives beneath the directory. With no child mounts, uses `DIR` itself. |
+| `DIR` | Eligible mounted drives beneath the directory. With no child mounts, selects `DIR` itself. A new selection on the system filesystem requires confirmation. |
 | `--directory-only DIR` | The named directory itself, even when it contains mounts. |
 | `--discover-drives DIR` | Writable data volumes mounted at or below the path, at any depth. Repeat for multiple roots. |
 | `--paths-from FILE`, `--paths0-from FILE` | Exact directories separated by newlines or NUL bytes, respectively. `-` reads stdin. |

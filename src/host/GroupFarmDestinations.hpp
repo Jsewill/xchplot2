@@ -24,6 +24,29 @@ inline void check_discovered_mounts(Arguments const& args)
         require_discovered_mount(path, selection);
 }
 
+// A path named both directly and through a parent is still a checked
+// mount. It cannot fall back to its bare mountpoint if the drive vanishes.
+inline bool positional_farming_fallback(Arguments const& args, fs::path const& path)
+{
+    return !args.positional_fallbacks.empty() && !args.discovered_mounts.contains(path) &&
+        args.positional_fallbacks.contains(farming_mount_path(path));
+}
+
+inline bool check_system_destination(Arguments const& args, fs::path const& path, StorageDevice const& device,
+    std::optional<StorageDevice>& system)
+{
+    if (!system) system = farming_system_storage();
+    if (!shares_system_space(device, *system)) return false;
+    // The app (and reviewed CLI starts) bind approval to the exact directory
+    // identities in fill_scope. A changed drive invalidates that approval.
+    if (!args.plan_only && args.expected_scope.empty())
+        throw std::runtime_error("No drives are mounted beneath " + file_io::path_text(path) +
+            ". Filling this folder could fill the system filesystem. Mount the intended drives and retry, "
+            "or use --discover-drives DIR to require mounted drives. To use the folder itself, "
+            "confirm with --directory-only and reserve space with --leave-free SIZE.");
+    return true;
+}
+
 // A positional directory may be a saved member, an ordinary destination,
 // or a container of mounted drives. File lists and reviewed inputs are exact.
 inline void select_positional_farming_mounts(Arguments& args, std::map<fs::path, std::string>& explicit_mounts)
@@ -61,6 +84,7 @@ inline void select_positional_farming_mounts(Arguments& args, std::map<fs::path,
     if (roots.empty()) return;
     std::sort(roots.begin(), roots.end());
     roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+    args.positional_fallbacks.insert(roots.begin(), roots.end());
     std::map<fs::path, farming_parent_detail::Selection> saved;
     for (auto const& root : roots)
         if (auto record = saved_farming_parent(root, args.max_ram)) saved.emplace(root, std::move(*record));
@@ -109,6 +133,7 @@ inline void select_positional_farming_mounts(Arguments& args, std::map<fs::path,
             if (FarmingMetadataDirectory(root).recorded) continue;
         }
         expanded.insert(root);
+        args.positional_fallbacks.erase(root);
         for (auto const& [path, reason] : mounted.skipped)
             if (below(path) && !exclusions.contains(path)) args.skipped_destinations.emplace(path, reason);
         if (remembered)

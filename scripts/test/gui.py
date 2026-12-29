@@ -371,6 +371,17 @@ def check_new_farm(app):
     app.click("Cancel")
 
 
+def confirm_system_drive(app):
+    if app.js("return document.querySelector('dialog').innerText.includes('I want to use space on the system drive.')"):
+        app.expect("share space with your operating system")
+        assert app.js("return !!document.querySelector('dialog .form-foot button.warning:disabled')")
+        app.js("""
+            const label = [...document.querySelectorAll('dialog label.check')].find(
+                label => label.innerText.includes('I want to use space on the system drive.'));
+            label.querySelector('input').click();
+        """)
+
+
 def check_fill(app, directory):
     directory.mkdir()
     app.action("fill")
@@ -381,6 +392,7 @@ def check_fill(app, directory):
     app.click("Review fill")
     app.expect("Start fill")
     assert not list(directory.glob("*.gplot"))
+    confirm_system_drive(app)
     app.click("Start fill")
     app.expect("Open job", 60)
     assert len(list(directory.glob("*.gplot"))) == 2
@@ -402,6 +414,15 @@ def check_replot(app, root):
                "farmer-pk": FARMER, "pool-ph": POOL, "seed": SEED, "k": 18,
                "group-members": 1, "compute": "off", "devices": "cpu", "max-total-members": 1,
                "max-groups": 1, "max-host-ram": "2G", "replot-delete-ahead": "off", "replot-verification": "strict"})
+    # A refused rehearsal must explain the limit and let the operator
+    # correct it without re-entering the selected farm or authorizing deletion.
+    app.enter({"construction": "external", "scratch-write-limit": "64KiB"})
+    app.click("Rehearse replot")
+    app.expect("Before you can replot")
+    app.expect("--scratch-write-limit")
+    assert source.is_file() and not list(farm.glob("*.gplot"))
+    app.click("Edit request")
+    app.enter({"construction": "auto", "scratch-write-limit": ""})
     app.click("Rehearse replot")
     app.expect("Authorize replot")
     assert source.is_file() and not list(farm.glob("*.gplot"))
@@ -649,6 +670,8 @@ def check_window_lifecycle(binaries, root):
             app.enter({"folders": directory, "k": 18, "farmer-pk": FARMER, "pool-ph": POOL, "compute": "off",
                        "devices": "cpu", "max-groups": 3, "group-members": 1, "pace": "15s"})
             app.click("Review fill")
+            app.expect("Start fill")
+            confirm_system_drive(app)
             app.click("Start fill")
             app.wait(lambda: any(directory.glob("*.gplot")), timeout=60)
             writer, = [task for task in snapshot()["tasks"] if task["command"] == "fill"]

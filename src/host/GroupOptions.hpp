@@ -140,6 +140,8 @@ struct GroupOptions : GroupComputeOptions
     std::vector<std::filesystem::path> destinations, temporary, mounts_under;
     std::vector<size_t> positional_destination_indices;
     std::vector<std::filesystem::path> positional_mount_roots;
+    // After selection, positional indices no longer address the expanded list.
+    std::set<std::filesystem::path> positional_fallbacks;
     std::string parent_farming_job; // A management command stays with the job selected through its recorded parent.
     std::map<std::filesystem::path, std::string> implicit_mount_destinations;
     // Includes explicit --discover-drives roots even when used for inventory only.

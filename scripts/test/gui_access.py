@@ -14,7 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 from group_fixtures import FARMER, POOL
-from gui import Window, check_scope, controller, launch
+from gui import Window, check_scope, confirm_system_drive, controller, launch
 
 
 class Browser(Window):
@@ -145,6 +145,7 @@ def prepare(owner, folder, cert, key):
     owner.click("Review fill")
     owner.expect("Allow a paired operator to start this fill once")
     owner.js("document.querySelector('dialog .check input').click()")
+    confirm_system_drive(owner)
     owner.click("Prepare for one start")
     owner.click("Connect operator")
     owner.expect("Also allow web browsers")

@@ -29,8 +29,8 @@ Choose **Exit tour** to return to your own setup.
 On the Linux or Windows computer with the drives, choose **Fill my farm**.
 
 1. Leave **Use free space** selected. Choose **Add folder** or **Paste paths**.
-   A parent folder selects the eligible drives mounted beneath it. If there
-   are none, xchplot2 can use the folder itself. Choose **Directory only**
+   A parent folder selects the eligible drives mounted beneath it. With
+   no child mounts, xchplot2 can use the folder itself. Choose **Directory only**
    to target just the folder. To add the harvester’s configured directories,
    select **Include Chia’s plot folders**.
 2. Enter your **farmer public key** and the **pool contract address** for
@@ -39,8 +39,10 @@ On the Linux or Windows computer with the drives, choose **Fill my farm**.
    automatic choices. Use **Find a setting** to look up a limit by name or
    CLI flag.
 3. Choose **Review fill**. Check every destination and the limits. If a
-   drive is missing, reconnect it and repeat the review. To try just
-   [one member](fill.md#start-with-one-member), set **Maximum total members** to 1.
+   drive is missing, reconnect it and repeat the review. If you intend to
+   use the system drive, reserve space with **Leave free** and confirm the
+   selection when prompted. To try just [one member](fill.md#start-with-one-member),
+   set **Maximum total members** to 1.
 4. Choose **Start fill**. A new fill can advertise a volunteer compute pool
    on your LAN. See [compute access](compute.md) before using a shared network.
    Filling free space never hires a seller or authorizes deleting old plots.

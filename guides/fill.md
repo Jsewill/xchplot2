@@ -18,7 +18,7 @@ directories and read and write the destination. [Check directory access](trouble
 
 | What you want to fill | What to pass to `fill` or the optional `plan` |
 |---|---|
-| Eligible drives mounted beneath a parent | `/mnt/farm` on a new job. If the parent contains no mounts, the parent itself is the destination. |
+| Eligible drives mounted beneath a parent | `/mnt/farm` on a new job. With no mounts beneath it, [check the folder itself](#select-destinations). |
 | Mounted drives only, at any depth | `--discover-drives /mnt/farm` |
 | The parent directory itself | `--directory-only /mnt/farm` |
 | A long list of destinations | `--paths-from drives.txt`, one literal path per line. Use `--paths0-from` for NUL-separated paths. |
@@ -64,10 +64,24 @@ limit includes the member you already made. [Apply a revised limit](manage-a-fil
 ## Select destinations
 
 On a new job, `/mnt/farm` selects eligible mounts anywhere beneath it, such
-as `/mnt/farm/rack/disk-a`. **With no child mounts, the parent itself
-becomes the destination.** If it contains data mounts but none is eligible,
-xchplot2 reports the problem. To require mounted volumes, use
-`--discover-drives /mnt/farm` in place of the path.
+as `/mnt/farm/rack/disk-a`. The parent stays out of the job. If there are
+data mounts but none is eligible, xchplot2 reports the problem.
+
+**With no child mounts, check where the folder lives.** On a separate data
+volume, the folder itself becomes the destination. If it shares space with
+the operating system, the preview flags it. For a new or added destination
+you have two choices.
+
+- **Expected other drives?** Mount them, then use `--discover-drives /mnt/farm`
+  in place of the path to require mounted volumes.
+- **Want this folder?** Use `--directory-only` to confirm the folder itself.
+  This applies to every positional path. Use `--discover-drives` for any
+  parents in the same command. To reserve space for other work, add
+  `--leave-free 100GiB` or choose another amount.
+
+**Using 0.19.0?** That release can fill an empty mountpoint on the system
+filesystem without this extra confirmation. Check the preview before
+starting. A saved job keeps its original drive identities.
 
 To check the selected drives before starting, preview the fill without keys.
 

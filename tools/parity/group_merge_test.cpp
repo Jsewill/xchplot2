@@ -10266,6 +10266,24 @@ void farming_path_rebinding(fs::path const& root, Members input, Config cfg)
 void farming_evolution(fs::path const& root, Members input, Config cfg)
 {
     using namespace grow_controller_test;
+    {
+        StorageDevice system, destination;
+        system.filesystem = destination.filesystem = "root";
+        system.drives = destination.drives = {"disk"};
+        require(shares_system_space(destination, system), "missed a folder on the system filesystem");
+        destination.filesystem = "other";
+        require(!shares_system_space(destination, system), "blocked a separate partition on the system disk");
+        system.filesystem = "btrfs:pool:subvol:1";
+        destination.filesystem = "btrfs:pool:subvol:2";
+        require(shares_system_space(destination, system), "Btrfs subvolumes can exhaust system space");
+        destination.filesystem = "btrfs:other:subvol:1";
+        require(!shares_system_space(destination, system), "blocked a separate Btrfs filesystem");
+        system.filesystem = "zfs:1"; system.zfs_dataset = "rpool/ROOT";
+        destination.filesystem = "zfs:2"; destination.zfs_dataset = "rpool/farm";
+        require(shares_system_space(destination, system), "ZFS datasets can exhaust system pool space");
+        destination.zfs_dataset = "tank/farm";
+        require(!shares_system_space(destination, system), "blocked a separate ZFS pool");
+    }
     farming_path_rebinding(root, input, cfg);
     std::istringstream mounts("1 0 8:1 / /mnt/farm rw - ext4 /dev/a rw\n"
         "2 1 8:2 / /mnt/farm/rack/deep\\040disk rw,nosuid - xfs /dev/b rw\n"

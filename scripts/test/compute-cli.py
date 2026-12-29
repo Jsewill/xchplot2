@@ -482,7 +482,7 @@ def check_without_account_directory(binary, root):
     assert set(work.iterdir()) == {farm}
     assert "--compute-local off requires a selected plotting pool" in run(
         "plan", *options, "--compute-local", "off", code=2).stderr
-    run("fill", *options, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--quiet")
+    run("fill", "--directory-only", *options, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, "--quiet")
     group, = farm.glob("*.gplot")
     proof = run("verify", group, "--full", "--trials", 100)
     matched = re.search(r"(\d+) full proofs validated", (proof.stdout + proof.stderr).lower())
@@ -547,8 +547,8 @@ def check_first_fill_compute_room(binary, root):
     strict = json.loads(pool.run([binary, "plan", automatic, *options, "-M", remote_budget, "--compute-local", "off", "--json"]).stdout)
     assert strict["feasible"] and strict["construction_ram"] == "unassessed", strict
     assert not enrollment.exists() and not list(automatic.iterdir())
-    pool.run([binary, "fill", local, *options, "-M", local_budget, "--compute", "off"])
-    result = pool.run([binary, "fill", automatic, *options, "-M", local_budget, "--compute-timeout-ms", 5000, "--verbose"])
+    pool.run([binary, "fill", "--directory-only", local, *options, "-M", local_budget, "--compute", "off"])
+    result = pool.run([binary, "fill", "--directory-only", automatic, *options, "-M", local_budget, "--compute-timeout-ms", 5000, "--verbose"])
     assert "No local pool executor fits" in result.stderr and "Automatic broker on port" not in result.stderr, result
     path, = automatic.glob("*.gplot")
     reference, = local.glob("*.gplot")
@@ -566,7 +566,7 @@ def check_first_fill_late_worker(binary, root, until):
     for target in targets:
         target.mkdir()
     # Several ready destinations compete for one private CPU before the lender starts.
-    command = [binary, "fill", *targets, "-k", 20, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED,
+    command = [binary, "fill", "--directory-only", *targets, "-k", 20, "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED,
                "--backend", "cpu", "--workers", 4, "--offer-cpus", 1, "--offer-ram", "1G", "-M", "2G",
                "--compute-inflight", 4, "--group-members", 2, "--max-groups", 4, "--max-total-members", 8,
                "--capacity-bytes", "128M", "--leave-free", 0, "--destination-temp", "off", "--window-bytes", "64K",
@@ -684,7 +684,7 @@ def check_unselected_seed_scopes(binary, root):
         directory = root / (command + "-" + name)
         directory.mkdir(exist_ok=True)
         target = ["-o", directory] if command == "plot" else [
-            directory, "--max-total-members", 1, "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
+            directory, "--directory-only", "--max-total-members", 1, "--max-groups", 1, "--capacity-bytes", "32M", "--leave-free", 0]
         backend = [] if "--devices" in options else ["--backend", "cpu"]
         result = pool.run([binary, command, *target, "--group-members", 1, "-k", 18, "--collection", 0,
                            "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, *backend,
@@ -1845,7 +1845,7 @@ def check(binary, root, service_manager=False):
         destination = root / "two-pool-fill"
         destination.mkdir()
         def fill_command(destination, owner, members=2, remote_only=True, selection=("--devices", "cpu")):
-            return [binary, "fill", destination, "-k", "18", "--group-members", str(members), "--max-groups", "1",
+            return [binary, "fill", "--directory-only", destination, "-k", "18", "--group-members", str(members), "--max-groups", "1",
                     "--max-total-members", str(members), "--capacity-bytes", "32M", "--leave-free", "0",
                     "-f", pool.FARMER, "--pool-ph", pool.POOL, "-S", pool.SEED, *selection,
                     *(["--compute-directory", directories[owner]] if owner else []),

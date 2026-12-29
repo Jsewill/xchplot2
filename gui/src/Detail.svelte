@@ -22,6 +22,9 @@
   let check = $state(false);
   let offer = $state(false);
   let replot = $derived(form?.values.replot?.[0] === 'yes');
+  let systemDrive = $derived(
+    command === 'fill' && detail?.messages.some((row) => row.system_destinations?.length)
+  );
   let migrationControl = $derived(
     !!detail?.messages.some((row) => row.replot_status === true) &&
       ['resume', 'drain', 'retire'].includes(command)
@@ -34,6 +37,7 @@
   );
   let dangerous = $derived(
     replot ||
+      systemDrive ||
       migrationControl ||
       spending ||
       ['retire', 'compute revoke', 'compute service remove', 'market forget'].includes(command)
@@ -403,7 +407,9 @@
                 ? 'I checked the selected sources and authorize these deletions.'
                 : spending
                   ? 'I reviewed the test order and payment terms.'
-                  : 'I checked what will change on this computer.'}
+                  : systemDrive
+                    ? 'I want to use space on the system drive.'
+                    : 'I checked what will change on this computer.'}
           </span>
         </label>
       {/if}

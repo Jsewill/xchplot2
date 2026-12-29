@@ -248,7 +248,7 @@ def check_dashboard(binary, root):
     limits = ["-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", "18",
               "--group-members", "2", "--max-groups", "1", "--max-total-members", "2",
               "--capacity-bytes", "32M", "--leave-free", "0"]
-    result = subprocess.run(command("fill", *limits, *runtime, "--tui", "--json", "--phase-timing", "on"),
+    result = subprocess.run(command("fill", "--directory-only", *limits, *runtime, "--tui", "--json", "--phase-timing", "on"),
                             capture_output=True, check=True, timeout=90)
     metrics = json.loads(result.stdout.splitlines()[-1])
     grant, = construction_grants(result.stderr.decode())
@@ -274,7 +274,7 @@ def check_dashboard(binary, root):
 
     private = root / "dashboard private publication"
     private.mkdir()
-    fill = [str(binary), "fill", "--config", os.devnull, str(private)]
+    fill = [str(binary), "fill", "--directory-only", "--config", os.devnull, str(private)]
     interrupted = subprocess.run([*fill, *limits, *runtime, "--construction", "staged", "--quiet"],
                                  capture_output=True, timeout=90, env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="publication-ready"))
     assert interrupted.returncode == 86 and len(list(private.glob("*.gplot.partial"))) == 1, interrupted.stderr
@@ -416,7 +416,7 @@ def check_dashboard(binary, root):
 
         held = root / "dashboard on hold"
         held.mkdir()
-        setup = subprocess.run([binary, "fill", held, "--config", os.devnull, *limits, *runtime], capture_output=True,
+        setup = subprocess.run([binary, "fill", held, "--directory-only", "--config", os.devnull, *limits, *runtime], capture_output=True,
                                env=dict(os.environ, XCHPLOT2_GROW_FAILPOINT="farm-plan-published"), timeout=90)
         assert setup.returncode == 86, setup.stderr
         subprocess.run([binary, "pause", held, "--config", os.devnull, "--policy-only"], check=True, capture_output=True)
@@ -528,7 +528,7 @@ def check_dashboard(binary, root):
                        "--max-total-members", "8", "--capacity-bytes", "128M", "--leave-free", "0"]
         if mode == "terminal":
             fill_limits.extend(["--farming-reader", "sparse"])
-        selector = [str(target)]
+        selector = ["--directory-only", str(target)]
         if mode == "redirected":
             review = root / "dashboard saved preview.plan"
             subprocess.run([program, "plan", str(target), "--config", os.devnull, *runtime, *fill_limits, "--save-plan", str(review)],
@@ -690,7 +690,7 @@ def check_group_publication_support(run, verify, root, probe):
     scratch.mkdir()
     runtime = ["--devices", "cpu", "--compute", "off", "-j", 1, "--batch-members", 1,
                "--window-bytes", "64K", "--destination-temp", "off", "-t", scratch, "--temp-capacity-bytes", "64M"]
-    fresh = ["-k", 18, "--group-members", 3, "--max-groups", 1, "--max-total-members", 3,
+    fresh = ["--directory-only", "-k", 18, "--group-members", 3, "--max-groups", 1, "--max-total-members", 3,
              "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
     for mode in ("incremental", "staged", "merged"):
         job = root / f"quota at reservation {mode}"
@@ -746,7 +746,7 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
     policy.mkdir()
     override.mkdir()
     external = [*runtime, "--construction", "external", "--batch-members", 1]
-    limits = ["-k", 18, "--group-members", 3, "--max-groups", 1, "--max-total-members", 3,
+    limits = ["--directory-only", "-k", 18, "--group-members", 3, "--max-groups", 1, "--max-total-members", 3,
               "--capacity-bytes", "32M", "--leave-free", 0, "--temp-capacity-bytes", "64M"]
     for offline in (False, True):
         job = root / ("offline scratch policy" if offline else "mounted scratch policy")
@@ -855,7 +855,7 @@ def check_farm_scratch_recovery(run, verify, root, runtime):
     active, retired, remounted = [root / ("scratch peer " + name) for name in ("A", "B", "C")]
     active.mkdir()
     retired.mkdir()
-    run("fill", active, retired, *limits, *external, "--directory-only", "-t", retired,
+    run("fill", active, retired, *limits, *external, "-t", retired,
         "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published:2", code=86)
     run("pause", active, "--destination", retired, "--policy-only")
     run("fill", active, "-r", *external, "-t", retired, point="external-run-after-checkpoint", code=86)
@@ -898,7 +898,7 @@ def check_retired_external_owner(run, verify, root, runtime):
     scratch.mkdir()
     external = [*runtime, "--construction", "external", "--batch-members", 1,
                 "-t", scratch, "--temp-capacity-bytes", "64M"]
-    run("fill", job, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "--group-members", 1,
+    run("fill", "--directory-only", job, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "--group-members", 1,
         "--max-groups", 1, "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
         *external, point="external-handoff-retired", code=86)
     run("fill", job, "--resume", *external)
@@ -1043,13 +1043,13 @@ def check_extension_collisions(run, verify, root, runtime):
         original, added = root / f"original {i}", root / f"added {i}"
         original.mkdir()
         added.mkdir()
-        run("fill", original, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        run("fill", "--directory-only", original, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
             "--group-members", 1, "--max-groups", 2, "--max-total-members", 2,
             "--capacity-bytes", "64M", "--leave-free", 0, "--quiet")
         extension = [original, added, *runtime, "--farming-max-eligible-groups", 8]
         additions.append(added)
         if not i:
-            run("fill", "--extend", *extension, "--quiet")
+            run("fill", "--directory-only", "--extend", *extension, "--quiet")
     expected = sorted(additions[0].glob("*.gplot"), key=lambda p: header(p)[4])
     assert len(expected) == 2
     review = root / "unoccupied extension.plan"
@@ -1058,7 +1058,7 @@ def check_extension_collisions(run, verify, root, runtime):
         archive = destination / "archived group"
         shutil.copyfile(source, archive)
         added_files = snapshot(added)
-        for command in (["plan", *extension], ["fill", "--extend", *extension],
+        for command in (["plan", *extension], ["fill", "--directory-only", "--extend", *extension],
                         ["fill", "--from-plan", review, *runtime]):
             before = snapshot(original, observations=False)
             refusal = run(*command, code=2)
@@ -1087,7 +1087,7 @@ def check_extension_collisions(run, verify, root, runtime):
     limited, extra = root / "one group", root / "independent addition"
     limited.mkdir()
     extra.mkdir()
-    run("fill", limited, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+    run("fill", "--directory-only", limited, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
         "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
         "--capacity-bytes", "64M", "--leave-free", 0, "--quiet")
     limits = [limited, *runtime, "--max-groups", 2, "--max-total-members", 2, "--farming-max-eligible-groups", 8]
@@ -1115,7 +1115,7 @@ def check_extension_collisions(run, verify, root, runtime):
 
     # With the original one-group limit, the next ordinal on this completed
     # lane is only a placeholder. A different drive can start independently.
-    run("fill", "--extend", limited, extra, *runtime, "--farming-max-eligible-groups", 8, "--quiet")
+    run("fill", "--directory-only", "--extend", limited, extra, *runtime, "--farming-max-eligible-groups", 8, "--quiet")
     added_file, = extra.glob("*.gplot")
     assert len(list(limited.glob("*.gplot"))) == 1 and digest(copy) == digest(second) != digest(added_file)
     verify(added_file)
@@ -1237,7 +1237,7 @@ def check_farm_guided_plans(run, command, verify, root):
             assert blocked["gpu_inventory"] == "unavailable" and blocked["construction_ram"] == "unassessed"
             assert "GPU" in blocked["infeasibility_reason"] and "--devices cpu" in blocked["construction_next"]
             assert "devices -v" not in blocked["infeasibility_reason"] and "devices -v" in blocked["construction_next"]
-        failed = run("fill", *unavailable, *selection, "-f", FARMER, "--pool-ph", POOL,
+        failed = run("fill", "--directory-only", *unavailable, *selection, "-f", FARMER, "--pool-ph", POOL,
                      code=2, environment=CPU_ENVIRONMENT)
         assert (failed.stdout + failed.stderr).count("devices -v") == 1 and not list(directory.iterdir()), failed
     for k, cap, space in ((18, "16M", "64M"), (28, "160M", "4G")):
@@ -1415,7 +1415,7 @@ def check_farm_guided_plans(run, command, verify, root):
         for action in (["plan"], ["fill", "--plan-only"]):
             plan = json.loads(run(*action, *automatic, *compute, "--json", code=2, environment=CPU_ENVIRONMENT).stdout)
             assert plan["farming_feasible"] and not plan["feasible"] and plan["construction_ram"] == "insufficient", plan
-        refused = run("fill", *automatic, *compute, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+        refused = run("fill", "--directory-only", *automatic, *compute, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
                       code=2, environment=CPU_ENVIRONMENT)
         assert "--max-host-ram" in refused.stderr and not list(directory.iterdir()) and not pool.exists()
     remote = json.loads(run("plan", *automatic, "-k", 28, "-M", "256M", "--capacity-bytes", "4G",
@@ -1434,7 +1434,7 @@ def check_farm_guided_plans(run, command, verify, root):
         options = [*admission, "-k", 28, "--capacity-bytes", "4G", "--json"]
         for which in (resource.RLIMIT_AS, resource.RLIMIT_DATA):
             for action in (["plan"], ["plan", "--max-host-ram", "16G"], ["fill", "--plan-only"],
-                           ["fill", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]):
+                           ["fill", "--directory-only", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]):
                 result = subprocess.run(command(*action, *options), preexec_fn=lambda: cap_memory(which),
                                         capture_output=True, text=True, encoding="utf-8", timeout=60)
                 assert result.returncode == 2, (which, action, result.stdout, result.stderr)
@@ -1447,9 +1447,9 @@ def check_farm_guided_plans(run, command, verify, root):
     blocked_fill.mkdir()
     raw = [blocked_fill, *admission[1:], "-k", 18, "--member-storage", "raw", "--capacity-bytes", "64M",
            "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
-    result = run("fill", *raw, "-M", "16M", "--quiet", code=2)
+    result = run("fill", "--directory-only", *raw, "-M", "16M", "--quiet", code=2)
     assert "--max-host-ram" in result.stderr and not list(blocked_fill.rglob("grow-farm.plan*"))
-    run("fill", *raw, "-M", "512M", "--quiet")
+    run("fill", "--directory-only", *raw, "-M", "512M", "--quiet")
     verify(next(blocked_fill.glob("*.gplot")))
     # External construction also pays for scratch readers and the write
     # queue. A wider group can need more readers even with one CPU worker.
@@ -1466,9 +1466,9 @@ def check_farm_guided_plans(run, command, verify, root):
         quote = json.loads(run("plan", *job, "-M", "100M", "--json", code=2).stdout)
         assert quote["construction_ram"] == "insufficient", quote
         hint = re.search(r"raise --max-host-ram to (\d+M)", quote["construction_next"])
-        assert hint and hint[0] in run("fill", *job, "-M", "100M", code=2).stderr, quote
+        assert hint and hint[0] in run("fill", "--directory-only", *job, "-M", "100M", code=2).stderr, quote
         assert not list(external.iterdir()) and not list(scratch.iterdir())
-        run("fill", *job, "-M", hint[1], "--quiet")
+        run("fill", "--directory-only", *job, "-M", hint[1], "--quiet")
         published, = external.glob("*.gplot")
         verify(published)
     # Both independent limits can be too low. Quote them together and
@@ -1477,11 +1477,11 @@ def check_farm_guided_plans(run, command, verify, root):
     capped.mkdir()
     job = [capped, "--compute", "off", "-d", node, "--workers", 1, "-k", 18, "--capacity-bytes", "64M",
            "--group-members", 1, "--max-total-members", 1, "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED]
-    blocked = run("fill", *job, "-M", "160M", "--offer-ram", "8M", code=2)
+    blocked = run("fill", "--directory-only", *job, "-M", "160M", "--offer-ram", "8M", code=2)
     assert not list(capped.iterdir())
     suggestions = dict(re.findall(r"raise (--[a-z-]+) to (\d+M)", blocked.stderr))
     assert suggestions.keys() == {"--max-host-ram", "--offer-ram"}, blocked
-    run("fill", *job, "--max-host-ram", suggestions["--max-host-ram"], "--offer-ram", suggestions["--offer-ram"])
+    run("fill", "--directory-only", *job, "--max-host-ram", suggestions["--max-host-ram"], "--offer-ram", suggestions["--offer-ram"])
     verify(next(capped.glob("*.gplot")))
     # A loaded local reader on the destination must not take the RAM that
     # admits the only available CPU producer. The idle log needs no RPC.
@@ -1496,7 +1496,7 @@ def check_farm_guided_plans(run, command, verify, root):
         json.dumps(str(monitored)) + "\n  logging:\n    log_filename: log/debug.log\n", encoding="utf-8")
     shutil.copy2(sys.executable, installed / ("chia.exe" if os.name == "nt" else "chia"))
     environment = {"CHIA_ROOT": str(reader), "PATH": str(installed) + os.pathsep + os.environ["PATH"]}
-    run("fill", monitored, *admission[1:], "-k", 24, "-M", "784M", "--capacity-bytes", "256M",
+    run("fill", "--directory-only", monitored, *admission[1:], "-k", 24, "-M", "784M", "--capacity-bytes", "256M",
         "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "--quiet", environment=environment)
     verify(next(monitored.glob("*.gplot")))
     check_farm_replica_budget(run, verify, root)
@@ -1541,12 +1541,12 @@ def check_farm_guided_plans(run, command, verify, root):
                 assert Path(skipped["directory"]) == smaller and skipped["available_bytes"] < skipped["leave_free_bytes"]
                 review = root / "one available drive.plan"
                 run("plan", *mixed, "--save-plan", review)
-                assert "Skipped" in run("fill", *mixed, "-f", FARMER, "--pool-ph", POOL).stderr
+                assert "Skipped" in run("fill", "--directory-only", *mixed, "-f", FARMER, "--pool-ph", POOL).stderr
                 verify(next(fresh.glob("*.gplot")))
                 run("fill", *mixed)
                 assert not list(smaller.iterdir())
     # The historical allocation fixture below needs one collection slot per family.
-    limits = ["-k", 18, "--group-members", 2, "--farming-future-filter-bits", 0, "--max-groups", 2,
+    limits = ["--directory-only", "-k", 18, "--group-members", 2, "--farming-future-filter-bits", 0, "--max-groups", 2,
               "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
               "--destination-temp", "off"]
     for command_prefix in (["plan"], ["fill", "--plan-only"], ["fill"]):
@@ -1568,13 +1568,13 @@ def check_farm_guided_plans(run, command, verify, root):
             assert json.loads(run(*options, "--temp-dir", root).stdout)["farming_plan"]
         assert not any(directory.iterdir())
     check_extension_collisions(run, verify, root, runtime)
-    check_external_expansion(run, verify, root, runtime)
+    check_external_expansion(run, verify, root, ["--directory-only", *runtime])
     for mode in (["--scratch-write-limit", 0], ["--construction", "incremental"]):
         forecast = json.loads(run("plan", *unavailable, *mode, "--temp-dir", root, "--json").stdout)["completion_forecast"]
         assert "scratch I/O" not in forecast["unmeasured_costs"], forecast
     serial = root / "reused scratch"
     serial.mkdir()
-    result = json.loads(run("fill", serial, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+    result = json.loads(run("fill", "--directory-only", serial, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
                             "--construction", "external", "--batch-members", 1, "--group-members", 3,
                             "--max-groups", 3, "--max-total-members", 9, "--farming-max-eligible-groups", 3,
                             "--farming-future-filter-bits", 0, "--generation-overlap", "off",
@@ -1584,7 +1584,7 @@ def check_farm_guided_plans(run, command, verify, root):
     assert result["members"] == 9 and 0 < result["scratch_peak_bytes"] <= 3 << 20, result
     without_scratch = root / "write-limited farm"
     without_scratch.mkdir()
-    result = json.loads(run("fill", without_scratch, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL,
+    result = json.loads(run("fill", "--directory-only", without_scratch, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL,
                             "--group-members", 3, "--max-total-members", 3, "--batch-members", 1,
                             "--temp-dir", root, "--scratch-write-limit", 0, "--json").stdout.splitlines()[-1])
     assert result["members"] == 3 and result["scratch_peak_bytes"] == 0, result
@@ -1885,7 +1885,7 @@ def check_farm_revised_limits(run, verify, root, runtime):
         a.mkdir()
         b.mkdir()
         options = [*runtime, "--destination-temp", "off"]
-        initial = [a, b, *options, "-k", 18, "--group-members", 3, "--max-groups", 1,
+        initial = [a, b, "--directory-only", *options, "-k", 18, "--group-members", 3, "--max-groups", 1,
                    "--capacity-bytes", "64M", "--leave-free", 0, "-S", SEED, "-f", FARMER, "--pool-ph", POOL]
         if scenario == "short":
             run("fill", *initial, "--max-total-members", 1)
@@ -1989,7 +1989,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     survivor, member, absent = (retired / name for name in ("survivor", "retiring", "absent retiring"))
     survivor.mkdir()
     member.mkdir()
-    run("fill", survivor, member, "-k", 18, "--group-members", 1, "--max-groups", 1,
+    run("fill", "--directory-only", survivor, member, "-k", 18, "--group-members", 1, "--max-groups", 1,
         "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--quiet")
     member_output = next(member.glob("*.gplot"))
@@ -2067,7 +2067,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     for path in added:
         path.mkdir()
     try:
-        run("fill", "--extend", survivor, *added, "--farming-max-eligible-groups", 8, *runtime, "--quiet")
+        run("fill", "--directory-only", "--extend", survivor, *added, "--farming-max-eligible-groups", 8, *runtime, "--quiet")
         grown = json.loads(run("plan", "--metadata-only", "--manifest", private_record(survivor, "grow-farm.plan"), "--json").stdout)
         assert grown["manifest_reserved_bytes"] > frozen["manifest_reserved_bytes"]
         still_retired = next(item for item in grown["destinations"] if item["directory"] == str(member))
@@ -2090,7 +2090,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     original = [root / "lowered survivor a", root / "lowered survivor b"]
     for destination in original:
         destination.mkdir()
-    run("fill", *original, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 3, "--max-total-members", 3,
+    run("fill", "--directory-only", *original, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 3, "--max-total-members", 3,
         "--capacity-bytes", "64M", "--leave-free", 0, "--destination-temp", "off", "--seed", SEED, "-f", FARMER,
         "--pool-ph", POOL, "--quiet", point="publication-renamed", code=86)
     survivor = next(destination for destination in original if list(destination.glob("*.gplot")))
@@ -2116,7 +2116,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
 
     controlled = root / "resume starts idle work"
     controlled.mkdir()
-    run("fill", controlled, "-k", 18, "--group-members", 1, "--max-groups", 1,
+    run("fill", "--directory-only", controlled, "-k", 18, "--group-members", 1, "--max-groups", 1,
         "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--quiet")
     existing = next(controlled.glob("*.gplot"))
@@ -2141,7 +2141,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     # Retiring an idle drive can finish a partially constructed group.
     partial = root / "retire unfinished group"
     partial.mkdir()
-    run("fill", partial, *runtime, "-k", 18,
+    run("fill", "--directory-only", partial, *runtime, "-k", 18,
         "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet", point="published", code=86)
     assert not list(partial.glob("*.gplot")) and list(partial.glob("*.gplot.partial"))
@@ -2169,7 +2169,7 @@ def check_farm_membership_lifecycle(run, command, verify, root):
     assert snapshot(controlled) == frozen_terminal, "terminal resume reactivated retired membership or rewrote its evidence"
     rejected_review = root / "terminal rejected expansion.plan"
     run("plan", controlled, terminal_added, "--save-plan", rejected_review, code=2)
-    run("fill", "--extend", controlled, terminal_added, *runtime, "--quiet", code=2)
+    run("fill", "--directory-only", "--extend", controlled, terminal_added, *runtime, "--quiet", code=2)
     run("fill", "--from-plan", terminal_review, *runtime, "--quiet", code=2)
     assert not rejected_review.exists() and not list(terminal_added.iterdir())
     assert snapshot(controlled) == frozen_terminal, "terminal extension changed frozen retirement evidence"
@@ -2185,7 +2185,7 @@ def check_farm_v8_retirement(run, command, verify, root, legacy_run=None):
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--construction", "incremental", "--batch-members", 1,
                "--window-bytes", "64K", "--checkpoint-bytes", "64K"]
-    create = ["fill", first, second, "-k", 18, "--group-members", 1, "--max-groups", 1,
+    create = ["fill", "--directory-only", first, second, "-k", 18, "--group-members", 1, "--max-groups", 1,
               "--max-total-members", 1, "--capacity-bytes", "32M", "--leave-free", 0,
               "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, *runtime, "--quiet"]
     if legacy_run:
@@ -2260,7 +2260,7 @@ def check_updated_group_repair(run, verify, root, runtime):
     # shares a family number with the older group, but not its identity.
     directory = root / "repair across settings"
     directory.mkdir()
-    run("fill", directory, *runtime, "-k", 18, "--group-members", 1, "--max-total-members", 1,
+    run("fill", "--directory-only", directory, *runtime, "-k", 18, "--group-members", 1, "--max-total-members", 1,
         "--max-groups", 1, "--headroom-bytes", 0, "--capacity-bytes", "64M", "--seed", SEED,
         "--pool-ph", POOL, "-f", FARMER, "--quiet")
     first, = directory.glob("*.gplot")
@@ -2372,7 +2372,7 @@ def check_farm_updates(run, command, verify, root):
     staged = [root / name for name in ("staged left", "staged right")]
     for drive in staged:
         drive.mkdir()
-    run("fill", *staged, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+    run("fill", "--directory-only", *staged, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
         "--capacity-bytes", "32M", "--leave-free", 0, "--destination-temp", "off",
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, point="farm-plan-all-staged", code=86)
     run("pause", staged[0])
@@ -2388,7 +2388,7 @@ def check_farm_updates(run, command, verify, root):
         "--max-groups", 1, "--capacity-bytes", "32M", "--save-plan", unstarted)
     assert json.loads(run("status", unstarted, "--json").stdout)["status"] == "not-started"
     assert not run("status", unstarted, "--quiet").stdout
-    run("fill", directory, *runtime, "-k", 18, "--group-members", 2,
+    run("fill", "--directory-only", directory, *runtime, "-k", 18, "--group-members", 2,
         "--max-groups", 1, "--max-total-members", 2, "--capacity-bytes", "32M", "--headroom-bytes", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet")
     original = next(directory.glob("*.gplot"))
@@ -2590,6 +2590,11 @@ def check_farm_updates(run, command, verify, root):
     added.mkdir()
     extension = ["fill", "--extend", directory, added, "--farming-max-eligible-groups", 4, *runtime]
     preview = json.loads(run(*extension, "--plan-only", "--json").stdout)
+    if preview.get("system_destinations"):
+        assert len(preview["system_destinations"]) == 1 and added.samefile(preview["system_destinations"][0])
+        before = snapshot(directory)
+        refused = run(*extension, code=2)
+        assert "--directory-only" in refused.stderr and snapshot(directory) == before and not list(added.iterdir())
     extension += ["--if-scope", preview["fill_scope"]]
     # Even an empty folder at the same path can now belong to a different drive.
     original_folder = added.rename(root / "reviewed extension")
@@ -2676,7 +2681,7 @@ def check_farm_updates(run, command, verify, root):
 
     progressing = root / "progress-only review"
     progressing.mkdir()
-    run("fill", progressing, *runtime, "-k", 18, "--construction", "incremental", "--batch-members", 1,
+    run("fill", "--directory-only", progressing, *runtime, "-k", 18, "--construction", "incremental", "--batch-members", 1,
         "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, "--capacity-bytes", "32M", "--leave-free", 0,
         "--seed", SEED, "-f", FARMER, "--pool-ph", POOL, "--quiet", point="published", code=86)
     active = next(progressing.glob("*.gplot.partial"))
@@ -2710,11 +2715,11 @@ def check_farm_updates(run, command, verify, root):
             # Removing the first lane changes the live worker's index.
             retired = root / "retired before active policy"
             retired.mkdir()
-            run("fill", retired, live, *construction, *policy, point="farm-plan-published:2", code=86)
+            run("fill", "--directory-only", retired, live, *construction, *policy, point="farm-plan-published:2", code=86)
             run("retire", live, "--destination", retired, "--policy-only")
             policy = ["--resume"]
         with live_log.open("w", encoding="utf-8") as output:
-            process = subprocess.Popen(command("fill", live, *construction, *policy, "--json"),
+            process = subprocess.Popen(command("fill", "--directory-only", live, *construction, *policy, "--json"),
                                        stdout=output, stderr=subprocess.STDOUT)
             try:
                 stopped = False
@@ -2803,7 +2808,7 @@ def check_unavailable_partial(run, verify, root):
         lane.mkdir(parents=True)
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1,
                "--construction", "incremental", "--destination-temp", "on", "--batch-members", 1]
-    run("fill", *members, *runtime, "-k", 18, "--group-members", 2, "--max-total-members", 2, "--max-groups", 1,
+    run("fill", "--directory-only", *members, *runtime, "-k", 18, "--group-members", 2, "--max-total-members", 2, "--max-groups", 1,
         "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
         point="initialized", code=86)
     partial, = directory.glob("*/*.gplot.partial")
@@ -2861,7 +2866,7 @@ def check_unavailable_partial(run, verify, root):
 
     paused = root / "paused partial publication"
     paused.mkdir()
-    run("fill", paused, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3, "--max-groups", 1,
+    run("fill", "--directory-only", paused, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3, "--max-groups", 1,
         "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
         point="published", code=86)
     private, = paused.glob("*.gplot.partial")
@@ -2887,7 +2892,7 @@ def check_paused_destination(run, verify, root):
             directory.mkdir()
         runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1, "--batch-members", 1,
                    "--construction", mode, "--destination-temp", "off", "-t", scratch, "--temp-capacity-bytes", "64M"]
-        run("fill", left, right, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3,
+        run("fill", "--directory-only", left, right, *runtime, "-k", 18, "--group-members", 3, "--max-total-members", 3,
             "--max-groups", 1, "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL,
             "-S", SEED, point="farm-plan-published", code=86)
         if mode == "incremental":
@@ -3267,7 +3272,7 @@ def check_farm_returning_drives(run, command, verify, root):
     members = [root / "excluded resume a", root / "excluded resume b"]
     for member in members:
         member.mkdir()
-    run("fill", *members, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
+    run("fill", "--directory-only", *members, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
         "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
         "--capacity-bytes", "64M", "--headroom-bytes", 0, *runtime, point="initialized", code=86)
     original = [snapshot(member) for member in members]
@@ -3278,7 +3283,7 @@ def check_farm_returning_drives(run, command, verify, root):
     run("fill", members[0], *runtime)
     separate = root / "independent ordinal zero"
     separate.mkdir()
-    run("fill", separate, "-f", FARMER, "--pool-ph", POOL, "--seed", "bb" * 32, "-k", 18,
+    run("fill", "--directory-only", separate, "-f", FARMER, "--pool-ph", POOL, "--seed", "bb" * 32, "-k", 18,
         "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
         "--capacity-bytes", "64M", "--headroom-bytes", 0, *runtime)
     names = set()
@@ -3445,7 +3450,7 @@ def check_farm_returning_drives(run, command, verify, root):
     external, scratch = (root / name for name in ("excluded scratch owner", "excluded scratch"))
     external.mkdir()
     scratch.mkdir()
-    run("fill", external, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
+    run("fill", "--directory-only", external, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "-k", 18,
         "--group-members", 3, "--max-groups", 1, "--max-total-members", 3, *runtime, "--construction", "external",
         "--capacity-bytes", "64M", "--headroom-bytes", 0, "--temp-dir", scratch, "--temp-capacity-bytes", "64M",
         point="external-run-after-checkpoint", code=86)
@@ -3495,7 +3500,7 @@ def check_farm_returning_drives(run, command, verify, root):
         placeholder = dynamic or os.name == "nt"
         foreign = first / "grow-farm.plan"
         foreign_plan = private_record(separate, "grow-farm.plan").read_bytes()
-        create = ["fill", first, second, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+        create = ["fill", "--directory-only", first, second, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
                   "-k", 18, "--group-members", 4, "--max-groups", 2, "--max-total-members", 8,
                   "--farming-max-eligible-groups", 8, "--capacity-bytes", "64M", "--leave-free", 0, *runtime, *logs]
         if dynamic:
@@ -3585,7 +3590,7 @@ def check_empty_capacity_probe(run, root, keys, construction):
                      "--batch-members", 1, "--group-members", 3, "--max-groups", 3,
                      "--max-total-members", 9, "--capacity-bytes", 7000000, "--temp-dir", probe_scratch,
                      "--temp-capacity-bytes", "64M", "-M", "2G", "--json"]
-    run("fill", *probe_dirs, *probe_options, *keys, "--seed", SEED)
+    run("fill", "--directory-only", *probe_dirs, *probe_options, *keys, "--seed", SEED)
     before = json.loads(run("status", probe_dirs[0], "--inspect", "--json").stdout)["destinations"]
     closed = before[0]
     assert closed["reason"] == "capacity" and closed["completed_files"] < closed["allocation_grant_files"]
@@ -3628,7 +3633,7 @@ def check_empty_capacity_probe(run, root, keys, construction):
 def check_repair_forecasts(run, root):
     directory = root / "repair forecasts"
     directory.mkdir()
-    fill = ["fill", directory, "--compute", "off", "-d", "cpu", "-j", 1, "-M", "512M",
+    fill = ["fill", "--directory-only", directory, "--compute", "off", "-d", "cpu", "-j", 1, "-M", "512M",
             "--window-bytes", "64K", "--checkpoint-bytes", "64K", "--destination-temp", "off"]
     # The group limit is tighter than the member limit. Space for more
     # members must never make an audited survivor look like future work.
@@ -3664,7 +3669,7 @@ def check_repair_only(run, verify, root):
     runtime = ["--compute", "off", "--backend", "cpu", "--workers", 1, "-M", "512M",
                "--construction", "incremental", "--window-bytes", "64K", "--checkpoint-bytes", "64K",
                "--destination-temp", "off"]
-    fill = ["fill", directory, *runtime]
+    fill = ["fill", "--directory-only", directory, *runtime]
     run(*fill, "--repair-only", code=2)
     assert not list(directory.iterdir())
 
@@ -3829,7 +3834,7 @@ def check_repair_only(run, verify, root):
     pair = [root / name for name in ("first repair drive", "second repair drive")]
     for drive in pair:
         drive.mkdir()
-    run("fill", *pair, *runtime, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 1,
+    run("fill", "--directory-only", *pair, *runtime, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 1,
         "--max-groups", 1, "--max-total-members", 1, "--capacity-bytes", "64M", "--leave-free", 0)
     first, second = pair
     plot, = second.glob("*.gplot")
@@ -3880,7 +3885,7 @@ def check_repair_grants(run, verify, root):
                "--max-total-members", 4, "--max-groups", 2, "--leave-free", 0]
     forecast = json.loads(run("plan", *options, "--capacity-bytes", "16M", "--json").stdout)
     capacity = forecast["manifest_reserved_bytes"] + 2 * forecast["destinations"][0]["group_bytes"] + 1000
-    run("fill", *options, "--capacity-bytes", capacity, "-f", FARMER, "--pool-ph", POOL, "-S", "bb" * 32,
+    run("fill", "--directory-only", *options, "--capacity-bytes", capacity, "-f", FARMER, "--pool-ph", POOL, "-S", "bb" * 32,
         point="initialized:3", code=86)
     first, = directory.glob("*.gplot")
     expected = digest(first)
@@ -3974,10 +3979,10 @@ def check_repair_grants(run, verify, root):
         paused, active = root / "paused repairs", root / "active repairs"
         paused.mkdir()
         active.mkdir()
-        run("fill", paused, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+        run("fill", "--directory-only", paused, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
             "--group-members", 7, "--max-groups", 1, "--max-total-members", 7,
             "--capacity-bytes", "64M", "--leave-free", 0)
-        run("fill", "--extend", paused, active, *runtime, "--group-members", 1,
+        run("fill", "--directory-only", "--extend", paused, active, *runtime, "--group-members", 1,
             "--max-total-members", 1, "--farming-max-eligible-groups", 8)
         run("pause", paused, "--destination", paused, "--policy-only")
         for lane in (paused, active):
@@ -4001,7 +4006,7 @@ def check_missing_sealed_groups(run, verify, root):
     directory = root / "missing sealed plots"
     directory.mkdir()
     runtime = ["--compute", "off", "--backend", "cpu", "--workers", 1, "-M", "512M"]
-    fill = ["fill", directory, *runtime]
+    fill = ["fill", "--directory-only", directory, *runtime]
     run(*fill, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18, "--group-members", 2,
         "--max-groups", 3, "--max-total-members", 5, "--capacity-bytes", "64M", "--leave-free", 0, "--destination-temp", "off", "--quiet")
     plots = sorted(directory.glob("*.gplot"), key=lambda path: (-header(path)[3], header(path)[0:2]))
@@ -4132,7 +4137,7 @@ def check_missing_sealed_groups(run, verify, root):
     first, second = root / "held drive", root / "healthy drive"
     first.mkdir()
     second.mkdir()
-    run("fill", first, second, *runtime, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18,
+    run("fill", "--directory-only", first, second, *runtime, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, "-k", 18,
         "--group-members", 1, "--max-groups", 1, "--max-total-members", 1, "--capacity-bytes", "32M",
         "--leave-free", 0, "--destination-temp", "off", "--quiet")
     held, = first.glob("*.gplot")
@@ -4378,7 +4383,7 @@ def check_configured_destinations(run, root):
 
     absent.mkdir()
     configure([absent, healthy])
-    run("fill", healthy, absent, *runtime, *limits, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
+    run("fill", "--directory-only", healthy, absent, *runtime, *limits, "-f", FARMER, "--pool-ph", POOL, "-S", SEED,
         point="initialized", code=86)
     parked = area / "disconnected saved member"
     absent.rename(parked)
@@ -4490,7 +4495,7 @@ def check_farming_policies(run, root):
                    "--max-total-members", 2, "--harvester", "off", "--farming-filter-bits", 8,
                    "--farming-future-filter-bits", 0, "--farming-max-eligible-groups", 1,
                    "--farming-chain-us-per-member", 5000000]
-    run("fill", *constrained, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
+    run("fill", "--directory-only", *constrained, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
     manifest = private_record(repeat, "grow-farm.plan")
     saved = manifest.read_bytes()
     original = json.loads(run("plan", repeat, *runtime, "--json").stdout)
@@ -4586,7 +4591,7 @@ def check_collection_sequence(run, root):
     primary, second, third = (root / f"numbered lane {i}" for i in range(3))
     for lane in (primary, second, third):
         lane.mkdir()
-    run("fill", primary, *options, "--max-groups", 2, "--max-total-members", 4, "-f", FARMER, "--pool-ph", POOL)
+    run("fill", primary, "--directory-only", *options, "--max-groups", 2, "--max-total-members", 4, "-f", FARMER, "--pool-ph", POOL)
     before = published(primary)
     expansion = root / "numbered expansion.plan"
     review = json.loads(run("plan", primary, second, third, "--max-groups", 3, "--max-total-members", 6,
@@ -4643,7 +4648,7 @@ def check_fill_pace(run, command, verify, root):
     for drive in drives:
         drive.mkdir()
     runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 2, "--no-progress"]
-    create = ["fill", *drives, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 2,
+    create = ["fill", "--directory-only", *drives, *runtime, "-k", 18, "--group-members", 1, "--max-groups", 2,
               "--max-total-members", 2, "--capacity-bytes", "48M", "--leave-free", 0,
               "--destination-temp", "off", "-f", FARMER, "--pool-ph", POOL, "--seed", SEED]
 
@@ -4728,6 +4733,38 @@ def check_fill_pace(run, command, verify, root):
     assert not list((restored.parent / ".xchplot2").glob("preserved-*.backup"))
 
 
+def check_system_destination(run, verify, root):
+    directory = root / "unmounted parent"
+    directory.mkdir()
+    runtime = ["--compute", "off", "-d", "cpu", "-M", "512M", "-j", 1]
+    options = [*runtime, "-k", 18, "--group-members", 1, "--max-groups", 1, "--max-total-members", 1,
+               "--capacity-bytes", "64M", "--leave-free", 0, "-f", FARMER, "--pool-ph", POOL]
+    target = str(directory) + os.sep
+    plan = json.loads(run("plan", target, *options, "--json").stdout)
+    preview = json.loads(run("fill", target, *options, "--plan-only", "--json").stdout)
+    assert plan.get("system_destinations") == preview.get("system_destinations")
+    system = Path(os.environ["SystemRoot"]) if os.name == "nt" else Path("/")
+    if directory.stat().st_dev == system.stat().st_dev:
+        assert plan.get("system_destinations"), "a folder on the system volume must be identified"
+    if plan.get("system_destinations"):
+        selected, = plan["system_destinations"]
+        assert directory.samefile(selected)
+        text = run("plan", target, *options)
+        assert "system filesystem" in (text.stdout + text.stderr).lower()
+        blocked = run("fill", target, *options, code=2)
+        assert "--directory-only" in blocked.stderr and "--discover-drives" in blocked.stderr, blocked
+        assert not list(directory.iterdir()), "refusing an unreviewed fallback must not start a job"
+        run("fill", target, "--directory-only", *options)
+    else:
+        # A test workspace on a dedicated volume must still work as a literal directory.
+        run("fill", target, *options)
+    plot, = directory.glob("*.gplot")
+    verify(plot)
+    before = digest(plot), plot.stat().st_mtime_ns
+    run("fill", directory, *runtime)
+    assert (digest(plot), plot.stat().st_mtime_ns) == before
+
+
 def check_fill_permissions(run, verify, root):
     if sys.platform != "linux":
         return
@@ -4749,7 +4786,7 @@ def check_fill_permissions(run, verify, root):
         checks = json.loads(run("doctor", destination, "--json", environment=settings).stdout)["checks"]
         config, = (row for row in checks if row["name"] == "Chia config")
         assert config["status"] == "info" and "fill DIR" in config["detail"], config
-        run(*args, environment=settings)
+        run(*args, "--directory-only", environment=settings)
         plot, = destination.glob("*.gplot")
         verify(plot)
     finally:
@@ -4760,6 +4797,7 @@ def check_farm(run, command, verify, work):
     # The combined suite also leaves interrupted grouped jobs in the workspace.
     root = work / "farm"
     root.mkdir()
+    check_system_destination(run, verify, root)
     check_fill_permissions(run, verify, root)
     check_fill_pace(run, command, verify, root)
     check_collection_sequence(run, root)
@@ -4964,7 +5002,7 @@ def check_physical_plot_paths(run, root, keys):
                "--capacity-bytes", "32M", "--headroom-bytes", 0]
     review = json.loads(run("plan", parent / "farm", *options, "--json").stdout)
     assert [entry["directory"] for entry in review["destinations"]] == [str(job)]
-    run("fill", parent / "farm", *options, *keys, "-S", SEED, *runtime, "-j", 1, "--window-bytes", "64K")
+    run("fill", "--directory-only", parent / "farm", *options, *keys, "-S", SEED, *runtime, "-j", 1, "--window-bytes", "64K")
     assert len(list(job.glob("*.gplot"))) == 1 and not (other / "farm").exists()
     moved = expected / "moved farm"
     job.rename(moved)
@@ -5145,7 +5183,7 @@ def check_plot_nft_inputs(run, verify, root):
     config.write_text(f'[fill]\npool-ph = "0x{puzzle}"\n', encoding="utf-8")
     job = root / "plot nft fill"
     job.mkdir()
-    filled = run("fill", job, *options, "--config", config, "--max-total-members", 1)
+    filled = run("fill", "--directory-only", job, *options, "--config", config, "--max-total-members", 1)
     check_quiet_plot_warning(filled, "fill")
     published, = job.glob("*.gplot")
     assert header(published)[-1].startswith(puzzle)
@@ -5279,7 +5317,7 @@ def check(binary, root, reference=None, suite="all"):
             assert longer[0]["completion_forecast"]["source"] == "previous-fills-scaled-by-member-count"
             paced = root / "paced forecast"
             paced.mkdir()
-            finished = forecast_rows("fill", paced, *keys, *forecast_args, *limits, "--pace", "2/s")[-1]
+            finished = forecast_rows("fill", "--directory-only", paced, *keys, *forecast_args, *limits, "--pace", "2/s")[-1]
             assert finished["new_durable_members"] == 2
             assert finished["plan_comparison"] is None and finished["schedule_comparison"] is None, finished
             after = forecast_rows("plan", directory, *forecast_args, *limits, "--compare")[0]
@@ -5305,7 +5343,7 @@ def check(binary, root, reference=None, suite="all"):
             finally:
                 held.rename(recent)
             break
-        finished = forecast_rows("fill", directory, *keys, *forecast_args, *limits)[-1]
+        finished = forecast_rows("fill", "--directory-only", directory, *keys, *forecast_args, *limits)[-1]
         assert finished["new_durable_members"] == 2 and finished["completion_forecast"]["seconds"] == 0
         resumed = forecast_rows("fill", "--resume", directory, *forecast_args)[-1]
         assert resumed["new_durable_members"] == 0 and resumed["inherited_members"] == 2
@@ -5576,11 +5614,15 @@ printf '%s\n' "${COMPREPLY[@]}"
     preview_peer.mkdir()
     options = [preview, preview_peer, "-k", 18, "--group-members", 2, "--max-total-members", 3, *construction]
     before = snapshot(preview), snapshot(preview_peer)
-    farming_size = run("plan", preview, "--group-members", 1, "--max-total-members", 1,
-                       "--max-groups", 1, "--capacity-bytes", "2G", "--headroom-bytes", 0).stdout
+    single = [preview, "--group-members", 1, "--max-total-members", 1,
+              "--max-groups", 1, "--capacity-bytes", "2G", "--headroom-bytes", 0]
+    farming_size = run("plan", *single).stdout
     assert "k28" in farming_size and "test only" not in farming_size
-    assert binary.name in farming_size and " fill with the same destinations" in farming_size and "Saving a plan is optional" in farming_size
     assert "supplied directory is the destination" in farming_size and "--discover-drives DIR" in farming_size
+    if "System filesystem:" in farming_size:
+        assert "--directory-only" in farming_size and "--leave-free" in farming_size
+        farming_size = run("plan", *single, "--directory-only").stdout
+    assert binary.name in farming_size and " fill with the same destinations" in farming_size and "Saving a plan is optional" in farming_size
     planned = json.loads(run("plan", *options, "--json").stdout)
     filled = json.loads(run("fill", *options, "--plan-only", "--json").stdout)
     assert planned == filled and planned["feasible"]
@@ -5771,7 +5813,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     review_a, review_b = root / "review a", root / "review b"
     review_a.mkdir()
     review_b.mkdir()
-    review_options = [review_a, review_b, *options[2:]]
+    review_options = [review_a, review_b, "--directory-only", *options[2:]]
     review_before = snapshot(review_a), snapshot(review_b)
     constrained = [*review_options, "--harvester", "local", "--chia-root", chia_root,
                    "--chia-executable", root / "missing-chia", "--farming-memory-bytes", "1K", "--json"]
@@ -6023,7 +6065,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     capacity_options += ["--capacity-bytes", 5110000 + capacity_plan["manifest_reserved_bytes"] - 8192]
     capacity_plan = json.loads(run("plan", *capacity_options, "--json").stdout)
     assert capacity_plan["destinations"][0]["members"] == 7
-    capacity_fill = run("fill", *capacity_options, *keys, "--seed", "aa" * 32, "--json")
+    capacity_fill = run("fill", "--directory-only", *capacity_options, *keys, "--seed", "aa" * 32, "--json")
     capacity_metrics = json.loads(capacity_fill.stdout.splitlines()[-1])
     capacity_path, = capacity_dir.glob("*.gplot")
     assert header(capacity_path)[3] == capacity_metrics["members"] == 8
@@ -6316,7 +6358,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     fixed.mkdir()
     fixed_options = ["--compute", "off", "--construction", "external", "--batch-members", 2,
                      "-t", scratch, "--temp-capacity-bytes", "256M", *construction]
-    run("fill", fixed, "-k", 18, *keys, "-S", SEED, "--group-members", 3, "--max-groups", 1,
+    run("fill", "--directory-only", fixed, "-k", 18, *keys, "-S", SEED, "--group-members", 3, "--max-groups", 1,
         "--max-total-members", 3, *fixed_options, "--quiet", point="external-pack-initialized-after-checkpoint", code=86)
     checkpoint, = fixed.glob("*.external/checkpoint")
     assert b"/terminal-1" in checkpoint.read_bytes() and not list(fixed.glob("*.gplot"))
@@ -6553,7 +6595,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     verify(next(cancelled.glob("*.gplot")))
     print("PASS process cancellation leaves a resumable grouped job", flush=True)
 
-    fill = ["fill", *options, *keys, "--seed", SEED, "--quiet"]
+    fill = ["fill", "--directory-only", *options, *keys, "--seed", SEED, "--quiet"]
     produced = run(*fill)
     farm_outputs = [Path(line) for line in produced.stdout.splitlines()]
     actual = sorted([*preview.glob("*.gplot"), *preview_peer.glob("*.gplot")])
@@ -6578,7 +6620,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     for directory in members:
         directory.mkdir()
     a, b, c = members
-    initial = ["fill", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 3,
+    initial = ["fill", "--directory-only", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 3,
                "--max-groups", 2, "--farming-max-eligible-groups", 4, *construction,
                "--construction", "incremental", "--destination-temp", "off", "--quiet", "--", a, b]
     run(*initial, point="farm-plan-published", code=86)
@@ -6744,7 +6786,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     owned.mkdir()
     control.mkdir()
     owner = "farm-owner"
-    owned_options = [*keys, "-k", 18, "--group-members", 1, "--max-total-members", 1,
+    owned_options = ["--directory-only", *keys, "-k", 18, "--group-members", 1, "--max-total-members", 1,
                      "--max-groups", 1, *construction, "--quiet"]
     run("fill", *owned_options, "-S", SEED, "--compute-broker", "127.0.0.1:1",
         "--compute-owner-id", owner, "--compute-ca", farm / "unused-ca",
@@ -6872,7 +6914,7 @@ printf '%s\n' "${COMPREPLY[@]}"
     run(*resume, c)
     other_job = farm / "different job"
     other_job.mkdir()
-    run("fill", *keys, "-k", 18, "--max-total-members", 1, "--max-groups", 1, *construction, "--quiet", other_job)
+    run("fill", "--directory-only", *keys, "-k", 18, "--max-total-members", 1, "--max-groups", 1, *construction, "--quiet", other_job)
     before = snapshot(relocated), snapshot(other_job)
     run("plan", relocated, other_job, code=2)
     assert (snapshot(relocated), snapshot(other_job)) == before
@@ -6930,7 +6972,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         left, right = interrupted / "left", interrupted / "right"
         left.mkdir()
         right.mkdir()
-        run("fill", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 1,
+        run("fill", "--directory-only", *keys, "-k", 18, "--group-members", 2, "--max-total-members", 1,
             "--max-groups", 1, *construction, "--construction", mode, "--destination-temp", "off",
             "--quiet", left, right, point=point, code=86)
         if point in ("farm-target-prepared", "farm-target-identified"):
@@ -7173,7 +7215,7 @@ def check_existing_group_registry(run, directory, legacy, executable, profile, o
         "".join("  - " + json.dumps(str(path)) + "\n" for path in (parent, child)), encoding="utf-8")
     adapter = ["--chia-root", reader, "--chia-executable", executable]
     keys = ["-f", FARMER, "--pool-ph", POOL, "-S", SEED]
-    run("fill", producer, *keys, *options, "--collection", 7, "--group-members", 2, "--max-total-members", 2, "--quiet")
+    run("fill", "--directory-only", producer, *keys, *options, "--collection", 7, "--group-members", 2, "--max-total-members", 2, "--quiet")
     existing = parent / "existing.gplot"
     shutil.copy(next(producer.glob("*.gplot")), existing)
     assert header(existing)[3:5] == (2, 7)
@@ -7718,7 +7760,10 @@ def check_saved_parent_selection(binary, run, area, limits, keys):
         blocked = run("fill", left, *limits, *keys, code=2, environment={"XDG_STATE_HOME": str(readonly_state)})
         assert "private account state" in blocked.stderr and "--directory-only" in blocked.stderr
         assert not list(first.iterdir())
-        # The first mount is also an explicitly named destination.
+        # The first mount is also an explicitly named destination. It stays
+        # identity-bound, even when the test bind mount shares system space.
+        selection = json.loads(run("fill", left, right, first, *limits, "--plan-only", "--json", environment=account).stdout)
+        assert not selection.get("system_destinations")
         run("fill", left, right, first, *limits, *keys, "--quiet", environment=account)
         selections = sorted(records.glob("*/selection"))
         assert len(selections) == 2 and all(record.stat().st_mode & 0o077 == 0 for record in selections)
@@ -7925,7 +7970,7 @@ def check_positional_mounts(binary, directory):
         # A direct member predating its child mount remains directly resumable.
         original = area / "saved parent"
         original.mkdir()
-        quiet = run("fill", original, *limits, *keys, "--quiet")
+        quiet = run("fill", "--directory-only", original, *limits, *keys, "--quiet")
         check_quiet_plot_warning(quiet, "fill")
         later = original / "later drive"
         later.mkdir()
@@ -8893,7 +8938,7 @@ def check_replot(binary, root, reference=None):
     run("fill", first, second, "--replot", "--exclude-destination", farm, "--harvester", pair_file,
         *adapter, *options, "--max-groups", 2, "--max-total-members", 2, "-f", FARMER, "--pool-ph", POOL,
         "-S", SEED, point="replot-job-prepared", code=86)
-    run("fill", second, *options, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
+    run("fill", "--directory-only", second, *options, "-f", FARMER, "--pool-ph", POOL, "-S", SEED, point="farm-plan-published", code=86)
     untouched = snapshot(first), snapshot(second)
     refusal = run("fill", first, "--compute", "off", code=2).stderr
     assert "different saved fill job" in refusal and "Keep both jobs intact" in refusal, refusal
@@ -9761,7 +9806,7 @@ def check_replot(binary, root, reference=None):
     # A later ordinary fill can host workers without changing this saved local review.
     fill_host, fill_pool = directory / "first fill host", directory / "first fill pool"
     fill_host.mkdir()
-    run("fill", fill_host, *options, *keys, "--compute", "auto", "--compute-directory", fill_pool, "--quiet")
+    run("fill", "--directory-only", fill_host, *options, *keys, "--compute", "auto", "--compute-directory", fill_pool, "--quiet")
     assert (fill_pool / "profile").is_file()
     current = json.loads(run("plan", "--from-plan", legacy_review, "--compute-directory", fill_pool,
                              "--compute", "auto", "--compute-local", "on", "--offer-cpus", 0, "--json").stdout)
@@ -11603,10 +11648,10 @@ def check_compute(binary, root):
                    "--construction", "external", "--temp-dir", scratch, "--temp-capacity-bytes", "128M",
                    "--window-bytes", "64K", "--checkpoint-bytes", "64K", "-M", "1G", "-j", 2,
                    "--backend", "cpu", "--json", "--config", os.devnull]
-        pool.run([binary, "fill", baseline, *options, "--seed", scoped, "--compute", "off",
+        pool.run([binary, "fill", "--directory-only", baseline, *options, "--seed", scoped, "--compute", "off",
                   "--capacity-bytes", "64M", "--max-groups", 1, "--max-total-members", 1])
         reference, = baseline.rglob("*.gplot")
-        result = pool.run([binary, "fill", destination, *options, "--seed", SEED, *network, "--compute-local", "off",
+        result = pool.run([binary, "fill", "--directory-only", destination, *options, "--seed", SEED, *network, "--compute-local", "off",
                            "--capacity-bytes", reference.stat().st_size * 3 // 2, "--max-groups", 2, "--max-total-members", 2])
         report = json.loads(result.stdout.splitlines()[-1])
         assert report["members"] == report["generated_members"] == report["pool_partial_capacity_probes"] == 1, report
@@ -11616,7 +11661,8 @@ def check_compute(binary, root):
         # A remote worker can fill the next group's RAM pocket while the only
         # destination is writing. The default scratch policy still grants each
         # output; incremental assembly does not use the scratch it permits.
-        series = ["-k", 22, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED, "--group-members", 1,
+        series = ["--directory-only", "-k", 22, "-f", FARMER, "--pool-ph", POOL, "--seed", SEED,
+                  "--group-members", 1,
                   "--batch-members", 1, "--leave-free", 0, "--max-groups", 3, "--max-total-members", 3,
                   "--capacity-bytes", "192M", "--construction", "incremental",
                   "--window-bytes", "64K", "--checkpoint-bytes", "64K", "-M", "1G", "-j", 2,
@@ -11957,7 +12003,7 @@ def check_automatic_compute(binary, root, worker_binary=None):
         for form in ("packed", "encoded"):
             target = directory / ("output " + form)
             target.mkdir()
-            made = run("second", "fill", target, *output_limits, "--compute-output", form, *keys, "-S", SEED)
+            made = run("second", "fill", "--directory-only", target, *output_limits, "--compute-output", form, *keys, "-S", SEED)
             metrics = json.loads(made.stdout.splitlines()[-1])
             assert metrics["new_durable_members"] == 2 and metrics["pool_wire_output_bytes"], metrics
             assert not metrics["pool_local_direct_tasks"] and not metrics["pool_local_fallbacks"], metrics

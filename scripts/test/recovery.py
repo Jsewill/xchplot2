@@ -1045,7 +1045,7 @@ def check_fill_thread_startup(binary, out, farmer, probe):
         env = dict(probe, BATCH_THREAD_REFUSAL=str(refusal), BATCH_THREAD_PERSISTENT="1")
         if denied:
             env["BATCH_THREAD_DENIED"] = "1"
-        result = subprocess.run([binary, "fill", farm, "--config", os.devnull, "--compute", "off",
+        result = subprocess.run([binary, "fill", "--directory-only", farm, "--config", os.devnull, "--compute", "off",
                                  "--devices", "cpu", "--workers", "2", "-M", "512M", "-k", "18",
                                  "-f", farmer, "--pool-ph", "42" * 32, "-S", "ab" * 32,
                                  "--group-members", "3", "--max-groups", "1", "--max-total-members", "3",
@@ -1245,7 +1245,7 @@ def check_publication_sync(binary, out, farmer, probe):
     assert not partial.exists() and growing.stat().st_ino == before[0]
     farm = out / "completed farm"
     farm.mkdir()
-    fresh = subprocess.run([binary, "fill", farm, *runtime, "-k", "18", "-f", farmer, "--pool-ph", "42" * 32,
+    fresh = subprocess.run([binary, "fill", "--directory-only", farm, *runtime, "-k", "18", "-f", farmer, "--pool-ph", "42" * 32,
                             "-S", "ab" * 32, "--group-members", "1", "--max-groups", "4", "--max-total-members", "4",
                             "--capacity-bytes", "32M", "--headroom-bytes", "0"], capture_output=True, check=True, timeout=90)
     plots = sorted(farm.glob("*.gplot"))

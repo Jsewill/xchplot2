@@ -515,7 +515,7 @@ class Lab:
         full = self.network == "testnet11"
         compute = ("--compute-local", "off", "--compute-timeout-ms", 360000 if full else 45000) if remote else (
             "--backend", "cpu", "--offer-cpus", 1)
-        farm = await self.farm_command("fill", dest, "-k", 28 if full else 18, "-f", FARMER, "-c", POOL,
+        farm = await self.farm_command("fill", "--directory-only", dest, "-k", 28 if full else 18, "-f", FARMER, "-c", POOL,
             "-S", "aa" * 32, "--group-members", members, "--max-total-members", members * groups, "--max-groups", groups,
             "--capacity-bytes", "4G" if full else "64M", "--leave-free", 0, "--pace", pace, "-M", "3G" if full else "1G",
             "--window-bytes", "4M" if full else "64K", "--checkpoint-bytes", "8M" if full else "64K",

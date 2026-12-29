@@ -31,6 +31,10 @@ constexpr std::string_view chia_path_help =
     "  --chia-root DIR           Chia data root (default CHIA_ROOT, then ~/.chia/mainnet)\n"
     "  --chia-executable FILE    override the reader path (a new Chia replot searches PATH, then install locations)\n";
 constexpr std::string_view farm_paths_help =
+    "  DIR                       select mounted drives beneath DIR for a new job, or DIR if it has no child mounts\n"
+    "                            to fill DIR itself on the system drive, confirm with --directory-only\n"
+    "  --directory-only          use each positional directory itself, even if drives are mounted beneath it\n"
+    "  --discover-drives DIR     select writable data volumes mounted at or below DIR, at any depth (repeatable)\n"
     "  --paths-from FILE         exact destinations, one path per line. Use - to read stdin\n"
     "  --paths0-from FILE        NUL-separated paths, for example from find -print0\n"
     "                            Explicit destinations replace configured lists. A saved job keeps its drives.\n";
@@ -121,9 +125,6 @@ void command_help_all(std::string_view command, std::string_view program)
     if (command == "fill" || command == "plan") std::cout <<
         "  --harvester-log DIR FILE  bind a forwarded harvester log to a destination (repeatable)\n";
     if (command != "grow") std::cout << farm_paths_help <<
-        "  DIR                      select mounted drives beneath DIR, or DIR itself if it has no child mounts\n"
-        "  --directory-only         use each positional directory itself\n"
-        "  --discover-drives DIR    select writable data volumes mounted at or below DIR; repeatable\n"
         "  --mounts-under DIR       alias for --discover-drives\n"
         "  --discover-farm          include configured plot directories (default for a fresh replot scan)\n"
         "  --no-discover-farm       skip automatic inclusion of configured farm directories\n"
@@ -385,11 +386,7 @@ void command_help(std::string_view command, bool all, std::string_view program)
 #endif
     std::cout << replot_delete_ahead_help <<
         "  --harvester local|FILE|off  select a reader or profile, or turn off automatic local lookup monitoring\n"
-        << chia_path_help <<
-        "  DIR                      select mounted drives beneath DIR for a new job, or DIR if it has no child mounts\n"
-        "  --directory-only         use the supplied directories themselves, including a parent with mounted drives\n"
-        "  --discover-drives DIR    select writable data volumes mounted at or below DIR, at any depth\n"
-        << farm_paths_help <<
+        << chia_path_help << farm_paths_help <<
         "  --discover-farm          include configured farm directories; automatic with a fresh --replot scan\n"
         "  --no-discover-farm       skip automatic inclusion of configured farm directories\n"
         "  --farm-config PATH...    additional Chia-family reader roots or config.yaml files\n"

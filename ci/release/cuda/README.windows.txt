@@ -55,7 +55,9 @@ omit the plotting keys for the preview.
 Fill free space with one remote worker
 
 On the machine with the drives, replace D:\Plots with the parent of your
-mounted drives. With no child mounts, a new fill uses the parent itself.
+mounted drives. If nothing is mounted beneath it, check the folder itself.
+If it shares space with the operating system, mount your drives and retry,
+or confirm the folder with --directory-only and reserve space with --leave-free SIZE.
 To require mounted drives, use --discover-drives D:\Plots in place of the path.
 
 A fresh fill starts a LAN pool when RAM permits. Reachable workers can

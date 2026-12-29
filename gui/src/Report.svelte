@@ -19,6 +19,12 @@
   );
   let forecast = $derived(data.completion_forecast);
   let projection = $derived(data.projection);
+  let blockers = $derived([...new Set<string>(data.infeasibility_reasons ?? [])]);
+  let ramLimit = $derived(
+    data.resource_assessment?.resources?.find(
+      (item: Reading) => item.kind === 'host_memory' && Number(item.occupied_units) > Number(item.capacity)
+    )
+  );
   let skipped = $derived<Reading[]>([
     ...(data.skipped_destinations || []),
     ...(data.skipped_full_destinations || []),
@@ -42,6 +48,29 @@
       </span>
     </div>
     {#if data.replot_review}
+      {#if data.feasible === false && blockers.length}
+        <div class="banner caution">
+          <Icon name="shield" />
+          <div>
+            <strong>Before you can replot</strong>
+            {#if ramLimit}
+              <p>
+                Plotting and farming together need up to {bytes(ramLimit.occupied_units)} of RAM.
+                The budget is {bytes(ramLimit.capacity)}. Check the memory limits or reduce concurrent
+                work, then rehearse again.
+              </p>
+            {:else}
+              <p>{blockers[0]}</p>
+            {/if}
+            {#if ramLimit || blockers.length > 1}
+              <details>
+                <summary>Planner details</summary>
+                {#each blockers.slice(ramLimit ? 0 : 1) as reason}<p>{reason}</p>{/each}
+              </details>
+            {/if}
+          </div>
+        </div>
+      {/if}
       <dl class="facts">
         <div>
           <dt>Selected PoS1 files</dt>
@@ -108,6 +137,19 @@
           </p>{/if}
       {/if}
     {:else}
+      {#if data.system_destinations?.length}
+        <div class="banner caution">
+          <Icon name="shield" />
+          <div>
+            <strong>These locations share space with your operating system</strong>
+            {#each data.system_destinations as path}<p>{path}</p>{/each}
+            <p>
+              If you expected other drives, mount them and review again. To keep space for your system,
+              set <strong>Leave free</strong> before starting.
+            </p>
+          </div>
+        </div>
+      {/if}
       <dl class="facts">
         <div>
           <dt>Selected</dt>
