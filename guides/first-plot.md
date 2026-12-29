@@ -17,8 +17,8 @@ To keep the file, choose **Keep** and select a new filename.
 
 ## Try the command line
 
-If you installed native CUDA with Cargo or CMake, use `xchplot2-cuda`
-in place of `xchplot2` throughout this guide.
+If you installed native CUDA with a Linux package, Cargo or CMake,
+use `xchplot2-cuda` in place of `xchplot2` throughout this guide.
 
 With [xchplot2 0.18.0 or later](../INSTALL.md#binary-archives), run this
 offline check in a terminal.

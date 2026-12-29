@@ -100,6 +100,34 @@ The SYCL archive in `build/release-linux/dist/` bundles OpenSSL 3.
 dependencies. The SYCL build script adds Level Zero, checks the GPU backends,
 collects license notices, and makes library paths relative.
 
+## Build the Linux desktop packages
+
+Use the finished Linux archive and its `.sha256` file. The installer keeps
+each backend's plotter, controller, launcher, private libraries and licenses
+together. There is no second compile. The two builds have distinct
+[commands and menu entries](../../INSTALL.md#linux-desktop-packages).
+
+Run on Linux with Python 3.12 or newer, curl, dpkg, diffutils, bsdtar and
+desktop-file-validate. On Ubuntu, install `libarchive-tools` and
+`desktop-file-utils` for the last two tools. For the SYCL build, run the
+following from the repository root.
+
+```bash
+python3 ci/release/linux-packages.py build/release-linux/dist/*.tar.gz --output build/installers
+```
+
+Use `build/release-cuda/dist/*.tar.gz` for CUDA. The script checks the
+archive, downloads a pinned [nFPM](https://nfpm.goreleaser.com/) binary
+and verifies its checksum. For an offline build, pass `--nfpm /path/to/nfpm`
+with the same version. It unpacks each installer to check the private tree,
+command links, desktop entry and icon against the archive.
+
+Each `installers-ARCH-BACKEND` artifact contains a DEB, RPM and Arch
+`.pkg.tar.zst` with matching checksums. After a runtime or packaging change,
+install both backends together on a clean system for each distribution.
+Open each menu entry and run `xchplot2 practice` and `xchplot2-cuda practice`.
+Remove one build and check that the other still starts.
+
 ## Select a release build
 
 Manual runs of `Binary release` let you select a backend, platform and
@@ -112,7 +140,8 @@ changed paths. Only a tag push attaches files to a draft.
 2. Start hardware checks as soon as each archive, checksum and matching
    qualification kit appear. Use the same run, backend, platform and
    architecture for all three.
-3. Check the draft for nine archives and nine matching checksums.
+3. Check the draft for nine archives, twelve Linux installers and a matching
+   checksum for each. Add the [Android apps](#package-the-two-android-apps) separately.
    Review the release notes and confirm all jobs and supported hardware
    checks have passed before publishing. Keep the tested files unchanged.
 
@@ -203,11 +232,11 @@ To reissue a published version, run the full `Binary release` workflow
 manually at the candidate commit and qualify the retained archives before
 moving the tag. This also applies when the release has
 been converted back to a draft. On an existing tag update, the workflow
-requires one successful manual run at the tagged commit with the Linux and
-Windows packages and qualification tools for both backends and architectures,
+requires one successful manual run at the tagged commit with the Linux installers,
+Linux and Windows archives and qualification tools for both backends and architectures,
 plus the Apple Silicon package and hardware tester. It
 skips rebuilding and attaching files when that check passes. Replace the
-release archives and checksums with the exact qualified files. A draft that
+release archives, installers and checksums with the exact qualified files. A draft that
 has never been published follows the normal tag build and attachment flow.
 
 The Linux SYCL job checks extraction, bundled libraries, offline AMD and Intel

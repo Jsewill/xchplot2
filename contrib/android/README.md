@@ -120,8 +120,8 @@ Host the test pool on **Linux or Windows** with the
 On Apple Silicon, use [an existing pool](#use-an-existing-pool) or
 [try browser practice](../../guides/phone.md#try-it-on-iphone-or-android).
 
-If you installed native CUDA with Cargo or CMake, use `xchplot2-cuda`
-in place of `xchplot2` in these examples.
+If you installed native CUDA with a Linux package, Cargo or CMake,
+use `xchplot2-cuda` in place of `xchplot2` in these examples.
 Run `xchplot2 phone` if you already installed the app.
 To offer a [locally built APK](#build-the-apk) from the same page, run
 this instead.

@@ -118,6 +118,7 @@ jobs:
             if jq -e '
               ([("linux", "windows") as $os | ("x86_64", "aarch64") as $arch | ("sycl", "cuda") as $flavor |
                 "\($os)-\($arch)-\($flavor)", "qualification-\($os)-\($arch)-\($flavor)"] +
+               [("x86_64", "aarch64") as $arch | ("sycl", "cuda") as $flavor | "installers-\($arch)-\($flavor)"] +
                ["macos-aarch64-metal", "xchplot2-apple-silicon.zip"]) - . == []' <<< "$names" > /dev/null; then
               echo "Using retained release artifacts from manual run $run for $source"
               echo 'retained=true' >> "$GITHUB_OUTPUT"
@@ -215,7 +216,7 @@ jobs:
               - 'ci/release/{adaptivecpp-third-party.txt,llvm-third-party.txt,licenses.hbs,check-cuda-ptx.py,qualification-tools.py,rust-toolchain}'
               - 'scripts/test/{recovery,release,group-cli,group_fixtures,compute-cli,group-pool-test}.py'
             linux:
-              - 'ci/release/{Containerfile,README.txt}'
+              - 'ci/release/{Containerfile,README.txt,linux-packages.py}'
               - 'scripts/build-release.sh'
               - 'tools/xchplot2/compute_service.cpp'
             macos:
@@ -370,6 +371,17 @@ jobs:
             python3 scripts/test/release.py build/release-linux/dist/*.tar.gz --scratch /scratch \
               --sycl-probe build/release-linux/tools/sanity/hellosycl
           '
+      - name: Build and verify Linux installers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools desktop-file-utils
+          python3 ci/release/linux-packages.py build/release-linux/dist/*.tar.gz --output build/installers
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-${{ matrix.arch }}-sycl
+          path: build/installers/
+          compression-level: 0
+          if-no-files-found: error
 
   macos-metal:
     needs: changes
@@ -679,6 +691,17 @@ jobs:
             apt-get install -y --no-install-recommends python3 openssl libstdc++6 libssl3
             python3 scripts/test/release.py --backend cuda build/release-cuda/dist/*.tar.gz --scratch /scratch
           '
+      - name: Build and verify Linux installers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools desktop-file-utils
+          python3 ci/release/linux-packages.py build/release-cuda/dist/*.tar.gz --output build/installers
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installers-${{ matrix.arch }}-cuda
+          path: build/installers/
+          compression-level: 0
+          if-no-files-found: error
 
   windows-cuda:
     needs: [changes, desktop]
@@ -790,10 +813,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: '{linux,windows,macos}-*-{sycl,cuda,metal}'
+          pattern: '{linux,windows,macos,installers}-*-{sycl,cuda,metal}'
           merge-multiple: true
           path: dist
-      - name: Attach archives to the shared draft release
+      - name: Attach downloads to the shared draft release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -803,7 +826,10 @@ jobs:
           artifacts=(macos-aarch64-metal.zip)
           for backend in sycl cuda; do
             for arch in x86_64 aarch64; do
-              artifacts+=("linux-$arch-$backend.tar.gz" "windows-$arch-$backend.zip")
+              artifacts+=("windows-$arch-$backend.zip")
+              for format in tar.gz deb rpm pkg.tar.zst; do
+                artifacts+=("linux-$arch-$backend.$format")
+              done
             done
           done
           files=()

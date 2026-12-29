@@ -21,7 +21,9 @@ the experimental **Metal** download supports single-member CPU and GPU plotting.
 
 ## Quick start
 
-**Prefer a window?** [Open xchplot2](INSTALL.md#open-the-app) and choose
+**Prefer a window?** [Linux installers](INSTALL.md#linux-desktop-packages)
+for Debian, Ubuntu, Fedora and Arch add xchplot2 to your application menu.
+[Open xchplot2](INSTALL.md#open-the-app) and choose
 **Try a practice plot** or **Fill my farm**. The [illustrated guide](guides/app.md)
 walks through both. You can also [check a job from your phone](guides/app.md#connect-a-phone-or-tablet).
 
@@ -29,8 +31,9 @@ To try xchplot2 without keys, [make a small practice plot](guides/first-plot.md)
 or [preview a farm layout](guides/first-plan.md).
 
 The farm commands below run on Linux and Windows. Both binary archives use
-`xchplot2`. If you installed native CUDA with [Cargo](INSTALL.md#cargo-install)
-or [CMake](INSTALL.md#build-native-cuda), use `xchplot2-cuda` in these examples.
+`xchplot2`. If you installed native CUDA with a [Linux package](INSTALL.md#linux-desktop-packages),
+[Cargo](INSTALL.md#cargo-install) or [CMake](INSTALL.md#build-native-cuda),
+use `xchplot2-cuda` in these examples.
 
 **Use a v2 Plot NFT for every PoS2 plot.** To farm on your own, choose
 self-pooling on that NFT. PoS2 has no equivalent to PoS1 original (OG) plots.

@@ -12,7 +12,7 @@ Keep each workflow focused on its own checks:
 | `CI` | Shell and container lint, Rust, host C++ tests with sanitizers, CPU construction and compute tests, Python harness checks, and container-installer fixtures |
 | `arch-matrix` | Compile sm_86 and sm_89 together with CUDA 13 and sm_120 with CUDA 12.9. The installation containers cover sm_61 and sm_75. |
 | `install-matrix` | Fresh dependency installation, complete Cargo/CMake builds, installed CLI tests, and production container builds |
-| `Binary release` | Package and test Linux and Windows archives on both architectures and the [Apple Silicon ZIP](#apple-silicon) on macOS 26 |
+| `Binary release` | Check Linux archives and installers, Windows ZIPs on both architectures and the [Apple Silicon ZIP](#apple-silicon) on macOS 26 |
 | `Container images` | Test both Linux images on x86-64 and ARM64, then [publish stable releases to GHCR](releases.md#publish-container-images) |
 | `GPU hardware` | Execute correctness and memory suites on the trusted GPU fleet |
 

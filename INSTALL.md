@@ -14,6 +14,10 @@ without a compiler. To build from source, jump to
 
 ## Binary archives
 
+On Linux, a [desktop package](#linux-desktop-packages) adds xchplot2 to your
+application menu and puts the command on your PATH. Use the portable archive
+for a headless server or an installation without administrator access.
+
 Choose one archive for your operating system and CPU architecture. Download
 its matching `.sha256` file into the same directory.
 
@@ -40,11 +44,52 @@ Both archives contain `bin/xchplot2` (`bin\xchplot2.exe` on Windows).
 To keep both, extract them into separate directories and use the full path to
 the one you want. [CMake installs](#cmake) use distinct command names.
 
+### Linux desktop packages
+
+On the [release page](https://github.com/Jsewill/xchplot2/releases/latest),
+look for `linux-x86_64` on Intel or AMD computers and `linux-aarch64` on
+64-bit Arm. Choose **SYCL** for most systems or **CUDA** for NVIDIA.
+Download one package for your distribution and the matching `.sha256` file.
+If a release only lists `.tar.gz`, [use the archive](#open-the-app).
+
+In your downloads folder, replace `FILE` with the full package filename.
+Run `sha256sum --check FILE.sha256` and check that it reports **OK** for that
+file. Then use the matching row below.
+
+| Distribution | File ending | Install or upgrade |
+|---|---|---|
+| Debian or Ubuntu | `.deb` | `sudo apt install ./FILE` |
+| Fedora | `.rpm` | `sudo dnf install ./FILE` |
+| Arch Linux | `.pkg.tar.zst` | `sudo pacman -U ./FILE` |
+
+Open **xchplot2 (SYCL)** or **xchplot2 (CUDA)** in your application menu.
+To try it without a wallet, select **Try a practice plot**. You can install
+both builds side by side.
+
+| Build | Terminal | Open the app from a terminal |
+|---|---|---|
+| SYCL | `xchplot2` | `xchplot2-gui` |
+| Native CUDA | `xchplot2-cuda` | `xchplot2-cuda-gui` |
+
+The package manager installs the desktop libraries. GPU plotting still needs
+a [compatible driver](#gpu-drivers-and-platform-details). If your system is
+too old for a required library, [build from source](#cmake) or use the
+[container](#run-a-prebuilt-container) for the CLI.
+
+If the menu still opens a portable copy, check for an older shortcut in
+`~/.local/share/applications/`. Move the matching `xchplot2-sycl.desktop`
+or `xchplot2-cuda.desktop` out of that folder to use the system entry.
+
+These are downloads from GitHub. To update, [stop active work](#upgrade-an-existing-installation),
+then install the new file. To remove a build, use your package manager with
+the name `xchplot2` or `xchplot2-cuda`. Plots and saved jobs remain in place.
+
 ### Open the app
 
-Extract the whole desktop archive. Starting with 0.19.0, you can use
-the app without opening a terminal or a browser. CLI-only builds and
-containers keep the command-line interface.
+With a [Linux package](#linux-desktop-packages), launch xchplot2 from your
+application menu. With a portable download, extract the whole desktop
+archive. Starting with 0.19.0, you can use the app without opening a terminal
+or a browser. CLI-only builds and containers keep the command-line interface.
 
 | System | What to open | What the window needs |
 |---|---|---|
@@ -52,7 +97,7 @@ containers keep the command-line interface.
 | Windows | `bin\xchplot2-gui.exe` | Microsoft Edge WebView2 Runtime |
 | Apple Silicon | `xchplot2.app` | macOS 26 or later. See [Apple Silicon](#apple-silicon) for launch restrictions. |
 
-On Linux, choose **Settings → Add or update shortcut** to put xchplot2
+With a Linux archive, choose **Settings → Add or update shortcut** to put xchplot2
 in your application menu. The SYCL and CUDA builds get separate entries.
 Repeat after moving or replacing the extracted directory.
 Each launcher uses the plotter in its own package. Keep the controller,
@@ -188,8 +233,10 @@ leave it stopped. The new plot format warning does not block deletion.
 
 1. Stop a running fill with Ctrl-C and wait for it to exit. Keep the old
    installation and [back up the job records](guides/fill.md#locate-and-back-up-job-records).
-2. [Verify and extract the new archive](#verify-the-download-and-start-the-cli)
-   in a separate directory. Check `xchplot2 --version` before resuming.
+2. [Install the new Linux package](#linux-desktop-packages) or
+   [extract the new archive](#verify-the-download-and-start-the-cli) in a
+   separate directory. Check the version of the command you'll run with
+   `--version` before resuming.
 3. Run `xchplot2 status /mnt/farm/disk1 --inspect` with one of your actual
    destinations. [Resume the saved job](README.md#continue-a-stopped-or-interrupted-fill)
    if compatible. If a checkpoint requires its original build, use the old
@@ -359,8 +406,9 @@ cd xchplot2
 | [Windows](#windows) | You want to build the native Windows CLI or package it. |
 
 The guides use `xchplot2` for SYCL and both release archives. If you
-install native CUDA with Cargo or CMake, use `xchplot2-cuda` in those
-examples. Run the installed command with `--help` to check for
+install native CUDA with a Linux package, Cargo or CMake, use
+`xchplot2-cuda` in those examples. Run the installed command with
+`--help` to check for
 [`practice`](guides/first-plot.md) and [`phone`](guides/phone.md).
 
 ## Container

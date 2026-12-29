@@ -20,7 +20,8 @@ Review the network, choose **Start phone session**, then scan the code.
 Match requests and run the checks in that window.
 
 If you prefer the terminal, run this instead and leave it running. For
-native CUDA installed through Cargo or CMake, use `xchplot2-cuda`.
+native CUDA installed with a Linux package, Cargo or CMake, use
+`xchplot2-cuda`.
 
 ```bash
 xchplot2 phone
