@@ -1490,6 +1490,41 @@ public:
         (void)run(chunks, sizes, false, true, summaries);
     }
 
+    // The sizing pass has bounded every chunk in this immutable batch.
+    // Build a single row per task instead of materializing a whole window
+    // and walking it again to compute the same scratch estimates.
+    std::span<EncodedBlock const> encode_fresh_compact(uint64_t first, Members members,
+        std::span<uint64_t> sizes, std::span<FragmentRegion> regions, uint64_t max_work, bool retain_previous)
+    {
+        std::lock_guard run(run_mutex_);
+        size_t const lanes = std::min(sizes.size(), codecs_.size());
+        auto const base = ChunkCodec::estimate_base();
+        group_tools::require(lanes && !remote_ && !members.empty() && max_work > base &&
+            regions.size() / members.size() >= lanes, "invalid compact encoder window");
+        size_t const per_task = (sizes.size() - 1) / lanes + 1;
+        group_tools::require(per_task <= (UINT64_MAX - base) / (max_work - base), "compact window overflow");
+        if (retain_previous) for (auto& codec : codecs_) codec->next_window();
+        blocks_.resize((sizes.size() - 1) / per_task + 1);
+        scheduler_->run_ranges(sizes.size(), per_task, [&](size_t task, size_t begin, size_t end)
+        {
+            CpuTime cpu;
+            Observe observe{*this, cpu};
+            ThreadCpuTimer timing(cpu);
+            auto& codec = *codecs_[task];
+            codec.prepare(base + (end - begin) * (max_work - base));
+            codec.clear_output();
+            auto row = regions.subspan(task * members.size(), members.size());
+            for (size_t i = begin; i < end; ++i)
+            {
+                for (size_t m = 0; m < members.size(); ++m)
+                    row[m] = members[m].region(first + i);
+                sizes[i] = codec.append_encode(first + i, {}, 0, row);
+            }
+            blocks_[task] = {begin, end, codec.output()};
+        });
+        return blocks_;
+    }
+
     // Fresh summaries use the same persistent worker queue without touching
     // codec scratch or previously encoded output.
     void summarize(std::span<ChunkInput const> chunks, std::span<ChunkSummary> summaries)
@@ -1513,6 +1548,16 @@ public:
     }
 
 private:
+    struct Observe
+    {
+        ParallelEncoder& owner; CpuTime& cpu;
+        ~Observe()
+        {
+            if (cpu.measured) owner.cpu_ns_.fetch_add(cpu.nanoseconds, std::memory_order_relaxed);
+            else owner.cpu_measured_.store(false, std::memory_order_relaxed);
+        }
+    };
+
     // Inspection without a summary can return symbol counts in sizes.
     std::span<EncodedBlock const> run(std::span<ChunkInput const> chunks,
                                     std::span<uint64_t> sizes, bool retain_previous, bool size_only,
@@ -1601,15 +1646,7 @@ private:
         scheduler_->run_ranges(chunks.size(), per_task, [&](size_t task, size_t begin, size_t end)
         {
             CpuTime cpu;
-            struct Observe
-            {
-                ParallelEncoder& owner; CpuTime& cpu;
-                ~Observe()
-                {
-                    if (cpu.measured) owner.cpu_ns_.fetch_add(cpu.nanoseconds, std::memory_order_relaxed);
-                    else owner.cpu_measured_.store(false, std::memory_order_relaxed);
-                }
-            } observe{*this, cpu};
+            Observe observe{*this, cpu};
             ThreadCpuTimer timing(cpu);
             auto& codec = *codecs_[task];
             if (!summary_only) codec.clear_output();
