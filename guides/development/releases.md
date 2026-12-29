@@ -135,6 +135,20 @@ version, CPU plots and Metal proofs. Publish only the ZIP and checksum from
 `macos-aarch64-metal`.
 Keep the [hardware tester](ci.md#apple-silicon) in Actions.
 
+If the fresh Mac is unavailable or runs short of memory, you can repeat
+the full ZIP check without rebuilding or waiting for unrelated jobs.
+Use the numeric run ID from the tagged **Binary release** URL. Both
+Apple artifacts must still be available from that run.
+
+```bash
+gh workflow run apple-silicon.yml --ref main -f release_run=RUN_ID
+```
+
+This checks the current tag against the original commit and runs all three
+Metal samples on one fresh Mac. It never moves the tag or publishes files.
+Confirm the ZIP checksum and record the successful check for that exact
+archive. Investigate any failed plot or proof before publishing.
+
 ## Package the two Android apps
 
 Build both from the release commit on Linux. The

@@ -373,6 +373,9 @@ jobs:
 
   macos-metal:
     needs: changes
+    permissions:
+      actions: read
+      contents: read
     if: >-
       !cancelled() && needs.changes.result == 'success' &&
       inputs.backend != 'cuda' && inputs.architecture != 'x86_64' && needs.changes.outputs.toolchain_only != 'true' &&

@@ -2,6 +2,11 @@ name: Apple Silicon qualification
 
 on:
   workflow_dispatch:
+    inputs:
+      release_run:
+        description: 'Optional tagged Binary release run ID. Check its existing ZIP and tester without rebuilding.'
+        type: string
+        required: false
   workflow_call:
 
 permissions:
@@ -10,6 +15,7 @@ permissions:
 jobs:
   tester:
     name: Build and run the portable tester (macOS 15)
+    if: inputs.release_run == ''
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -52,6 +58,7 @@ jobs:
 
   metal:
     name: Build the macOS 26 app and Metal plotter
+    if: inputs.release_run == ''
     runs-on: macos-26
     timeout-minutes: 75
     outputs:
@@ -154,19 +161,55 @@ jobs:
   qualify:
     name: Check the release ZIP and Metal proofs on a fresh Mac
     needs: [tester, metal]
+    if: >-
+      !cancelled() && ((needs.tester.result == 'success' && needs.metal.result == 'success') ||
+      (inputs.release_run != '' && needs.tester.result == 'skipped' && needs.metal.result == 'skipped'))
     runs-on: macos-26
     timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
     env:
       PACKAGE: ${{ needs.metal.outputs.package }}
+      REVISION: ${{ github.sha }}
     steps:
+      - name: Match the retained artifacts to the release tag
+        if: inputs.release_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN: ${{ inputs.release_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_RUN" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a numeric release run ID" >&2; exit 1; }
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN")
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .path == ".github/workflows/release.yml" and .event == "push" and
+              .head_repository.full_name == $repo and (.head_branch | test("^v[0-9]+[.][0-9]+[.][0-9]+$"))
+            ' <<< "$run" > /dev/null; then
+            echo "Choose a Binary release run started by a version tag in $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          tag=$(jq -r .head_branch <<< "$run")
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
+          if [[ "$revision" != "$(jq -er .head_sha <<< "$run")" ]]; then
+            echo "Tag $tag no longer matches release run $RELEASE_RUN" >&2
+            exit 1
+          fi
+          echo "Checking $tag at $revision from Binary release run $RELEASE_RUN"
+          echo "PACKAGE=xchplot2-${tag#v}-macos-aarch64-metal" >> "$GITHUB_ENV"
+          echo "REVISION=$revision" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           name: xchplot2-apple-test.zip
+          github-token: ${{ inputs.release_run && github.token || '' }}
+          run-id: ${{ inputs.release_run || github.run_id }}
           path: inputs
           skip-decompress: true
       - uses: actions/download-artifact@v8
         with:
           name: macos-aarch64-metal
+          github-token: ${{ inputs.release_run && github.token || '' }}
+          run-id: ${{ inputs.release_run || github.run_id }}
           path: inputs
       - name: Check the extracted app, CLI, signatures and CPU proofs without Homebrew
         run: |
@@ -195,7 +238,7 @@ jobs:
           sudo -n purge
           cli="$PWD/bin/xchplot2"
           version=${PACKAGE#xchplot2-}
-          "$cli" --version | grep -Fx "xchplot2 ${version%-macos-aarch64-metal} (${GITHUB_SHA:0:12})"
+          "$cli" --version | grep -Fx "xchplot2 ${version%-macos-aarch64-metal} (${REVISION:0:12})"
           "$cli" devices -v | grep -E '\[0\].*backend=metal'
           work=$(mktemp -d)
           cd "$work"
@@ -225,15 +268,15 @@ jobs:
           cd "$RUNNER_TEMP"
           mkdir checked
           unzip -q xchplot2-apple-silicon.zip -d checked
-          # The hosted 7 GiB VM caches its runner image. Release that file
-          # cache on the disposable runner before applying normal GPU admission.
-          sudo -n purge
       - name: Repeat the full Metal plot and proof check
         run: |
           cd "$RUNNER_TEMP/checked/xchplot2-apple-test"
           # A previous intermittent driver timeout surfaced only on a later run.
           for sample in 1 2 3; do
             echo "Plot and verify, sample $sample"
+            # On the 7 GiB hosted VM each sample can refill the file cache.
+            # Keep the normal unified-memory limits for every run.
+            sudo -n purge
             PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash ./run-test.sh --smoke
           done
           grep -lF 'PASS  k18 Metal plot matched the reference' results-* > "$RUNNER_TEMP/metal-passes"
