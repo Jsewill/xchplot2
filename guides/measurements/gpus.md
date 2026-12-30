@@ -4,6 +4,63 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 30 RTX 5090 on an EPYC 7542
+
+On a host with a fast GPU and slower cores, a grouped job spent most
+of its time outside the GPU. The RTX 5090 made a single plot in under
+a second, but took 3.4 s per member in a group of ten. Hashing each
+member after its transfer, instead of during it, cut the group from
+**34.99 s to 28.52 s**.
+
+| GPU | Single plots (s/plot) | Group of ten (s) | Per member (s) |
+|---|---:|---:|---:|
+| RTX 5090 | 0.896 and 0.981 | 34.41 | 3.44 |
+| RTX 3070 Ti | 3.222 and 3.259 | 45.79 | 4.58 |
+| Both GPUs | 0.749 | — | — |
+| Both GPUs and the CPU | 0.961 | 37.88 | 3.79 |
+
+These runs used the 0.19.0 native CUDA release on Linux with an
+EPYC 7542 (32 cores, 64 threads), 220 GiB of RAM and output to a RAM
+drive. Single plots are `bench -n 10` averages after one warmup, at
+k28 and strength 2. Group times run from process start through
+publication of one ten-member file with `plot --group-members 10`,
+averaged over three jobs on the RTX 5090 and two on the others. Every
+setting was left on automatic. With the CPU added, the RTX 5090
+averaged 1.38 s/plot in `bench`, slower than on its own.
+
+### Hashing members after the transfer
+
+The recovery digest is one SHA-256 over every member in order. With a
+packed transfer it ran in the callback that holds the GPU's output
+slot. On this host the digest takes about 1.6 s per member, and the
+next member could not leave the GPU until it finished.
+
+| RTX 5090, group of ten | Before | After |
+|---|---:|---:|
+| Process start to exit | 34.99 s | 28.52 s |
+| Last member transferred at | 24.65 s | 10.12 s |
+| GPU wait for the output slot | 1.49 s/member | none |
+| Digest complete at | 24.65 s | 18.04 s |
+
+Each time averages jobs built from the same commit with and without
+the change, run in alternating order with `batch --devices gpu0
+--phase-timing on` on the same synthetic input: four jobs before
+(34.67 to 35.26 s) and three after (28.47 to 28.56 s). All outputs
+were 9,899,041,114 bytes with SHA-256 `842f1abc…a755b4`, the digest
+of the CPU raw-member run in the pull request that preceded this one.
+The phase rows come from one job of each build.
+
+The digest is now the longest stage after generation. It finishes
+about 8 s after the last member on this host, so a faster digest or
+a faster core shortens the job further. The RTX 3070 Ti generates a
+member in 3.4 s and never waited for the digest. It uses a raw
+transfer, which hashes its input as it arrives, and its time did not
+change (45.66 and 46.12 s before, 45.67 and 45.84 s after).
+
+On a RAM drive, reserving the 10 GiB output took another 4.1 s in
+`fallocate` before the first write. Disk filesystems reserve blocks
+without touching them, so expect this only with RAM output.
+
 ## December 26 Tiny with limited RAM and VRAM
 
 When both limits are tight, [Tiny replay](../development/gpu-memory.md#tiny-replay)

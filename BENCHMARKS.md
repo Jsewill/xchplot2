@@ -22,6 +22,17 @@ and about 1 GiB of host RAM, a change to Tiny reduced time per plot by
 
 ## Single-GPU plotting
 
+### December 30, 2026
+
+On an EPYC 7542, an **RTX 5090** averaged **0.90 to 0.98 s/plot** and
+an RTX 3070 Ti 3.22 to 3.26 s/plot with the 0.19.0 native CUDA
+release. Each figure is a ten-plot run after one warmup. A group of
+ten took 34.41 s on the RTX 5090. Hashing members after their
+transfer cut a matching development build from 34.99 to **28.52 s**.
+[See the group timings and where the time went](guides/measurements/gpus.md#december-30-rtx-5090-on-an-epyc-7542).
+The CPU alone averaged 7.98 s/plot with four workers.
+[See the CPU runs](guides/measurements/processors.md#december-30-epyc-7542).
+
 ### December 22, 2026
 
 **Short on system RAM?** With most tables on the GPU, an RTX 4090
