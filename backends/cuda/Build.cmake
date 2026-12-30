@@ -284,7 +284,7 @@ include(cmake/GroupTargets.cmake)
 # --allow-multiple-definition).
 foreach(t IN ITEMS aes_parity aes_bs_parity aes_bs_bench aes_tezcan_bench
                    xs_parity xs_bench t1_parity t1_debug t2_parity t3_parity cuda_streaming_partition_parity)
-    if(t STREQUAL "aes_bs_parity" OR t STREQUAL "t1_debug")
+    if(t MATCHES "^(aes_bs_parity|aes_bs_bench|aes_tezcan_bench|t1_debug)$")
         set(source tools/parity/${t}.cu)
     else()
         set(source backends/cuda/tools/parity/${t}.cu)

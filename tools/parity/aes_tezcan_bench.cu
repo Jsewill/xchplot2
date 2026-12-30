@@ -49,7 +49,8 @@ __global__ void bench_tt_4table(AesState const* __restrict__ in,
     AesHashKeys keys;
     keys.round_key_1 = key_pairs[(tid / 32) * 2 + 0];
     keys.round_key_2 = key_pairs[(tid / 32) * 2 + 1];
-    out[tid] = pos2gpu::run_rounds_smem(in[tid], keys, rounds, sT);
+    // The 4 KiB baseline must disable replication even in a Tezcan build.
+    out[tid] = pos2gpu::run_rounds_smem<0>(in[tid], keys, rounds, sT);
 }
 
 // ----- Tezcan: single T0 + __byte_perm, BANK_SIZE replicas -----
@@ -103,12 +104,8 @@ bool verify_table_rotations()
     };
 
     struct { char const* name; uint32_t(*f)(uint32_t,int); int amt; } cands[] = {
-        {"ror8",  +[](uint32_t x,int n){ n&=31; return (x>>n)|(x<<(32-n)); },  8},
-        {"ror16", +[](uint32_t x,int n){ n&=31; return (x>>n)|(x<<(32-n)); }, 16},
-        {"ror24", +[](uint32_t x,int n){ n&=31; return (x>>n)|(x<<(32-n)); }, 24},
-        {"rol8",  +[](uint32_t x,int n){ n&=31; return (x<<n)|(x>>(32-n)); },  8},
-        {"rol16", +[](uint32_t x,int n){ n&=31; return (x<<n)|(x>>(32-n)); }, 16},
-        {"rol24", +[](uint32_t x,int n){ n&=31; return (x<<n)|(x>>(32-n)); }, 24},
+        {"ror8", ror, 8}, {"ror16", ror, 16}, {"ror24", ror, 24},
+        {"rol8", rol, 8}, {"rol16", rol, 16}, {"rol24", rol, 24},
     };
     char const* best1 = nullptr; char const* best2 = nullptr; char const* best3 = nullptr;
     for (auto& c : cands) {
@@ -118,7 +115,6 @@ bool verify_table_rotations()
     }
     std::printf("T1 = %s(T0)  T2 = %s(T0)  T3 = %s(T0)\n",
                 best1 ? best1 : "NONE", best2 ? best2 : "NONE", best3 ? best3 : "NONE");
-    (void)ror; (void)rol;
     return best1 && best2 && best3;
 }
 
