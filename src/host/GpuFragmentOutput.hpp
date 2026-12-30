@@ -150,7 +150,7 @@ struct GpuFragmentSink {
 };
 
 // Independent device destination for a pooled producer whose prior output is
-// still being drained. acquire runs once immediately before final T3 sort; it
+// still being drained. acquire runs once before the first destination write. It
 // must finish the destination's previous consumer before returning. The caller
 // owns this non-aliasing device allocation and its VRAM admission. The pipeline
 // finishes every write before returning counts, with no host fragments. A later
@@ -161,8 +161,11 @@ struct GpuDeviceFragmentOutput {
 #ifdef XCHPLOT2_NATIVE_CUDA
     // Optional pinned word reserved for the generating thread alone.
     uint64_t* pinned_count = nullptr;
+    // With compact output the final sort stays in the pool. Write the
+    // prelude and payload straight into the independent destination.
+    void (*pack)(int k, std::span<uint64_t const> sorted, std::span<uint64_t> storage, void* stream) = nullptr;
 #endif
-    // A completed transfer can start hashing at T2. Native CUDA can also
+    // A completed transfer can start hashing early. Native CUDA can also
     // borrow the idle slot for sorting. T3 still calls acquire in either case.
     bool (*try_release)(void* context) = nullptr;
 
@@ -171,14 +174,15 @@ struct GpuDeviceFragmentOutput {
         if (!acquire)
             throw std::invalid_argument("GPU device output requires a destination callback");
     }
-    std::span<uint64_t> destination(uint64_t count) const
+    std::span<uint64_t> storage(uint64_t count) const
     {
         validate();
         auto const result = acquire(context, count);
         if (!result.data() || result.size() < count)
             throw std::runtime_error("GPU device output destination is smaller than the fragment count");
-        return result.first(count);
+        return result;
     }
+    std::span<uint64_t> destination(uint64_t count) const { return storage(count).first(count); }
 };
 
 } // namespace pos2gpu

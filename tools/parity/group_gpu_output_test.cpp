@@ -402,6 +402,8 @@ void member_output(std::span<uint64_t const> source)
             "completed output did not start its consumer at T2");
     require(output.destination(source.size()).data() == device_slot.data() && notifications == 1,
             "T3 repeated an earlier handoff");
+    require(output.storage(0).size() == device_slot.size() && output.destination(0).empty(),
+            "empty output lost its compact prelude space or exposed unused raw slots");
     notify = [&] { ++notifications; };
     require(output.try_release(output.context) && notifications == 1, "unused slot released its CPU grant early");
     rejects([&] { output.destination(device_slot.size() + 1); });
@@ -794,6 +796,13 @@ void compact_transfer_layout()
     auto layout = PackedTransferLayout(22, group_grow::detail::packed_values_per_group + 1);
     require(layout.validation_groups == 2 && layout.payload_words == (2049u * 28 + 63) / 64,
             "compact output omitted a partial CUDA block or payload word");
+    for (auto k : pos2gpu::plot_format::sizes)
+    {
+        auto const capacity = pos2gpu::match_phase_capacity(k);
+        PackedTransferLayout const full(k, capacity);
+        require(full.metadata_words + full.payload_words <= capacity,
+                "compact transfer needs more space than the dedicated output slot");
+    }
     rejects([] { (void)PackedTransferLayout(28, uint64_t(UINT32_MAX) + 1); });
     require(!group_grow::valid_gpu_tier("pinned") && group_grow::valid_gpu_tier("tiny"),
             "native tier selection exposed an unsupported algorithm");

@@ -1071,6 +1071,9 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         t1_count = read_match_count(d_count, stream, pinned_count);
         if (t1_count > cap) throw std::runtime_error("T1 overflow");
         validate_t1_count(t1_count, cfg.k);
+        // A compact transfer often completes during T1. Let the controller
+        // start hashing it now, without waiting for a busy slot.
+        if (output && output->pack && output->try_release) output->try_release(output->context);
 
 
         // Xs is dead. Its first column can hold alternate keys, the
@@ -1212,7 +1215,9 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     // The final radix pass can leave sorted fragments in either buffer.
     uint64_t* d_frags_in = reinterpret_cast<uint64_t*>(d_t3);
     if (output) {
-        d_frags_out = output->destination(t3_count).data();
+        // For compact output both sort buffers must be disjoint from the
+        // destination. Pair B is free now that T3 has consumed its inputs.
+        if (!output->pack) d_frags_out = output->destination(t3_count).data();
     } else if (dedicated) {
         d_frags_out = dedicated;
         if (!packed)
@@ -1238,7 +1243,12 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     result.t3_count = t3_count;
 
     if (output) {
-        if (t3_count && d_frags_sorted != d_frags_out) {
+        if (output->pack) {
+            auto const destination = output->storage(t3_count);
+            int const phase = begin_phase("Pack T3 fragments");
+            output->pack(cfg.k, {d_frags_sorted, t3_count}, destination, stream);
+            end_phase(phase);
+        } else if (t3_count && d_frags_sorted != d_frags_out) {
             int const p_copy = begin_phase("D2D copy T3 fragments");
             CHECK(cudaMemcpyAsync(d_frags_out, d_frags_sorted, t3_count * sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
             end_phase(p_copy);
