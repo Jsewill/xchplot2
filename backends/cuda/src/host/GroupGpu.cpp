@@ -888,6 +888,9 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
     output.pinned_count = impl_->transfer_data() + impl_->payload_window().size();
     struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
+    if (!before_wait)
+        output.try_release = [](void* opaque)
+        { return static_cast<Context*>(opaque)->impl.handoff.try_finish(); };
     output.acquire = [](void* opaque, uint64_t count)
     {
         auto& context = *static_cast<Context*>(opaque);

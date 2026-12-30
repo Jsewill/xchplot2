@@ -993,9 +993,8 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         std::fprintf(stderr, "  %-30s %8.2f ms\n", "TOTAL device time:", total_ms);
     };
 
-    // When the output slot is independent, it doubles as the alternate
-    // packed-key buffer. Wait for the previous transfer before reusing it.
-    auto* const dedicated = !output && pool.overlap_d2h
+    // A dedicated output can double as the alternate packed-key buffer.
+    auto* const dedicated = pool.overlap_d2h
         ? static_cast<uint64_t*>(pool.d_frags_dedicated) : nullptr;
     auto* d_t3 = reinterpret_cast<T3PairingGpu*>(pair_a);
     uint64_t t1_count, t2_count, t3_count;
@@ -1130,7 +1129,10 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         if (cfg.k == 28 && dedicated)
             CHECK(radix_sort_pairs(nullptr, t2_bytes, t2_keys, t2_values,
                                                   t2_count, 32, 32 + cfg.k, stream));
-        packed = t2_bytes && t2_bytes <= cap * sizeof(uint32_t);
+        // A grouped producer may still be draining the previous output.
+        // Use the index sort in that case and keep generating until T3.
+        packed = t2_bytes && t2_bytes <= cap * sizeof(uint32_t) &&
+                 (!output || (output->try_release && output->try_release(output->context)));
         if (packed) {
             pack_match_keys<<<blocks(t2_count), kThreads, 0, stream>>>(
                 d_t2_mi, d_t2_xbits, t2_keys.Current(), t2_count);

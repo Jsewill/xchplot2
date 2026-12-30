@@ -281,6 +281,7 @@ void sorted_device_output()
 void member_output(std::span<uint64_t const> source)
 {
     group_grow::detail::OutputHandoff handoff;
+    require(handoff.try_finish(), "unused output slot unavailable");
     std::vector<uint64_t> device_slot(source.begin(), source.end());
     std::array<uint64_t, 6> window{};
     DeferredTransfers transfers{device_slot};
@@ -342,6 +343,7 @@ void member_output(std::span<uint64_t const> source)
     rejects([&] { handoff.check_generation(); });
     handoff.borrowed().store(false, std::memory_order_release);
     handoff.check_generation();
+    require(!handoff.try_finish(), "busy output slot was released for sorting");
     rejects([&] { handoff.launch([] { return uint64_t{}; }); });
     require(pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout,
             "blocked output completed before the next member generated");
@@ -393,8 +395,14 @@ void member_output(std::span<uint64_t const> source)
                 [](auto const& copy) { return copy.ready && copy.released; }),
             "member consumer error escaped before its transfers drained");
     auto recovered = handoff.launch([&] { return uint64_t(source.size()); });
-    handoff.finish();
+    recovered.wait();
+    require(handoff.try_finish() && !handoff.pending(), "completed output slot still busy");
     require(recovered.get() == source.size(), "failed member prevented drained slot reuse");
+
+    auto failed_transfer = handoff.launch([]() -> uint64_t { throw std::runtime_error("failed transfer"); });
+    failed_transfer.wait();
+    rejects([&] { (void)handoff.try_finish(); });
+    require(handoff.try_finish(), "reported transfer error prevented slot reuse");
 
     pos2gpu::GpuDeviceFragmentOutput no_acquire{};
     rejects([&] { no_acquire.destination(source.size()); });

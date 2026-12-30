@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -51,6 +52,13 @@ public:
     }
     std::atomic<bool>& borrowed() noexcept { return borrowed_; }
     bool pending() const { check_thread(); return pending_.valid(); }
+    bool try_finish()
+    {
+        if (!pending()) return true;
+        if (pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        finish();
+        return true;
+    }
     void finish()
     {
         check_thread();
