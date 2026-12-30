@@ -19,13 +19,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
+#include <exception>
 #include <mutex>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 namespace pos2gpu {
@@ -61,34 +59,31 @@ struct SpillEngine {
     enum class Op { Write, Read };
     // Disjoint slices of the same window and file share a completion ticket.
     struct Part { Op op; int slot; pos2gpu::TempFile* file;
-                  uint64_t file_off; size_t win_off; size_t bytes;
-                  uint64_t ticket; };
+                  uint64_t file_off; size_t win_off; size_t bytes; };
 
     std::vector<std::thread> io_threads;
     std::mutex              mtx;
     std::condition_variable cv_work;                 // workers wait for parts
     std::condition_variable cv_done;                 // producers wait for completion
-    std::deque<Part>        parts;
+    // One operation owns each staging window until all its parts finish.
+    // Reserve the whole FIFO up front: running out of memory between parts
+    // must never strand a ticket or leave a worker holding a closed file.
+    static constexpr size_t kQueueSize = kNumWindows * ((kStageBytes + kPartBytes - 1) / kPartBytes);
+    Part                    parts[kQueueSize];
+    size_t                  head = 0, queued = 0;
     bool                    stopping = false;
     // Wall time with at least one scratch operation running, counting overlap once.
     unsigned                active_io = 0;
     std::chrono::steady_clock::time_point busy_since{};
     double                  busy_seconds = 0;
-    // Parts of each still-incomplete job that have not finished yet. A job's
-    // ticket completes when its entry reaches zero.
-    std::unordered_map<uint64_t, unsigned> parts_left;
-    uint64_t                next_ticket = 0;         // last enqueued
-    // A later ticket can finish first. Only tickets up to the watermark
-    // and the individual completions above it are safe to consume.
-    uint64_t                done_upto = 0;
-    std::set<uint64_t>      done_above;
-    uint64_t                slot_ticket[kNumWindows] = {};  // last job ENQUEUED against each window
-    // A window can be refilled after its read completed. A reader must
-    // check the ticket whose bytes it needs, even for a fully written range.
-    uint64_t                win_last_done[kNumWindows]   = {};
+    unsigned                parts_left[kNumWindows] = {};
+    uint64_t                next_ticket = 0;
+    // Assignment invalidates the previous contents immediately. A new read
+    // may already be overwriting the window before its last part finishes.
+    uint64_t                slot_ticket[kNumWindows] = {};
     uint64_t                pending_ticket[kNumWindows]  = {};
     int                     write_slot = 0;          // ping-pong cursor for writes (SHARED across tables)
-    std::string             io_error;                // first worker error, re-raised on wait/drain
+    std::exception_ptr      io_error;                // first worker error, re-raised on wait/drain
     bool                    overlap = true;          // the fixture can exercise synchronous I/O
     // Tests can serialize and round-trip writes or stretch I/O to expose races.
     bool                    verify  = false;
@@ -104,6 +99,7 @@ struct SpillEngine {
     SpillEngine(SpillHostOps& ops_, bool quiet_)
         : ops(&ops_), quiet(quiet_), num_io_threads(pos2gpu::plot_runtime_options().spill_io_threads)
     {
+        if (num_io_threads < 1) throw std::invalid_argument("SpillEngine needs at least one I/O thread");
         io_threads.reserve(num_io_threads);
         try {
             for (auto& window : win)
@@ -155,13 +151,17 @@ public:
     // ---- completion bookkeeping (call with `mtx` held) ----
 
     bool is_done_locked(uint64_t ticket) const {
-        return ticket <= done_upto || done_above.count(ticket) != 0;
+        for (int i = 0; i < kNumWindows; ++i)
+            if (slot_ticket[i] == ticket && parts_left[i]) return false;
+        return ticket <= next_ticket;
     }
 
-    // Advance over the contiguous run that starts just above the watermark.
-    void mark_done_locked(uint64_t ticket) {
-        done_above.insert(ticket);
-        while (done_above.erase(done_upto + 1) != 0) ++done_upto;
+    // A later ticket can finish first. The earliest outstanding ticket
+    // determines whether every job through the requested barrier landed.
+    bool drained_locked(uint64_t target) const {
+        for (int i = 0; i < kNumWindows; ++i)
+            if (slot_ticket[i] <= target && parts_left[i]) return false;
+        return true;
     }
 
     // ---- background workers ----
@@ -170,10 +170,11 @@ public:
             Part p;
             {
                 std::unique_lock<std::mutex> lk(mtx);
-                cv_work.wait(lk, [this] { return stopping || !parts.empty(); });
-                if (parts.empty()) return;          // stopping and drained
-                p = parts.front();
-                parts.pop_front();
+                cv_work.wait(lk, [this] { return stopping || queued; });
+                if (!queued) return;
+                p = parts[head];
+                head = (head + 1) % kQueueSize;
+                --queued;
                 if (!active_io++) busy_since = std::chrono::steady_clock::now();
             }
             if (io_delay_us)   // debug race amplification; see io_delay_us
@@ -186,27 +187,16 @@ public:
                     p.file->pread_at (p.file_off, win[p.slot] + p.win_off, p.bytes);
                     bytes_read.fetch_add(p.bytes, std::memory_order_relaxed);
                 }
-            } catch (std::exception const& e) {
+            } catch (...) {
                 std::lock_guard<std::mutex> lk(mtx);
-                if (io_error.empty()) io_error = e.what();
+                if (!io_error) io_error = std::current_exception();
             }
             {
-                // The counter must be decremented on the failure path too, or
-                // one bad part leaves its ticket forever incomplete and every
-                // waiter on it deadlocks instead of seeing io_error.
                 std::lock_guard<std::mutex> lk(mtx);
                 if (!--active_io)
                     busy_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - busy_since).count();
-                auto it = parts_left.find(p.ticket);
-                if (it != parts_left.end() && --it->second == 0) {
-                    parts_left.erase(it);
-                    mark_done_locked(p.ticket);
-                    // Whose bytes win[slot] holds now. Set only when the LAST
-                    // part lands, so a half-filled window is never advertised
-                    // as ready.
-                    win_last_done[p.slot] = p.ticket;
-                }
-                cv_done.notify_all();
+                // Even a failed part must release the window.
+                if (!--parts_left[p.slot]) cv_done.notify_all();
             }
         }
     }
@@ -215,40 +205,40 @@ public:
     // All parts must land before the ticket completes, including on error.
     uint64_t enqueue(Op op, int slot, pos2gpu::TempFile* file,
                      uint64_t off_bytes, size_t bytes) {
-        std::lock_guard<std::mutex> lk(mtx);
-        uint64_t const t = ++next_ticket;
-        // At least one part even for a zero-byte job, so the ticket always has
-        // something to complete it.
-        size_t const per   = std::max<size_t>(kPartBytes,
-                                              (bytes + num_io_threads - 1) /
-                                              std::max(1, num_io_threads));
-        unsigned     count = 0;
-        for (size_t off = 0; off < bytes; off += per) {
-            size_t const n = std::min(per, bytes - off);
-            parts.push_back({op, slot, file, off_bytes + off, off, n, t});
-            ++count;
-        }
-        if (count == 0) {                       // bytes == 0
-            parts.push_back({op, slot, file, off_bytes, 0, 0, t});
-            count = 1;
-        }
-        parts_left[t] = count;
-        slot_ticket[slot] = t;
-        if (count == 1) cv_work.notify_one();
-        else            cv_work.notify_all();
-        return t;
+        if (slot < 0 || slot >= kNumWindows || bytes > kStageBytes || off_bytes > INT64_MAX - bytes)
+            throw std::out_of_range("SpillEngine operation exceeds its staging window or file offset");
+        std::unique_lock<std::mutex> lk(mtx);
+        cv_done.wait(lk, [&] { return !parts_left[slot]; });
+        rethrow_locked();
+        size_t const per = std::max<size_t>(kPartBytes, (bytes + num_io_threads - 1) / num_io_threads);
+        // Keep a zero-byte job observable as one completed operation.
+        size_t off = 0;
+        do {
+            parts[(head + queued) % kQueueSize] =
+                {op, slot, file, off_bytes + off, off, std::min(per, bytes - off)};
+            ++queued;
+            ++parts_left[slot];
+            off += per;
+        } while (off < bytes);
+        slot_ticket[slot] = ++next_ticket;
+        if (parts_left[slot] == 1) cv_work.notify_one();
+        else cv_work.notify_all();
+        return next_ticket;
     }
 
     void rethrow_locked() {
-        if (!io_error.empty()) throw std::runtime_error("SpillEngine I/O error: " + io_error);
+        if (!io_error) return;
+        try { std::rethrow_exception(io_error); }
+        catch (std::exception const& error) {
+            throw std::runtime_error(std::string("SpillEngine I/O error: ") + error.what());
+        }
     }
 
     // Block until window `slot`'s most recent op has completed.
     void wait_slot(int slot) {
         auto const t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(mtx);
-        uint64_t const target = slot_ticket[slot];
-        cv_done.wait(lk, [this, target] { return is_done_locked(target); });
+        cv_done.wait(lk, [&] { return !parts_left[slot]; });
         blocked_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0).count();
         rethrow_locked();
@@ -257,33 +247,32 @@ public:
     // Block until the SPECIFIC job `ticket` has completed, and verify that
     // window `slot` still holds ITS bytes rather than a later job's. Use
     // this, not wait_slot, whenever the point of the wait is to consume
-    // what a particular read produced. See win_last_done above.
+    // what a particular read produced.
     void wait_ticket(int slot, uint64_t ticket, char const* what) {
         auto const t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(mtx);
+        if (!ticket || ticket > next_ticket)
+            throw std::logic_error("SpillEngine read has no matching request");
         cv_done.wait(lk, [this, ticket] { return is_done_locked(ticket); });
         blocked_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0).count();
         rethrow_locked();
-        if (win_last_done[slot] == ticket) return;
+        if (slot_ticket[slot] == ticket) return;
         throw std::runtime_error(
             std::string("SpillEngine::") + what + ": staging window " +
             std::to_string(slot) + " was refilled before its contents were "
             "consumed — waited for job " + std::to_string(ticket) +
-            " but the window now holds job " + std::to_string(win_last_done[slot]) +
+            " but the window now holds job " + std::to_string(slot_ticket[slot]) +
             ". Reading it would substitute one chunk's bytes for another's and "
             "silently corrupt the plot; failing loudly instead.");
     }
 
-    // Block until every enqueued op has completed (write-back barrier).
-    // `done_upto >= target` and not is_done_locked(target): this has to mean
-    // EVERY ticket up to the barrier, not just the newest one, and with a pool
-    // the newest can land first.
+    // Block until every operation enqueued through this point has completed.
     void drain() {
         auto const t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(mtx);
         uint64_t const target = next_ticket;
-        cv_done.wait(lk, [this, target] { return done_upto >= target; });
+        cv_done.wait(lk, [this, target] { return drained_locked(target); });
         blocked_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0).count();
         rethrow_locked();
