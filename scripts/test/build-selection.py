@@ -285,7 +285,7 @@ with tempfile.TemporaryDirectory() as tmp:
         probes.mkdir()
         for name, script in {
                 "docker": 'printf "%s\\n" "$@"',
-                "rocminfo": 'cat "$(dirname "$0")/gpu-list"',
+                "rocminfo": 'echo probe >>"$(dirname "$0")/rocm-calls"\ncat "$(dirname "$0")/gpu-list"',
                 "nvidia-smi": 'exit 1',
                 "lspci": 'echo "VGA compatible controller: Intel Corporation [8086:1234]"',
         }.items():
@@ -582,6 +582,17 @@ with tempfile.TemporaryDirectory() as tmp:
             check_container_hint(False, level_zero=True)
             check_container_hint(False, "86", level_zero=True)
             check_container_hint(False, "61")
+            # Presence and targets must come from one ROCm inventory.
+            probes_log = probes / "rocm-calls"
+            probes_log.write_text("")
+            inventory.write_text("  Name: gfx1031\n")
+            (probes / "cuda-caps").write_text("")
+            configure_args.unlink(missing_ok=True)
+            attempt = subprocess.run([build_script], env=cargo_env, text=True, capture_output=True)
+            assert attempt.returncode != 0 and configure_args.is_file(), attempt.stderr
+            assert "-DACPP_TARGETS=hip:gfx1031" in configure_args.read_text().splitlines()
+            assert probes_log.read_text().splitlines() == ["probe"]
+            inventory.write_text("")
             for major, expected in ((12, "61;86"), (13, "86")):
                 nvcc.write_text(f'#!/bin/sh\necho "Cuda compilation tools, release {major}.0"\n')
                 for rows in (caps, reversed(caps)):
