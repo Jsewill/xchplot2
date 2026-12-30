@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <system_error>
@@ -482,10 +483,11 @@ public:
     {
         for (unsigned i = bin * split_; i < (bin + 1) * split_; ++i)
             rows_.visit(i, [&](auto block) {
-                std::array<Row, Layout::max_block> rows;
-                unsigned count = 0;
-                for (auto const& data : block) rows[count++] = data.unpack(data.match_value(i << shift_));
-                f(std::span<const Row>(rows.data(), count));
+                // The presence scan and prefetch need only the match value.
+                // Decode on access instead of materializing a second block.
+                f(std::views::transform(block, [high = i << shift_](Stored const& data) {
+                    return data.unpack(data.match_value(high));
+                }));
             });
     }
 };
@@ -826,28 +828,28 @@ public:
     // Probe independent targets together. Walk one link per query per
     // pass, retaining only queries with more matches in this tile.
     template<class F>
-    void probe(std::span<const Row> rows, bool direct, F&& emit) const
+    void probe(auto rows, bool direct, F&& emit) const
     {
         struct Match { unsigned left; uint32_t right; };
         constexpr unsigned width = 128;
         Match pending[width];
         const auto mask = head_count_ - 1;
-        while (!rows.empty()) {
-            const auto count = std::min<size_t>(width, rows.size());
+        for (size_t offset = 0; offset < rows.size(); offset += width) {
+            const auto count = std::min<size_t>(width, rows.size() - offset);
             unsigned live = 0;
             if (direct) {
                 for (unsigned i = 0; i < count; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-                    if (i + 8 < count) __builtin_prefetch(&nodes_[rows[i + 8].info & mask]);
+                    if (i + 8 < count) __builtin_prefetch(&nodes_[rows[offset + i + 8].info & mask]);
 #endif
-                    const auto& row = nodes_[rows[i].info & mask];
+                    const auto& row = nodes_[rows[offset + i].info & mask];
                     pending[live] = {i, row.info};
                     live += row.info != 0;
-                    emit(rows[i], row);
+                    emit(rows[offset + i], row);
                 }
             } else {
                 for (unsigned i = 0; i < count; ++i) {
-                    const auto id = heads_[rows[i].info & mask];
+                    const auto id = heads_[rows[offset + i].info & mask];
                     pending[live] = {i, id};
                     live += id != 0;
                 }
@@ -859,11 +861,10 @@ public:
                     const auto& row = nodes_[entry.right - 1];
                     pending[next] = {entry.left, row.info};
                     next += row.info != 0;
-                    emit(rows[entry.left], row);
+                    emit(rows[offset + entry.left], row);
                 }
                 live = next;
             }
-            rows = rows.subspan(count);
         }
     }
 
