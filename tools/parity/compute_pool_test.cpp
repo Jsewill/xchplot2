@@ -150,18 +150,34 @@ void codecs()
     rejects([] { (void)parse_endpoint("host:000000000000000000000000000000000000000000000000000000000000000000000000001"); });
 }
 // Raw authenticated connection injects frames the public Channel forbids.
-void raw_frame(Endpoint endpoint, TlsOptions const& options, std::span<uint8_t const> bytes,
-               bool send = true, bool orderly = false, bool reset = false)
+enum class FrameEnd { malformed, incomplete, idle, orderly, reset };
+void raw_frame(Listener& listener, TlsOptions const& options, std::span<uint8_t const> bytes,
+               FrameEnd end = FrameEnd::malformed)
 {
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context(SSL_CTX_new(TLS_client_method()), SSL_CTX_free);
     require(context && SSL_CTX_load_verify_locations(context.get(), options.ca_file.c_str(), nullptr) == 1 &&
         SSL_CTX_use_certificate_file(context.get(), options.cert_file.c_str(), SSL_FILETYPE_PEM) == 1 &&
         SSL_CTX_use_PrivateKey_file(context.get(), options.key_file.c_str(), SSL_FILETYPE_PEM) == 1, "raw TLS setup failed");
     SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+    std::future<void> peer;
+    auto const endpoint = listener.endpoint();
     TestSocket socket = ::socket(AF_INET, SOCK_STREAM, 0); require(socket != invalid_test_socket, "raw socket failed");
+    struct Close
+    {
+        TestSocket& fd;
+        ~Close() { if (fd != invalid_test_socket) close_test_socket(fd); }
+    } close{socket};
     sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(endpoint.port);
     require(::inet_pton(AF_INET, endpoint.host.c_str(), &address.sin_addr) == 1 &&
         ::connect(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "raw connect failed");
+    // Queue the loopback connection before starting the accept timeout.
+    // Otherwise slow fixture setup can leave SSL_connect with no peer.
+    peer = std::async(std::launch::async, [&listener, end]
+    {
+        auto incoming = listener.accept(1000); require(bool(incoming), "raw connection missing");
+        if (end == FrameEnd::malformed) permanent_rejects([&] { (void)incoming.receive(); });
+        else transient_rejects([&] { (void)incoming.receive(); });
+    });
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl(SSL_new(context.get()), SSL_free);
     require(ssl && SSL_set_fd(ssl.get(), int(socket)) == 1 && SSL_connect(ssl.get()) == 1, "raw handshake failed");
     Writer offer(5); offer.u32(0x47504d34); offer.u8(0);
@@ -174,12 +190,13 @@ void raw_frame(Endpoint endpoint, TlsOptions const& options, std::span<uint8_t c
     }
     Reader capability(accepted);
     require(capability.u32() == 0x47504d34 && capability.u8() <= 1, "raw membership reply changed"); capability.finish();
-    if (send && !bytes.empty()) require(SSL_write(ssl.get(), bytes.data(), int(bytes.size())) == int(bytes.size()), "raw send failed");
-    if (!send) std::this_thread::sleep_for(std::chrono::milliseconds(600));
-    if (orderly) (void)SSL_shutdown(ssl.get());
-    if (reset)
+    if (!bytes.empty()) require(SSL_write(ssl.get(), bytes.data(), int(bytes.size())) == int(bytes.size()), "raw send failed");
+    if (end == FrameEnd::idle) std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    if (end == FrameEnd::orderly) (void)SSL_shutdown(ssl.get());
+    if (end == FrameEnd::reset)
     { linger value{1, 0}; require(::setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<char const*>(&value), sizeof(value)) == 0, "raw reset setup failed"); }
-    ssl.reset(); close_test_socket(socket);
+    ssl.reset(); close_test_socket(socket); socket = invalid_test_socket;
+    peer.get();
 }
 void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions const& rogue_tls, std::string const& identity)
 {
@@ -232,27 +249,14 @@ void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions c
     });
     rejects([&] { (void)Channel::connect(listener.endpoint(), rogue_tls); });
     untrusted_client.get();
-    auto corrupt = [&](std::vector<uint8_t> data, bool send = true, bool transient = false)
-    {
-        auto peer = std::async(std::launch::async, [&]
-        {
-            auto incoming = listener.accept(1000); require(bool(incoming), "malformed connection missing");
-            if (transient) transient_rejects([&] { (void)incoming.receive(); });
-            else permanent_rejects([&] { (void)incoming.receive(); });
-        });
-        raw_frame(listener.endpoint(), client_tls, data, send); peer.get();
-    };
+    auto corrupt = [&](std::span<uint8_t const> data) { raw_frame(listener, client_tls, data); };
     Writer over(12); over.u32(0x47504331); over.u16(1); over.u16(uint16_t(Message::Data)); over.u32(65537); corrupt(over.data());
     Writer unknown(12); unknown.u32(0x47504331); unknown.u16(1); unknown.u16(65535); unknown.u32(0); corrupt(unknown.data());
     Writer wrong(12); wrong.u32(0x47504331); wrong.u16(2); wrong.u16(uint16_t(Message::Data)); wrong.u32(0); corrupt(wrong.data());
-    Writer short_payload(12); short_payload.u32(0x47504331); short_payload.u16(1); short_payload.u16(uint16_t(Message::Data)); short_payload.u32(1); corrupt(short_payload.data(), true, true);
-    corrupt({}, false, true);
-    for (bool orderly : {false, true})
-    {
-        auto peer = std::async(std::launch::async, [&]
-        { auto incoming = listener.accept(1000); require(bool(incoming), "EOF connection missing"); transient_rejects([&] { (void)incoming.receive(); }); });
-        raw_frame(listener.endpoint(), client_tls, {}, true, orderly, !orderly); peer.get();
-    }
+    Writer short_payload(12); short_payload.u32(0x47504331); short_payload.u16(1); short_payload.u16(uint16_t(Message::Data)); short_payload.u32(1);
+    raw_frame(listener, client_tls, short_payload.data(), FrameEnd::incomplete);
+    for (auto end : {FrameEnd::idle, FrameEnd::reset, FrameEnd::orderly})
+        raw_frame(listener, client_tls, {}, end);
     Endpoint absent;
     { Listener reserved({"127.0.0.1", 0}, server_tls); absent = reserved.endpoint(); }
     transient_rejects([&] { (void)Channel::connect(absent, client_tls); });
