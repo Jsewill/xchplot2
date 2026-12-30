@@ -757,6 +757,7 @@ int main()
     {
         using namespace pos2gpu::cpu;
         using Ms = std::chrono::milliseconds;
+        using pos2gpu::large_pages_available;
         std::istringstream fragmented("Node 0, zone DMA32 0 0 5000\nNode 0, zone Normal 7000 5000 1\n");
         std::istringstream ready("Node 0, zone Normal 0 0 1\nNode 1, zone Movable 0 0 0 1\n");
         std::istringstream unavailable;

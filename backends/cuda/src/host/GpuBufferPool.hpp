@@ -141,6 +141,7 @@ struct GpuBufferPool : GpuPoolSizing {
     // and the additional buffer fits. Otherwise T3 reuses d_pair_b.
     void*     d_frags_dedicated = nullptr;
     bool      overlap_d2h       = false;
+    bool      registered_pinned[kNumPinnedBuffers] = {};
     // Opaque cudaEvent_t / cudaStream_t handles (void* so this header
     // stays CUDA-free for .cpp consumers). Owned by the pool; valid
     // only when overlap_d2h is true.
@@ -150,6 +151,7 @@ struct GpuBufferPool : GpuPoolSizing {
     void*     e_d2h_done        = nullptr; // cudaEvent_t
 
 private:
+    void free_pinned(int slot, uint64_t* owned);
     void release_allocations(bool partial = false) noexcept;
 };
 

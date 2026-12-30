@@ -21,6 +21,13 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#if defined(__linux__)
+#include "host/HostPages.hpp"
+#include <cerrno>
+#include <system_error>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace pos2gpu {
 
@@ -67,6 +74,40 @@ inline void pool_alloc(T*& out, size_t bytes, char const* what)
     if (status != cudaSuccess)
         throw CudaError(status, std::string("cudaMalloc(") + what + ", " + fmt_alloc_bytes(bytes) + ")");
 }
+
+#ifdef __linux__
+void unmap_slot(void* ptr, size_t bytes)
+{
+    if (::munmap(ptr, bytes) != 0)
+        throw std::system_error(errno, std::generic_category(), "unmap CUDA output slot");
+}
+
+// A private mapping is cheaper to pin and retire than cudaMallocHost on
+// Linux. Ask for huge pages only when the DMA slot can fit without compaction.
+uint64_t* try_registered_slot(size_t bytes)
+{
+    auto const page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || bytes % page) return nullptr;
+#ifdef MADV_HUGEPAGE
+    bool const large = large_pages_available(page, bytes);
+#endif
+    void* ptr = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) return nullptr;
+#ifdef MADV_HUGEPAGE
+    if (large) (void)::madvise(ptr, bytes, MADV_HUGEPAGE);
+#endif
+    auto const status = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+    if (status == cudaSuccess) return static_cast<uint64_t*>(ptr);
+    unmap_slot(ptr, bytes);
+    // Some devices and environments support pinned allocations but not
+    // registration. Preserve asynchronous execution and device errors.
+    if (status != cudaErrorMemoryAllocation && status != cudaErrorNotSupported &&
+        status != cudaErrorInvalidValue && status != cudaErrorOperatingSystem)
+        POOL_CHECK(status);
+    (void)cudaGetLastError();
+    return nullptr;
+}
+#endif
 
 inline void pool_alloc_host(void** out, size_t bytes, char const* what)
 {
@@ -290,6 +331,15 @@ uint64_t* GpuBufferPool::ensure_pinned(int slot)
 {
     if (slot < 0 || slot >= kNumPinnedBuffers) throw std::out_of_range("invalid pinned output slot");
     if (!h_pinned_t3[slot]) {
+#ifdef __linux__
+        if (k == 28) {
+            if (auto* ptr = try_registered_slot(pinned_bytes)) {
+                registered_pinned[slot] = true;
+                h_pinned_t3[slot] = ptr;
+                return ptr;
+            }
+        }
+#endif
         void* pinned = nullptr;
         pool_alloc_host(&pinned, pinned_bytes, "h_pinned_t3");
         h_pinned_t3[slot] = static_cast<uint64_t*>(pinned);
@@ -297,11 +347,25 @@ uint64_t* GpuBufferPool::ensure_pinned(int slot)
     return h_pinned_t3[slot];
 }
 
+void GpuBufferPool::free_pinned(int slot, uint64_t* owned)
+{
+#ifdef __linux__
+    if (std::exchange(registered_pinned[slot], false)) {
+        POOL_CHECK(cudaHostUnregister(owned));
+        unmap_slot(owned, pinned_bytes);
+        return;
+    }
+#else
+    (void)slot;
+#endif
+    POOL_CHECK(cudaFreeHost(owned));
+}
+
 void GpuBufferPool::release_pinned(int slot)
 {
     if (slot < 0 || slot >= kNumPinnedBuffers) throw std::out_of_range("invalid pinned output slot");
     if (auto* owned = std::exchange(h_pinned_t3[slot], nullptr))
-        checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { POOL_CHECK(cudaFreeHost(owned)); });
+        checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { free_pinned(slot, owned); });
 }
 
 GpuBufferPool::~GpuBufferPool() { release_allocations(); }
@@ -319,10 +383,10 @@ void GpuBufferPool::release_allocations(bool partial) noexcept
     free_device(d_sort_scratch, sort_scratch_bytes);
     free_device(d_counter, sizeof(uint64_t));
     free_device(d_frags_dedicated, frags_dedicated_bytes);
-    for (auto& allocation : h_pinned_t3) {
-        if (auto* owned = std::exchange(allocation, nullptr))
+    for (int slot = 0; slot < kNumPinnedBuffers; ++slot) {
+        if (auto* owned = std::exchange(h_pinned_t3[slot], nullptr))
             release_gpu_memory("CUDA pool pinned output", pinned_bytes, &GpuCleanupCharges::host,
-                [&] { POOL_CHECK(cudaFreeHost(owned)); }, partial);
+                [&] { free_pinned(slot, owned); }, partial);
     }
     auto report = [](cudaError_t error) {
         if (error != cudaSuccess) std::fprintf(stderr, "CUDA pool handle cleanup failed: %s (status %d)\n",
