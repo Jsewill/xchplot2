@@ -3,6 +3,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/GroupFormat.hpp"
 #include "host/GroupPacked.hpp"
+#include "host/HostPages.hpp"
 #include "pos2_keygen.h"
 
 #include <algorithm>
@@ -287,8 +288,16 @@ public:
         void* data = ::VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!data) throw std::bad_alloc();
 #else
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Avoid asking for compaction on a fragmented host. The mapping
+        // and its independently releasable prefix keep base-page alignment.
+        bool const large = bytes >= (2u << 20) && pos2gpu::large_pages_available(page_bytes(), bytes);
+#endif
         void* data = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (data == MAP_FAILED) throw std::bad_alloc();
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (large) (void)::madvise(data, bytes, MADV_HUGEPAGE);
+#endif
 #endif
         data_ = static_cast<uint64_t*>(data);
         bytes_.store(bytes);
