@@ -42,7 +42,7 @@ T1MatchParams make_t1_params(int k, int strength)
 
 namespace {
 
-template<bool SeparateLeft, class Offset>
+template<bool SeparateLeft, bool BySection, class Offset>
 __global__ __launch_bounds__(match_threads<Offset>, 4) void match_all_buckets(
     AesHashKeys keys,
     XsCandidateGpu const* __restrict__ sorted_xs,
@@ -91,10 +91,13 @@ __global__ __launch_bounds__(match_threads<Offset>, 4) void match_all_buckets(
     auto emit = [&](uint32_t left, uint32_t right) {
         auto const hash = pairing_smem<banks>(keys, left, right, sT, extra_rounds_bits);
         if (hash.r[3] & test_mask) return;
-        auto const idx = atomicAdd(out_count, 1ULL);
-        if (idx < out_capacity) {
+        auto const info = hash.r[0] & info_mask;
+        auto const section = BySection ? info >> (num_match_info_bits - num_section_bits) : 0u;
+        auto const row = atomicAdd(out_count + section, 1ULL);
+        if (row < out_capacity) {
+            auto const idx = section * out_capacity + row;
             out_meta[idx] = (uint64_t(left) << k) | right;
-            out_mi[idx] = hash.r[0] & info_mask;
+            out_mi[idx] = info;
         }
     };
 
@@ -139,18 +142,20 @@ cudaError_t launch_t1_match_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream, uint32_t const* d_left_xs, bool reuse_targets)
+    cudaStream_t stream, uint32_t const* d_left_xs, bool reuse_targets, T1Output output)
 {
     if (!plot_id_bytes || !d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count ||
         bucket_begin >= bucket_end || (d_left_xs && bucket_end - bucket_begin != 1)) return cudaErrorInvalidValue;
+    if (output == T1Output::by_section && (d_left_xs || params.num_section_bits != 2))
+        return cudaErrorInvalidValue;
     auto const keys = make_keys(plot_id_bytes);
     return launch_match_batches(params, d_sorted_xs, 0, d_temp_storage,
         bucket_begin, bucket_end, stream,
         [&](dim3 grid, unsigned threads, auto* offsets, auto* index, uint32_t first, uint32_t) {
             // Select the input format once per launch. Testing the buffer
             // inside the row loop also slows full-table matches.
-            auto launch = [&]<bool SeparateLeft>() {
-                match_all_buckets<SeparateLeft><<<grid, threads, 0, stream>>>(
+            auto launch = [&]<bool SeparateLeft, bool BySection = false>() {
+                match_all_buckets<SeparateLeft, BySection><<<grid, threads, 0, stream>>>(
                     keys, d_sorted_xs, d_left_xs, offsets, index, 1u << params.num_match_key_bits, first,
                     params.k, params.num_section_bits, params.num_match_target_bits, params.fine_bits,
                     params.strength - 2, (1u << params.num_match_target_bits) - 1,
@@ -158,6 +163,7 @@ cudaError_t launch_t1_match_range(
                     reinterpret_cast<unsigned long long*>(d_out_count), capacity);
             };
             if (d_left_xs) launch.template operator()<true>();
+            else if (output == T1Output::by_section) launch.template operator()<false, true>();
             else launch.template operator()<false>();
         }, reuse_targets);
 }

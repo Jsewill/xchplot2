@@ -260,21 +260,11 @@ struct Tile {
 };
 
 template<class Device>
-Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
-             uint32_t keys, uint64_t* offsets, uint32_t* counts,
-             uint32_t* cache = nullptr, uint64_t* backup = nullptr)
+uint64_t indexed_first(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
+                       uint32_t* cache, uint64_t* backup)
 {
     auto const section = cap / 4;
-    auto const tile = cap / 16;
     auto const stride = cap / 64;
-    auto const width = keys / 4;
-    // Successive (left, right) sections. The wraparound edge uses
-    // section zero for the final time in the fourth step.
-    constexpr uint32_t cycle[] = {0, 2, 1, 3, 0};
-
-    gpu.begin("Xs gen+sort");
-    gpu.xs(b, a, cap);
-    gpu.begin("T1 match");
     uint64_t t1 = 0;
     if (cache) {
         // Compact's key column is on the host. Append a section in
@@ -306,13 +296,38 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
         if (cache) gpu.copy(a, backup, cap * sizeof(uint32_t));
     }
     gpu.apply(t1, GatherFirst{b, a, k});
+    return t1;
+}
+
+template<class Device>
+Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
+             uint32_t keys, uint64_t* offsets, uint32_t* counts,
+             uint32_t* cache = nullptr, uint64_t* backup = nullptr)
+{
+    auto const section = cap / 4;
+    auto const tile = cap / 16;
+    auto const stride = cap / 64;
+    auto const width = keys / 4;
+    // Successive (left, right) sections. The wraparound edge uses
+    // section zero for the final time in the fourth step.
+    constexpr uint32_t cycle[] = {0, 2, 1, 3, 0};
+
+    gpu.begin("Xs gen+sort");
+    gpu.xs(b, a, cap);
+    gpu.begin("T1 match");
+    uint64_t t1 = 0;
+    if constexpr (requires { gpu.first_by_section(b, a, k, cap, counts); }) {
+        if (!cache) t1 = gpu.first_by_section(b, a, k, cap, counts);
+    }
+    bool const sectioned = t1 != 0;
+    if (!sectioned) t1 = indexed_first(gpu, a, b, k, cap, cache, backup);
     gpu.prepare(k, t1);
     std::vector<uint64_t> coarse(4 * keys + 1);
     gpu.read(coarse.data(), offsets, coarse.size() * sizeof(uint64_t));
     for (uint32_t s = 0; s < 4; ++s) {
         auto const n = coarse[(s + 1) * keys] - coarse[s * keys];
         if (n > section) throw Overflow("T1 section exceeded its k28 allocation");
-        gpu.copy(a + s * section, b + coarse[s * keys], n * sizeof(uint64_t));
+        if (!sectioned) gpu.copy(a + s * section, b + coarse[s * keys], n * sizeof(uint64_t));
     }
     if (coarse[3 * keys] < 5 * cap / 8) throw Overflow("T1 keys overlap the next table");
 
