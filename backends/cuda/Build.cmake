@@ -51,6 +51,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Prints a per-region cycle breakdown to stderr on every launch_t3_match
 # call. Off by default — enable with -DXCHPLOT2_INSTRUMENT_MATCH=ON.
 option(XCHPLOT2_INSTRUMENT_MATCH "Instrument T3 match_all_buckets with clock64 breakdown" OFF)
+option(XCHPLOT2_CUDA_COMPACT_INDEX "Use compact exact offsets for K28 strength-2 CUDA plots" OFF)
 
 # Shared-memory AES round variant for the hot kernels (Xs/T1/T2/T3).
 #   auto     — tezcan16 on sm_86 and for Xs and exact matching on sm_89,
@@ -158,6 +159,9 @@ target_compile_features(pos2_gpu_cuda_obj PRIVATE cxx_std_20)
 set_target_properties(pos2_gpu_cuda_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(XCHPLOT2_INSTRUMENT_MATCH)
     target_compile_definitions(pos2_gpu_cuda_obj PRIVATE XCHPLOT2_INSTRUMENT_MATCH=1)
+endif()
+if(XCHPLOT2_CUDA_COMPACT_INDEX)
+    target_compile_definitions(pos2_gpu_cuda_obj PRIVATE XCHPLOT2_CUDA_COMPACT_INDEX=1)
 endif()
 if(_AES_ROUND_DEFINE)
     target_compile_definitions(pos2_gpu_cuda_obj PRIVATE ${_AES_ROUND_DEFINE})

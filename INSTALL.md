@@ -880,6 +880,13 @@ cmake --install build-cuda --prefix "$HOME/.local"
 `"86;89"` for both an RTX 3070 and an RTX 4090. CUDA 13 requires Turing
 or newer. Use CUDA 12.9 for Maxwell, Pascal or Volta.
 
+For an experimental compact lookup index, add
+`-DXCHPLOT2_CUDA_COMPACT_INDEX=ON` when configuring the native CUDA build.
+It applies only to single-bucket exact lookups at k=28 and strength 2.
+The common case reads 16-bit offsets with a separate fallback for large
+values. The total scratch allocation and plot format stay unchanged.
+The option defaults to `OFF`.
+
 Both CMake builds fetch the pinned `pos2-chip` and mdns sources.
 To use local copies, add `-DPOS2_CHIP_DIR=/path/to/pos2-chip` and
 `-DXCHPLOT2_MDNS_DIR=/path/to/mdns` when configuring. To run without

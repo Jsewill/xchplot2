@@ -68,7 +68,7 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
 {
     __shared__ MatchCandidates<uint64_t> pairs;
     if (threadIdx.x == 0) pairs.count = 0;
-    constexpr int banks = match_aes_banks<std::is_same_v<Offset, uint32_t>>;
+    constexpr int banks = match_aes_banks<exact_match_offsets<Offset>>;
     __shared__ uint32_t sT[256 * (banks ? banks : 4)];
     if constexpr (banks) load_aes_t0_smem_rep<banks>(sT);
     else load_aes_tables_smem(sT);
@@ -111,7 +111,7 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
         uint32_t target_l = matching_target_smem<banks>(keys, 2u, match_key_r, meta_l, sT, 0)
                           & target_mask;
         bool full = false;
-        visit_matches(index, mi_r_slice, section_r_row_start, r_bucket,
+        visit_matches(index, d_offsets, mi_r_slice, section_r_row_start, r_bucket,
                       num_match_target_bits, fine_bits, target_l, [&](uint64_t r) {
             pairs.add(meta_l, meta_r_slice[r], full, emit);
         });
