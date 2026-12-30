@@ -271,8 +271,9 @@ public:
     // Same output ownership and ordering as generate_into_async. The prelude
     // follows completed device validation; payload tiles borrow packed words.
     // A compact receiver may hash the reconstructed fields as tiles arrive.
-    // Release worker CPU leases before waiting on the previous consumer,
-    // including when a failed generation drains outstanding output.
+    // before_wait runs once on the producer thread when it reclaims the
+    // slot or before it waits for the previous consumer, including on error.
+    // Workers release CPU leases here. Local producers can start a ready hash.
     std::shared_future<uint64_t> generate_packed_into_async(std::array<uint8_t, 32> const& plot_id,
         std::function<void(PackedFragmentTile const&, uint64_t total_count)> consume,
         std::function<void()> before_wait = {});

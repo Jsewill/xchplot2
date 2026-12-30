@@ -3854,7 +3854,8 @@ struct Producer
 
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     std::unique_ptr<GpuCompactOutput> generate_pending(uint16_t index, uint64_t retained,
-        group_grow::MemberBatchHash* hash, bool borrowed_output, bool last, std::future<void>& previous_hash)
+        group_grow::MemberBatchHash* hash, bool borrowed_output, bool last, std::future<void>& previous_hash,
+        std::function<void()> before_wait)
     {
         require_memory(fits(index, retained), "member producer exceeds --max-host-ram");
         auto pending = std::make_unique<GpuCompactOutput>(identity, index, backend.gpu->profile_enabled(),
@@ -3867,7 +3868,8 @@ struct Producer
                 [state](std::span<uint64_t const> fragments) { state->consume(fragments, fragments.size()); }, [] {});
         else if (backend.gpu->packed_overlap_available() && !(last && pending->prefer_host_packing(args)))
             pending->ready = backend.gpu->generate_packed_into_async(plot_id,
-                [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume(tile, total); });
+                [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume(tile, total); },
+                std::move(before_wait));
         else
             pending->ready = backend.gpu->generate_into_async(plot_id,
                 [state](std::span<uint64_t const> tile, uint64_t total) { state->consume(tile, total); });
@@ -4044,6 +4046,15 @@ struct Producer
                 if (std::exchange(pending_unhashed, false)) hash_member(index);
             }
         };
+        // The producer can reclaim the slot before the next sort. Start
+        // hashing a completed member there, without waiting for a busy slot.
+        // finish_pending below still handles late transfers and raw output.
+        auto hash_if_ready = [&]
+        {
+            if (pending_unhashed && pending &&
+                pending->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                finish_pending();
+        };
 #endif
         while (values.size() < wanted)
         {
@@ -4138,7 +4149,7 @@ struct Producer
                 }
                 std::future<void> none;
                 auto next = generate_pending(index, retained, defer_hash ? nullptr : hash, borrowed.gpu != nullptr,
-                    count + 1 == wanted, defer_hash ? none : digest.ready);
+                    count + 1 == wanted, defer_hash ? none : digest.ready, hash_if_ready);
                 finish_pending();
                 pending = std::move(next);
                 pending_unhashed = defer_hash;
