@@ -42,7 +42,7 @@ pub fn package() -> Result<PathBuf> {
 }
 pub fn root() -> Result<PathBuf> {
     let digest = Sha256::digest(package()?.as_os_str().as_encoded_bytes());
-    let dir = data_folder()?.join(format!("{digest:x}").get(..16).unwrap());
+    let dir = data_folder()?.join(hex::encode(&digest[..8]));
     private_dir(&dir)?;
     Ok(dir)
 }
