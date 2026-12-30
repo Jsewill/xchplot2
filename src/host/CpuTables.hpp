@@ -238,23 +238,7 @@ public:
         auto contains = [&](uint32_t target) {
             return (present[target / 64] >> (target % 64)) & 1;
         };
-        while (rows.size() >= width) {
-            uint32_t targets[width];
-#ifdef XCHPLOT2_CPU_VAES
-            if constexpr (width == 16) {
-                target_pairs<Stage>(rows.data(), match_key, rounds, mask, targets);
-            } else
-#endif
-            {
-                States states;
-                for (unsigned i = 0; i < width; ++i) {
-                    const uint64_t value = meta(rows[i]);
-                    states[i] = rx_set_int_vec_i128(int32_t(value >> 32), int32_t(value), int32_t(match_key), Stage);
-                }
-                hash(states, rounds);
-                for (unsigned i = 0; i < width; ++i)
-                    targets[i] = uint32_t(rx_vec_i128_x(states[i])) & mask;
-            }
+        auto consume = [&](uint32_t const* targets) {
             if (present.empty()) {
                 for (unsigned i = 0; i < width; ++i)
                     emit(rows[i], targets[i]);
@@ -276,6 +260,31 @@ public:
                 }
             }
             rows = rows.subspan(width);
+        };
+        while (rows.size() >= width) {
+#ifdef XCHPLOT2_CPU_VAES
+            if constexpr (width == 16) {
+                // Amortize the VAES call across four independent batches. Finish
+                // their lookups in row order before consuming the scalar tail.
+                constexpr unsigned batch = 4 * width;
+                alignas(64) uint32_t targets[batch];
+                const auto count = std::min<size_t>(batch, rows.size() / width * width);
+                target_pairs<Stage>(rows.first(count), match_key, rounds, mask, targets);
+                for (size_t i = 0; i < count; i += width) consume(targets + i);
+            } else
+#endif
+            {
+                uint32_t targets[width];
+                States states;
+                for (unsigned i = 0; i < width; ++i) {
+                    const uint64_t value = meta(rows[i]);
+                    states[i] = rx_set_int_vec_i128(int32_t(value >> 32), int32_t(value), int32_t(match_key), Stage);
+                }
+                hash(states, rounds);
+                for (unsigned i = 0; i < width; ++i)
+                    targets[i] = uint32_t(rx_vec_i128_x(states[i])) & mask;
+                consume(targets);
+            }
         }
         for (auto row : rows) {
             const auto target = proof.matching_target(Stage, meta(row), match_key);
@@ -330,16 +339,20 @@ private:
     // from the packed metadata and leave the other three words in registers.
     template<unsigned Stage, class Row>
     __attribute__((target("avx2,vaes")))
-    void target_pairs(Row const* rows, unsigned key, unsigned rounds, uint32_t mask, uint32_t* out) const
+    void target_pairs(std::span<const Row> rows, unsigned key, unsigned rounds, uint32_t mask, uint32_t* out) const
     {
         const uint64_t fixed = (uint64_t(key) << 32) | Stage;
-        Pairs pairs;
-        for (unsigned i = 0; i < width / 2; ++i)
-            pairs[i] = _mm256_set_epi64x(meta(rows[2 * i + 1]), fixed, meta(rows[2 * i]), fixed);
-        hash_lanes(pairs, rounds);
-        for (unsigned i = 0; i < width / 2; i += 4) {
-            const auto targets = _mm256_and_si256(words<false>(pairs + i), _mm256_set1_epi32(mask));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2 * i), targets);
+        while (!rows.empty()) {
+            Pairs pairs;
+            for (unsigned i = 0; i < width / 2; ++i)
+                pairs[i] = _mm256_set_epi64x(meta(rows[2 * i + 1]), fixed, meta(rows[2 * i]), fixed);
+            hash_lanes(pairs, rounds);
+            for (unsigned i = 0; i < width / 2; i += 4) {
+                const auto targets = _mm256_and_si256(words<false>(pairs + i), _mm256_set1_epi32(mask));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2 * i), targets);
+            }
+            rows = rows.subspan(width);
+            out += width;
         }
     }
 
