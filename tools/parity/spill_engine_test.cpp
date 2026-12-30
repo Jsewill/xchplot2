@@ -179,6 +179,8 @@ int main()
         // read would make the same mistake twice and still compare equal.
         std::vector<std::uint64_t> raw(n, 0);
         buf.drain();
+        check(e.eng->bytes_read == n * sizeof(std::uint64_t) && e.eng->bytes_written == n * sizeof(std::uint64_t),
+              "spill counters include all parts and the partial tail exactly once");
         buf.file.pread_at(0, raw.data(), n * sizeof(std::uint64_t));
         std::string const rlabel = "bytes on disk are in file order (" +
                                    std::to_string(threads) + " io threads)";
@@ -379,9 +381,11 @@ int main()
         {
             SpillBuffer buf(*e, sizeof(std::uint64_t), n);
             buf.write_from_device(src.data(), 0, n);
-            // No drain: the pwrite is still in flight as ~SpillBuffer runs.
+            // Leave completion to ~SpillBuffer.
         }
-        check(true, "a buffer destroyed with a write in flight drains cleanly");
+        std::lock_guard<std::mutex> lock(e.eng->mtx);
+        check(e.eng->done_upto == e.eng->next_ticket && e.eng->io_error.empty() && e.eng->bytes_written == kWin,
+              "destroying a buffer completes its deferred write before the file closes");
     }
 
     // ---------------------------------------------------------------
