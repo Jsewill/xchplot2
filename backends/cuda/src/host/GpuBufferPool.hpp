@@ -98,7 +98,6 @@ struct GpuBufferPool : GpuPoolSizing {
     using Sizing = GpuPoolSizing;
     static Sizing sizing(int k, bool testnet = false, int strength = 2);
     static Sizing sizing_for_budget(int k, bool testnet, int strength, uint64_t available);
-    uint64_t* ensure_borrowed_pinned();
     uint64_t* ensure_pinned(int slot);
     void release_pinned(int slot);
     // Checks device capacity and allocates device tables and the requested
@@ -151,10 +150,6 @@ struct GpuBufferPool : GpuPoolSizing {
     void*     e_d2h_done        = nullptr; // cudaEvent_t
 
 private:
-#ifdef XCHPLOT2_CUDA_AJ
-    uint64_t* registered_borrowed_ = nullptr;
-#endif
-    void free_pinned(uint64_t* owned);
     void release_allocations(bool partial = false) noexcept;
 };
 

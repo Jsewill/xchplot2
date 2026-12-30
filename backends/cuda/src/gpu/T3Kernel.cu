@@ -38,14 +38,8 @@ T3MatchParams make_t3_params(int k, int strength)
 
 namespace {
 
-#ifdef XCHPLOT2_CUDA_AJ
-constexpr unsigned match_threads = 320, min_blocks = 3;
-#else
-constexpr unsigned match_threads = 256, min_blocks = 4;
-#endif
-
 template<class Offset>
-__global__ __launch_bounds__(match_threads, min_blocks) void match_all_buckets(
+__global__ __launch_bounds__(256, 4) void match_all_buckets(
     AesHashKeys keys,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDACC_VER_MAJOR__ >= 12
     const __grid_constant__ FeistelKey feistel,
@@ -74,9 +68,8 @@ __global__ __launch_bounds__(match_threads, min_blocks) void match_all_buckets(
     uint64_t out_capacity,
     uint32_t bucket_begin, uint32_t bucket_end)
 {
-    __shared__ MatchCandidates<uint64_t, 224> pairs;
-    typename decltype(pairs)::Lane lane_work{};
-    pairs.reset();
+    __shared__ MatchCandidates<uint64_t> pairs;
+    if (threadIdx.x == 0) pairs.count = 0;
     constexpr int banks = match_aes_banks<exact_match_offsets<Offset>>;
     __shared__ uint32_t sT[256 * (banks ? banks : 4)];
     if constexpr (banks) load_aes_t0_smem_rep<banks>(sT);
@@ -116,10 +109,10 @@ __global__ __launch_bounds__(match_threads, min_blocks) void match_all_buckets(
         bool full = false;
         visit_matches(index, d_offsets, mi_r_slice, section_r_row_start, r_bucket,
                       num_match_target_bits, fine_bits, target_l, [&](uint64_t r) {
-            pairs.add(left, r, full, emit, lane_work);
+            pairs.add(left, r, full, emit);
         });
     }
-    pairs.drain(emit, lane_work);
+    pairs.drain(emit);
 }
 
 // Full tables, paired metadata and Tiny slices differ only in where
@@ -152,7 +145,7 @@ cudaError_t match_t3_rows(
     return launch_match_batches(params, d_mi_r_slice, section_r_row_start, d_temp_storage,
         bucket_begin, bucket_end, stream,
         [&](dim3 grid, auto* offsets, auto* index, uint32_t first, uint32_t last) {
-            match_all_buckets<<<grid, match_threads, 0, stream>>>(
+            match_all_buckets<<<grid, 256, 0, stream>>>(
                 keys, feistel, meta_l_index_bias, meta_r_index_bias,
                 d_meta_l_slice, d_xbits_l_slice, section_l_row_start,
                 d_meta_r_slice, d_xbits_r_slice, d_mi_r_slice, section_r_row_start,
@@ -161,7 +154,7 @@ cudaError_t match_t3_rows(
                 (1u << params.num_match_target_bits) - 1, params.num_match_key_bits,
                 d_out_pairings,
                 reinterpret_cast<unsigned long long*>(d_out_count), capacity, first, last);
-        }, reuse_targets, match_threads);
+        }, reuse_targets);
 }
 
 } // namespace

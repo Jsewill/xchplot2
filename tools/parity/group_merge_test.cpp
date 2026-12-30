@@ -3603,21 +3603,6 @@ void successor_staging(fs::path const& root, Members input, Config cfg)
 void destination_admission()
 {
     using namespace grow_controller_test;
-#ifdef XCHPLOT2_CUDA_AJ
-    {
-        uint64_t const work = 13ull << 30;
-        uint64_t const room = work + Engine::early_output_bytes;
-        require(early_output_fits("gpu", 10, 10, work, room) &&
-                !early_output_fits("cpu", 10, 10, work, room) &&
-                !early_output_fits("gpu", 2, 2, work, room) &&
-                !early_output_fits("gpu", 20, 10, work, room) &&
-                !early_output_fits("gpu", 10, 9, work, room) &&
-                !early_output_fits("gpu", 10, 10, work, room - 1) &&
-                !early_output_fits("gpu", 10, 10, work, work - 1) &&
-                !early_output_fits("gpu", 10, 10, work, std::nullopt),
-                "early tmpfs reservation ignored the actual GPU batch or live memory");
-    }
-#endif
     std::vector<StorageDevice> devices;
     for (size_t i = 0; i < 64; ++i)
         devices.push_back({std::to_string(i), {"drive-" + std::to_string(i)}});

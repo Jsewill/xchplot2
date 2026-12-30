@@ -17,7 +17,6 @@
 #include <chrono>
 #include <climits>
 #include <cstdlib>
-#include <cstdio>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -561,10 +560,6 @@ public:
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
     int& publication_handle() { return fd_; }
     void confirm_identity();
-#ifdef XCHPLOT2_CUDA_AJ
-    static constexpr uint64_t early_output_bytes = 9792ull << 20;
-    void reserve_fresh_output();
-#endif
     Stats const& stats() const { return stats_; }
     // Set between operations. Backward rewriting reports the first durably
     // consumed chunk after its codec readers have stopped borrowing that tail.
@@ -660,10 +655,10 @@ private:
             thread_.join();
         }
         std::future<std::unique_ptr<Window>> encode(uint64_t first, uint64_t count, uint64_t source,
-                                                    uint64_t compact_work = 0, uint64_t lane_extra = 0)
+                                                     uint64_t compact_work = 0)
         {
-            std::packaged_task<std::unique_ptr<Window>()> task([this, first, count, source, compact_work, lane_extra]
-            { return engine_.encode_owned(first, count, source, members_, compact_work, lane_extra); });
+            std::packaged_task<std::unique_ptr<Window>()> task([this, first, count, source, compact_work]
+            { return engine_.encode_owned(first, count, source, members_, compact_work); });
             auto future = task.get_future();
             {
                 std::lock_guard lock(mutex_);
@@ -706,25 +701,6 @@ private:
     bool created_ = false, finalizing_ = false;
     bool initialization_orphan_ = false, confirmed_ = false;
     uint64_t fresh_header_bytes_ = 0;
-#ifdef XCHPLOT2_CUDA_AJ
-    // Private tmpfs only. This descriptor owns the receipt, which never
-    // survives closing the file or transferring a checkpoint.
-    std::future<uint64_t> warm_space_;
-    uint64_t warm_bytes_ = 0;
-    uint64_t held_space()
-    {
-        if (warm_space_.valid()) warm_bytes_ = warm_space_.get();
-        if (!warm_bytes_) return 0;
-        check_path();
-        file_io::Stat info{};
-        require(!file_io::inspect_fd(fd_, &info) && info.st_nlink == 1 &&
-                uint64_t(info.st_dev) == device_ && uint64_t(info.st_ino) == inode_ &&
-                info.st_blocks >= 0 && uint64_t(info.st_blocks) >= warm_bytes_ / 512 &&
-                info.st_size >= 0 && uint64_t(info.st_size) <= fresh_header_bytes_ + 65536,
-                "fresh reservation changed before admission");
-        return warm_bytes_;
-    }
-#endif
     std::vector<uint64_t> old_sizes_;
     std::vector<FragmentBoundaries> member_boundaries_;
     // The encoder alone borrows this source window. Completed codec output
@@ -805,8 +781,8 @@ private:
     bool admit_fresh_space(Plan& plan, uint64_t payload_end, FreshSpaceLimit* limit = nullptr);
     void initialize_prepared(Plan& plan);
     Result finish_fresh(Plan& plan, Record const& record);
-    std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin, Members members,
-                                         uint64_t compact_work = 0, uint64_t lane_extra = 0);
+    std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin,
+                                         Members members, uint64_t compact_work = 0);
     void retain_planned_window(uint64_t first, uint64_t source_begin, std::span<EncodedBlock const> blocks,
                                std::span<uint64_t const> sizes, std::array<uint8_t, 32> const& digest);
     uint64_t load_index(Header const& header, uint64_t bytes, std::vector<uint64_t>& sizes) const;
@@ -1020,39 +996,11 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
         throw;
     }
 }
-#ifdef XCHPLOT2_CUDA_AJ
-inline void Engine::reserve_fresh_output()
-{
-    if (!created_ || identity_.pending || identity_.old_members || !config_.private_output ||
-        config_.remote_encoder || cow_filesystem_ || config_.capacity_bytes < (10ull << 30) ||
-        warm_space_.valid() || warm_bytes_ || growth_filesystem(fd_) != TMPFS_MAGIC) return;
-    file_io::Space allocation{};
-    if (file_io::space_fd(fd_, &allocation) || !allocation.f_frsize ||
-        allocation.f_bavail < (12ull << 30) / allocation.f_frsize) return;
-
-    // KEEP_SIZE leaves the original EOF intact. No credit on failure.
-    try
-    {
-        warm_space_ = std::async(std::launch::async, [fd = fd_]() -> uint64_t {
-            int status;
-            do { status = file_io::allocate_file(fd, file_io::keep_size, 0, file_io::Offset(early_output_bytes)); }
-            while (status && errno == EINTR);
-            return status ? 0 : early_output_bytes;
-        });
-    }
-    catch (std::system_error const&) {}
-    catch (std::bad_alloc const&) {}
-}
-#endif
-
 inline Engine::~Engine()
 {
     if (fd_ >= 0)
     {
 #ifdef __linux__
-#ifdef XCHPLOT2_CUDA_AJ
-        if (warm_space_.valid()) warm_space_.wait();
-#endif
         // The controller has finished with this synced group. Release its
         // cached pages so completed files do not consume the next group's RAM.
         // Advice is best effort; retain cache while a group is still growing.
@@ -1927,12 +1875,6 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
         auto measure = [&](size_t task, size_t begin, size_t end)
         {
             auto range = std::span(regions).subspan(task * members.size(), members.size());
-#ifdef XCHPLOT2_CUDA_AJ
-            // Avoid sharing cache lines between adjacent workers' descriptor rows.
-            alignas(64) std::array<FragmentRegion, 10> local_row;
-            if (identity_.header.k == 28 && members.size() == local_row.size())
-                range = std::span<FragmentRegion>(local_row);
-#endif
             for (size_t i = begin; i < end; ++i)
             {
                 size_t const chunk = first + i;
@@ -2030,10 +1972,6 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceL
     if (result.peak_file_bytes > config_.capacity_bytes)
         return decline("file_capacity", result.peak_file_bytes, config_.capacity_bytes);
     file_io::Space space{};
-    uint64_t reserved = 0;
-#ifdef XCHPLOT2_CUDA_AJ
-    reserved = held_space();
-#endif
     require(file_io::space_fd(fd_, &space) == 0 && space.f_frsize, "cannot inspect fresh allocation headroom");
     uint64_t const reserve = cow_filesystem_ ? 2 * record_alignment_ : 0;
     uint64_t const available = std::min<uint64_t>(space.f_bavail, UINT64_MAX / space.f_frsize) * space.f_frsize;
@@ -2045,9 +1983,8 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceL
     }
     uint64_t const needed = grow_add(result.peak_file_bytes,
         cow_filesystem_ ? grow_add(config_.checkpoint_bytes, reserve) : 0);
-    uint64_t const additional = needed - std::min(needed, reserved);
-    uint64_t const blocks = additional / space.f_frsize + (additional % space.f_frsize != 0);
-    if (blocks > space.f_bavail) return decline("filesystem_space", additional, available);
+    uint64_t const blocks = needed / space.f_frsize + (needed % space.f_frsize != 0);
+    if (blocks > space.f_bavail) return decline("filesystem_space", needed, available);
     result.accepted = true;
     return true;
 }
@@ -2076,16 +2013,7 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
     if (end)
     {
         int status;
-        uint64_t begin = 0;
-#ifdef XCHPLOT2_CUDA_AJ
-        begin = std::min(end, held_space());
-        warm_bytes_ = 0;
-        if (begin && ConstructionTiming::enabled())
-            std::fprintf(stderr, "[grow-compact-reserved] prefix=%llu tail=%llu\n",
-                         static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin));
-#endif
-        do { status = begin == end ? 0 :
-            file_io::allocate_file(fd_, file_io::keep_size, file_io::Offset(begin), file_io::Offset(end - begin)); }
+        do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(end)); }
         while (status && errno == EINTR);
         if (status && pos2gpu::unsupported_reservation(errno))
         {
@@ -2308,8 +2236,7 @@ inline void Engine::initialize_prepared(Plan& plan)
 }
 
 inline std::unique_ptr<Engine::Window> Engine::encode_owned(uint64_t first, uint64_t count,
-                                                         uint64_t source_begin, Members members, uint64_t compact_work,
-                                                         uint64_t lane_extra)
+                                                         uint64_t source_begin, Members members, uint64_t compact_work)
 {
     auto window = std::make_unique<Window>();
     window->first = first;
@@ -2325,7 +2252,7 @@ inline std::unique_ptr<Engine::Window> Engine::encode_owned(uint64_t first, uint
             config_.codec_bytes, config_.cpu_scheduler);
         auto const begin = std::chrono::steady_clock::now();
         auto const blocks = encoder_->encode_fresh_compact(first, members, window->sizes, window->regions,
-                                                           compact_work, overlap_, lane_extra);
+                                                           compact_work, overlap_);
         stats_.codec_ns += elapsed_ns(begin);
         stats_.encode_chunks += count;
         window->blocks.assign(blocks.begin(), blocks.end());
@@ -2369,57 +2296,14 @@ inline Result Engine::create(Plan& plan, Members members, Record& record, uint64
     uint64_t const payload_bound = record.target.chunk_index_offset;
     // Reserve each lane against its worst admitted chunk. Skewed batches
     // still fit. Neither the total codec grant nor the window cap increases.
-    uint64_t uniform = 0, lane_extra = 0;
+    uint64_t uniform = 0;
     if (compact_work)
     {
         auto const base = ChunkCodec::estimate_base();
         auto const lane = window_codec_bytes() / active_workers_;
         require(compact_work > base && compact_work <= lane, "invalid compact work bound");
-        uint64_t per_lane = (lane - base) / (compact_work - base);
-#ifdef XCHPLOT2_CUDA_AJ
-        // Only the fresh compact path passes compact_work. Start with empty
-        // buffers. Sizing already admitted all immutable rows and captured
-        // their maximum unmodified estimate_work(k, 0, incoming).
-        if (!encoder_ && identity_.header.k == 28 &&
-            PlotGroupFile::PROOFS_PER_CHUNK_BITS == 6 && members.size() == 10 && sizeof(size_t) == 8)
-        {
-            auto const zero = ChunkCodec::estimate_work(28, 0, 0);
-            auto const n = compact_work >= zero ? (compact_work - zero) / 64 : 0;
-            // Limit every product below to wide arithmetic on a 32-bit row
-            // count. Unusual batches fall back to the general admission.
-            if (n >= 10 && n <= UINT32_MAX && ChunkCodec::estimate_work(28, 0, n) == compact_work)
-            {
-                // A chunk spans ten adjacent 34-bit ranges. Quotients sum
-                // to at most floor(total delta / (178 * 2^20)).
-                constexpr uint64_t unary = ((10ull << 34) - 1) / (178ull << 20);
-                uint64_t const low = (21 * n + unary + 7) / 8;
-                uint64_t const ans = POS2_FSE_compressBound(size_t(n));
-                if (ans <= n + (n >> 7) + 1024)
-                {
-                    // High, low and FSE scratch are reused after each chunk.
-                    // Only coalesced output grows with the number of chunks.
-                    // Capacities grow by at most 1.5x the requested maximum.
-                    // Old plus replacement is at most 2.5x. Reserve 3x.
-                    // Overlap separately grants the preceding output a half.
-                    uint64_t const fixed = 3 * (n + low + ans);
-                    uint64_t const each = 3 * (10 + low + ans);
-                    uint64_t const trial = (lane - base > fixed) ? (lane - base - fixed) / each : 0;
-                    if (trial > per_lane)
-                    {
-                        per_lane = trial;
-                        lane_extra = fixed;
-                        compact_work = base + each;
-                        if (ConstructionTiming::enabled())
-                            std::fprintf(stderr, "[grow-compact-bound] rows=%llu base=%llu lane=%llu chunks_per_lane=%llu\n",
-                                static_cast<unsigned long long>(n), static_cast<unsigned long long>(base),
-                                static_cast<unsigned long long>(lane), static_cast<unsigned long long>(per_lane));
-                    }
-                }
-            }
-        }
-#endif
-        require(per_lane <= UINT64_MAX / active_workers_, "compact lane count overflow");
-        uniform = std::min<uint64_t>(task_limit(members.size()), per_lane * active_workers_);
+        uniform = std::min<uint64_t>(task_limit(members.size()),
+                                     ((lane - base) / (compact_work - base)) * active_workers_);
         require(uniform, "empty compact window");
     }
     auto batch_count = [&](uint64_t first)
@@ -2457,7 +2341,7 @@ inline Result Engine::create(Plan& plan, Members members, Record& record, uint64
         bool const measure = observe && !first_payload;
         auto const window_start = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto window = pending.valid() ? pending.get() :
-            encode_owned(first, batch_count(first), 0, members, compact_work, lane_extra);
+            encode_owned(first, batch_count(first), 0, members, compact_work);
         uint64_t const count = window->count;
         auto const sizes = std::span(plan.sizes).subspan(size_t(first), size_t(count));
         std::copy(window->sizes.begin(), window->sizes.end(), sizes.begin());
@@ -2468,7 +2352,7 @@ inline Result Engine::create(Plan& plan, Members members, Record& record, uint64
             following_count = batch_count(following);
             if (worker)
             {
-                pending = worker->encode(following, following_count, 0, compact_work, lane_extra);
+                pending = worker->encode(following, following_count, 0, compact_work);
                 ++stats_.overlap_windows;
             }
         }

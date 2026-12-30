@@ -21,15 +21,6 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
-#ifdef XCHPLOT2_CUDA_AJ
-#include <cstdlib>
-#include <memory>
-#include <new>
-#include <system_error>
-#include <thread>
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 
 namespace pos2gpu {
 
@@ -83,43 +74,6 @@ inline void pool_alloc_host(void** out, size_t bytes, char const* what)
     if (status != cudaSuccess)
         throw CudaError(status, std::string("cudaMallocHost(") + what + ", " + fmt_alloc_bytes(bytes) + ")");
 }
-
-#if defined(XCHPLOT2_CUDA_AJ) && defined(MADV_HUGEPAGE)
-// One contiguous transfer slot. Keep its exact admitted size, including
-// alignment, and join all first-touch helpers before registering it.
-uint64_t* try_registered_landing(size_t bytes)
-{
-    constexpr size_t huge = 2u << 20;
-    long const page = ::sysconf(_SC_PAGESIZE);
-    if (!bytes || bytes % huge || page <= 0 || huge % size_t(page)) return nullptr;
-    auto release = [](void* p) { std::free(p); };
-    std::unique_ptr<void, decltype(release)> memory(std::aligned_alloc(huge, bytes), release);
-    if (!memory || ::madvise(memory.get(), bytes, MADV_HUGEPAGE)) return nullptr;
-    try {
-        constexpr size_t lanes = 8;
-        auto touch = [&](size_t lane) {
-            auto* p = static_cast<volatile unsigned char*>(memory.get());
-            size_t const blocks = bytes / huge;
-            size_t const end = (blocks * (lane + 1) / lanes) * huge;
-            for (size_t i = (blocks * lane / lanes) * huge; i < end; i += size_t(page))
-                p[i] = 0;
-        };
-        std::jthread helpers[lanes - 1];
-        for (size_t i = 1; i < lanes; ++i) helpers[i - 1] = std::jthread(touch, i);
-        touch(0);
-    } catch (std::system_error const&) { return nullptr; }
-      catch (std::bad_alloc const&) { return nullptr; }
-
-    auto const status = cudaHostRegister(memory.get(), bytes, cudaHostRegisterDefault);
-    if (status == cudaErrorMemoryAllocation || status == cudaErrorNotSupported ||
-        status == cudaErrorInvalidValue || status == cudaErrorOperatingSystem) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    POOL_CHECK(status); // Propagate unexpected failures, including device loss.
-    return static_cast<uint64_t*>(memory.release());
-}
-#endif
 
 } // namespace
 
@@ -343,38 +297,11 @@ uint64_t* GpuBufferPool::ensure_pinned(int slot)
     return h_pinned_t3[slot];
 }
 
-uint64_t* GpuBufferPool::ensure_borrowed_pinned()
-{
-#if defined(XCHPLOT2_CUDA_AJ) && defined(MADV_HUGEPAGE)
-    if (k == 28 && strength == 2 && !testnet && !h_pinned_t3[0]) {
-        if (auto* slot = try_registered_landing(pinned_bytes)) {
-            registered_borrowed_ = slot;
-            h_pinned_t3[0] = slot;
-            return slot;
-        }
-    }
-#endif
-    return ensure_pinned(0);
-}
-
-void GpuBufferPool::free_pinned(uint64_t* owned)
-{
-#ifdef XCHPLOT2_CUDA_AJ
-    if (owned == registered_borrowed_) {
-        registered_borrowed_ = nullptr;
-        POOL_CHECK(cudaHostUnregister(owned));
-        std::free(owned);
-        return;
-    }
-#endif
-    POOL_CHECK(cudaFreeHost(owned));
-}
-
 void GpuBufferPool::release_pinned(int slot)
 {
     if (slot < 0 || slot >= kNumPinnedBuffers) throw std::out_of_range("invalid pinned output slot");
     if (auto* owned = std::exchange(h_pinned_t3[slot], nullptr))
-        checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { free_pinned(owned); });
+        checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { POOL_CHECK(cudaFreeHost(owned)); });
 }
 
 GpuBufferPool::~GpuBufferPool() { release_allocations(); }
@@ -395,7 +322,7 @@ void GpuBufferPool::release_allocations(bool partial) noexcept
     for (auto& allocation : h_pinned_t3) {
         if (auto* owned = std::exchange(allocation, nullptr))
             release_gpu_memory("CUDA pool pinned output", pinned_bytes, &GpuCleanupCharges::host,
-                [&] { free_pinned(owned); }, partial);
+                [&] { POOL_CHECK(cudaFreeHost(owned)); }, partial);
     }
     auto report = [](cudaError_t error) {
         if (error != cudaSuccess) std::fprintf(stderr, "CUDA pool handle cleanup failed: %s (status %d)\n",

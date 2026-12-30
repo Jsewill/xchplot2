@@ -51,16 +51,6 @@ if(WIN32 AND NOT MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
     link_libraries("${_clang_builtins}")
 endif()
 
-option(XCHPLOT2_CUDA_AJ "Enable the experimental Linux CUDA AJ plotting profile" OFF)
-if(XCHPLOT2_CUDA_AJ)
-    if(NOT XCHPLOT2_BACKEND STREQUAL "cuda" OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        message(FATAL_ERROR "XCHPLOT2_CUDA_AJ requires the native Linux CUDA backend")
-    endif()
-    # The producer and the inline host codecs must agree in every translation unit.
-    add_compile_definitions(XCHPLOT2_CUDA_AJ=1)
-    set(XCHPLOT2_CUDA_COMPACT_INDEX ON)
-endif()
-
 option(XCHPLOT2_HOST_TESTS_ONLY "Build host tests without GPU toolchains or downloads" OFF)
 if(XCHPLOT2_HOST_TESTS_ONLY)
     set(CMAKE_CXX_STANDARD 20)

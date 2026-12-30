@@ -124,14 +124,13 @@ extern template __global__ void index_targets(uint32_t const*, uint64_t, uint64_
 template<class Params, class Row, class Launch>
 cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t row_start,
                                  void* storage, uint32_t begin, uint32_t end,
-                                 cudaStream_t stream, Launch launch, bool reuse_targets = false,
-                                 unsigned threads = 256)
+                                 cudaStream_t stream, Launch launch, bool reuse_targets = false)
 {
     if (!storage || !valid_match_params(p) || end > match_buckets(p)) return cudaErrorInvalidValue;
     if (begin >= end) return cudaSuccess;
     auto* offsets = static_cast<uint64_t*>(storage);
     auto* index = offsets + match_buckets(p) + 1;
-    uint32_t const blocks = (match_left_rows(p) + threads - 1) / threads;
+    uint32_t const blocks = (match_left_rows(p) + 255) / 256;
     if (!p.exact_index) {
         unsigned const y = std::min(end - begin, 65535u);
         launch(dim3(blocks, y, (end - begin + y - 1) / y), offsets, index, begin, end);

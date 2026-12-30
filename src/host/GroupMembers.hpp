@@ -114,24 +114,27 @@ public:
         if (width > 64 - shift) value |= data_[word + 1] << (64 - shift);
         return (packed_base_ & ~uint64_t(8191)) + (value & ((1ull << width) - 1));
     }
-    template<class Emit> void visit(size_t first, size_t count, Emit&& emit) const
+    template<unsigned FixedWidth = 0, class Emit> void visit(size_t first, size_t count, Emit&& emit) const
     {
         group_tools::require(first <= count_ && count <= count_ - first, "fragment read outside region");
-        unsigned const width = unsigned(packed_base_ & 63);
+        unsigned const width = FixedWidth ? FixedWidth : unsigned(packed_base_ & 63);
+        if constexpr (FixedWidth)
+            group_tools::require(width == (packed_base_ & 63), "wrong packed fragment width");
         if (!width)
         {
             for (size_t i = 0; i < count; ++i) emit(data_[first + i]);
             return;
         }
         // A word loaded at the first byte covers any 24..34-bit field.
-        // Three complete fields guarantee eight readable bytes even when
-        // the caller has received only part of the chunk. Decode the tail
-        // with the scalar reader to avoid looking past the supplied tile.
+        // Two 34-bit fields (or three fields of any supported width)
+        // guarantee eight readable bytes, even for a partial chunk.
+        // Use the scalar reader for the tail of the supplied tile.
         uint64_t const prefix = packed_base_ & ~uint64_t(8191);
         uint64_t const mask = (1ull << width) - 1;
         size_t bit = size_t((packed_base_ >> 6) & 63) + first * width;
+        constexpr size_t tail = FixedWidth == 34 ? 1 : 2;
         size_t i = 0;
-        for (; i + 2 < count; ++i, bit += width)
+        for (; i + tail < count; ++i, bit += width)
         {
             uint64_t word;
             std::memcpy(&word, reinterpret_cast<uint8_t const*>(data_) + (bit >> 3), sizeof(word));
@@ -187,9 +190,6 @@ public:
     Iterator begin() const { return {this, 0}; }
     Iterator end() const { return {this, count_}; }
 private:
-#ifdef XCHPLOT2_CUDA_AJ
-    friend class ChunkCodec;
-#endif
     friend class MemberView;
     uint64_t const* data_ = nullptr;
     size_t count_ = 0;

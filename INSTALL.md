@@ -887,25 +887,6 @@ The common case reads 16-bit offsets with a separate fallback for large
 values. The total scratch allocation and plot format stay unchanged.
 The option defaults to `OFF`.
 
-For the full experimental AJ profile on Linux, add
-`-DXCHPLOT2_CUDA_AJ=ON` to the native CUDA CMake command instead.
-This also enables the compact index. Both options default to `OFF`.
-The profile changes CUDA work distribution and targets K28 strength 2
-with ten compact members per group. It overlaps transfers with generation
-and packs the same group chunks with less scratch space per writer task.
-The plot format, verifier and persistent file size are unchanged.
-
-For the tested setup, use a private tmpfs directory with room for the
-outputs and construction workspace. Pass `--batch-members 10`,
-`--construction incremental`, `--member-storage compact`,
-`--generation-overlap auto` and `--io-overlap on`. For a fresh local k28
-strength-2 GPU group, the profile can reserve 9,792 MiB of output early.
-It does this only when all ten members fit in one batch, tmpfs has at least
-12 GiB free and available RAM covers both the workspace and reservation.
-Otherwise the writer reserves space at the usual time. Output on tmpfs
-uses RAM in addition to the process budget. Compare results with both
-flags off on your own card before using this profile for longer runs.
-
 Both CMake builds fetch the pinned `pos2-chip` and mdns sources.
 To use local copies, add `-DPOS2_CHIP_DIR=/path/to/pos2-chip` and
 `-DXCHPLOT2_MDNS_DIR=/path/to/mdns` when configuring. To run without

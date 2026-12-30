@@ -3966,11 +3966,11 @@ struct Producer
             void finish() { if (ready.valid()) ready.get(); }
             ~PendingHash() { if (ready.valid()) ready.wait(); }
         } digest;
-        auto hash_member = [&](uint16_t index, group_grow::MemberView member)
+        auto hash_member = [&](uint16_t index)
         {
             {
                 std::lock_guard lock(digest.mutex);
-                digest.queued.emplace_back(index, member);
+                digest.queued.emplace_back(index, values.back().view());
                 if (digest.draining) return;
             }
             // The previous task has stopped taking members. Report its
@@ -4041,7 +4041,7 @@ struct Producer
                 Backend::report_compact_cpu(pending->index, pending->compact_cpu, pending->profile);
                 auto const index = pending->index;
                 pending.reset();
-                if (std::exchange(pending_unhashed, false)) hash_member(index, values.back().view());
+                if (std::exchange(pending_unhashed, false)) hash_member(index);
             }
         };
 #endif
@@ -4106,20 +4106,13 @@ struct Producer
                 continue;
             }
             bool const overlap_output = backend.gpu && (backend.gpu->member_overlap_available() || borrowed.gpu);
-            // Start the prefetched prefix in order once a successor fits.
-            // Never include a staging prefix deliberately excluded by hash_first.
-            bool prefix = before == 1;
-#ifdef XCHPLOT2_CUDA_AJ
-            if (before == 2 && resident_input && !first && wanted == 10 && values.capacity() >= wanted &&
-                values[0].compact() && values[1].compact())
-                prefix = true;
-#endif
-            if (count == before && prefix && !hash_first && hash && backend.gpu &&
+            // An immutable first member may have been prefetched while the
+            // writer finished. Start its hash only once a successor fits.
+            // Short staging prefixes intentionally excluded from the hash
+            // must stay excluded.
+            if (count == before && before == 1 && !hash_first && hash && backend.gpu &&
                 !digest.ready.valid() && !hash->size() && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap())
-            {
-                for (size_t i = 0; i < before; ++i)
-                    hash_member(uint16_t(first + i), values[i].view());
-            }
+                hash_member(first);
             bool const overlap_hash = !overlap_output && backend.gpu && hash && args.member_storage == "compact" &&
                 backend.generation_overlap && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap() &&
                 (wanted - before > 1 || digest.ready.valid());
@@ -4165,7 +4158,7 @@ struct Producer
                 })) continue;
                 digest.finish();
                 values.push_back(std::move(next));
-                if (!inline_hash) hash_member(index, values.back().view());
+                if (!inline_hash) hash_member(index);
                 if (overlaps) ++overlap_members;
             }
             else
@@ -4501,7 +4494,7 @@ bool group_prefetch_enabled(Arguments const& args, Backend const& backend)
 
 size_t prefetch_group(GroupPrefetch& batch, Producer& producer, Identity const& identity,
     size_t owner, uint16_t capacity, uint64_t retained, std::string const& progress,
-    std::function<bool()> const& stop, uint16_t hash_first = 0, bool short_prefix = false)
+    std::function<bool()> const& stop, uint16_t hash_first = 0)
 {
     producer.fill_stop = Producer::FillStop::requested;
     if (!capacity || !group_prefetch_enabled(producer.args, producer.backend)) return 0;
@@ -4523,20 +4516,6 @@ size_t prefetch_group(GroupPrefetch& batch, Producer& producer, Identity const& 
         same_identity(*batch.identity, identity);
     }
     size_t added = 0;
-#ifdef XCHPLOT2_CUDA_AJ
-    if (short_prefix)
-    {
-        // Preserve the full batch reservation and its empty prefix cache.
-        // A short writer or memory pressure can still stop after one member.
-        require(capacity == 10 && !batch.hash_first && batch.members.empty() && bool(batch.hash),
-                "invalid local two-member prefetch");
-        added = producer.fill(batch.members, 0, 2, retained, nullptr, nullptr, progress, stop);
-        if (batch.members.empty()) batch.clear();
-        return added;
-    }
-#else
-    (void)short_prefix;
-#endif
     if (batch.members.size() < batch.hash_first)
         added = producer.fill(batch.members, 0, batch.hash_first, retained, nullptr, nullptr, progress, stop);
     else if (batch.members.empty() && capacity > 1 && batch.hash && producer.backend.mode == "gpu" &&
@@ -6854,36 +6833,6 @@ uint64_t allocated_bytes(fs::path const& path)
     return product(uint64_t(value.st_blocks), 512);
 }
 
-#ifdef XCHPLOT2_CUDA_AJ
-// --batch-members is only a ceiling. A tmpfs reservation consumes real RAM
-// alongside every new member, the generator and the writer's workspace.
-bool early_output_fits(std::string_view mode, uint64_t maximum, size_t wanted,
-                       uint64_t workspace, std::optional<uint64_t> available)
-{
-    return mode == "gpu" && maximum == 10 && wanted == 10 && available && workspace <= *available &&
-        group_grow::Engine::early_output_bytes <= *available - workspace;
-}
-
-void reserve_compact_output(Construction& engine, Producer const& producer, uint64_t maximum, size_t wanted)
-{
-#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-    auto const& args = producer.args;
-    if (!engine.incremental || !producer.backend.gpu || producer.fixture || args.batch != 10 ||
-        !args.io_overlap || args.protected_resources || args.member_storage != "compact" ||
-        args.construction != "incremental" || args.resume || has_compute(args) ||
-        producer.identity.params.get_k() != 28 || producer.identity.params.get_strength() != 2) return;
-    auto const member = member_storage_bound(args, producer.identity);
-    auto const generation = std::max(producer.next_peak(0),
-        sum(producer.backend.gpu->host_borrowed_generation_peak_bytes(), member));
-    auto const workspace = sum(producer.fixed, sum(generation, product(wanted - 1, member)));
-    if (early_output_fits(producer.backend.mode, maximum, wanted, workspace, available_host_bytes()))
-        engine.incremental->reserve_fresh_output();
-#else
-    (void)engine; (void)producer; (void)maximum; (void)wanted;
-#endif
-}
-#endif
-
 // Retained members and their descriptors grow together. Resolve the admitted
 // batch bound before reserving the engine's per-member tables; exact producer
 // and engine admission still handle unusually large members and recovery.
@@ -8246,9 +8195,6 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
                 group_grow::WorkerGenerationWindow generation = work_horizon(metrics.members, wanted);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
                 generation.private_singleton = std::move(terminal_private);
-#endif
-#ifdef XCHPLOT2_CUDA_AJ
-                if (!metrics.members && wanted) reserve_compact_output(engine, producer, maximum, wanted);
 #endif
                 metrics.generated_members += producer.fill(incoming, uint16_t(metrics.members), size_t(wanted), prefetched.resident_bytes(),
                     hash.get(), &borrowed, fixture ? "loading fixture member " : "generating " + backend->mode + " member ",
@@ -26514,22 +26460,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool const initial = prefetched.members.empty();
         uint16_t const first_batch = args.construction == "auto" || args.construction == "external" ?
             group_grow::construction_initial_batch(maximum, wanted) : 0;
-#ifdef XCHPLOT2_CUDA_AJ
-        // Two independent local jobs on one writer. Once the append is
-        // covered, avoid starting another packed transfer during the
-        // millisecond-scale finish task. Normal generation resumes after it.
-        bool const short_prefix = !farm && named.size() == 2 &&
-            !args.resume && !args.protected_resources && !has_compute(args) && !d.needs_resume &&
-            args.generation_overlap_auto && args.construction == "incremental" && args.io_overlap &&
-            backend->mode == "gpu" && maximum == 10 && cap == 10 && !first_batch &&
-            identity.params.get_k() == 28 && identity.params.get_strength() == 2 &&
-            backend->cpu_scheduler && backend->cpu_scheduler->can_overlap();
-        if (short_prefix && (!initial || !(*packing)->pending->writing_full_batch)) return false;
-#else
-        constexpr bool short_prefix = false;
-#endif
         auto const generated = prefetch_group(prefetched, producer, identity, d.owner, cap, held,
-            assignment(d, rollover).label() + ": prefetching " + backend->mode + " member ", done, first_batch, short_prefix);
+            assignment(d, rollover).label() + ": prefetching " + backend->mode + " member ", done, first_batch);
         if (!generated)
         {
             if (farm)
@@ -28446,9 +28378,6 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 task.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
             task.members.reserve(wanted);
             require(task.members.capacity() <= d.batch_cap, "destination batch exceeds admitted metadata capacity");
-#ifdef XCHPLOT2_CUDA_AJ
-            if (!farm && !first && wanted) reserve_compact_output(*d.engine, producer, d.maximum, wanted);
-#endif
             d.metrics.generated_members += producer.fill(task.members, first, wanted, other_held, task.hash.get(), &task.lease,
                 assignment(d).label() + ": generating " + backend->mode + " member ", [&]
                 {
