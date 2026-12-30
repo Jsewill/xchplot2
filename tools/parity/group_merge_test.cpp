@@ -10763,11 +10763,12 @@ int main(int argc, char** argv) try
         require(::mkdtemp(name.data()), "cannot create migration scratch projection test directory");
         Cleanup projection_cleanup{fs::path(name)};
         replot_external_projection(projection_cleanup.root, identity());
+        temporary_admission(projection_cleanup.root, identity());
     }
     if (argc == 1) { replot_legacy_destination_metadata(root); replot_execution_resource_bindings(root); }
     if (argc == 2 && std::string(argv[1]) == "--replot-capacity-only")
     {
-        temporary_admission(root, identity()); replot_capacity_prefix();
+        replot_capacity_prefix();
         replot_status_protocol(root);
         construction_inspection_recovery(root, input, cfg);
         replot_bootstrap_inspection(root, input, cfg);
@@ -10823,7 +10824,7 @@ int main(int argc, char** argv) try
     }
     writers(root); group_prefetch(root, input); destination_admission(); execution_planning();
     if (prefetch_only) { std::cout << "next-group prefetch and receiver admission checks passed\n"; return 0; }
-    construction_selection(); construction_histories(); cache_frontiers(root, cfg); temporary_admission(root, identity());
+    construction_selection(); construction_histories(); cache_frontiers(root, cfg);
     {
         // External scratch needs physical allocation, while the existing
         // same-file cases may keep using a RAM-backed temporary directory.
