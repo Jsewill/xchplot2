@@ -235,12 +235,8 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             e.total_bytes = total_b;
             throw e;
         }
-        // Overlap headroom: pool + dedicated frags + the same margin. A card
-        // sitting on the pool's floor takes the aliased path instead — the
-        // overlap is a speed-up bought with spare VRAM, never a requirement.
-        overlap_d2h = allow_overlap &&
-            vram_fits(available, required_device + frags_overlap_bytes, margin);
-        frags_dedicated_bytes = overlap_d2h ? frags_overlap_bytes : 0;
+        if (allow_overlap && vram_fits(available, required_device + frags_overlap_bytes, margin))
+            frags_dedicated_bytes = frags_overlap_bytes;
     }
 
     if (plot_runtime_options().gpu_trace) {
@@ -253,11 +249,9 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             free_b/1e9, total_b/1e9);
         std::fprintf(stderr,
             "[pool] sizes: storage=%.2fGB pair_a=%.2fGB pair_b=%.2fGB "
-            "sort_scratch=%.2fGB pinned=%.2fGB "
-            "overlap_d2h=%s\n",
+            "sort_scratch=%.2fGB pinned=%.2fGB\n",
             storage_bytes/1e9, pair_a_bytes/1e9, pair_b_bytes/1e9,
-            sort_scratch_bytes/1e9, pinned_bytes/1e9,
-            overlap_d2h ? "yes" : "no");
+            sort_scratch_bytes/1e9, pinned_bytes/1e9);
         std::fprintf(stderr,
             "[pool] device: required=%.0f MiB frags=%.0f MiB margin=%.0f MiB "
             "=> declared %.0f MiB\n",
@@ -289,37 +283,37 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             throw exhausted;
         }
         for (int i = 0; i < pinned_slots; ++i) ensure_pinned(i);
-        if (overlap_d2h) {
+        if (frags_dedicated_bytes) {
             auto const status = cudaMalloc(&d_frags_dedicated, frags_dedicated_bytes);
             if (status == cudaErrorMemoryAllocation) {
                 // Another tenant consumed the optional headroom after sizing.
                 // The base buffers already admit the complete serial pipeline.
                 (void)cudaGetLastError();
-                overlap_d2h = false;
                 frags_dedicated_bytes = 0;
             } else {
                 POOL_CHECK(status);
             }
         }
-        if (overlap_d2h) {
-            cudaStream_t cs = nullptr;
-            POOL_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
-            copy_stream = cs;
-            for (auto* handle : {&e_t3_sorted, &e_evacuated, &e_d2h_done}) {
-                cudaEvent_t event;
-                POOL_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-                *handle = event;
+        if (d_frags_dedicated || (allow_overlap && k == 28)) {
+            try {
+                for (auto* handle : {&e_t3_sorted, &e_d2h_done}) {
+                    cudaEvent_t event;
+                    POOL_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                    *handle = event;
+                }
+                cudaStream_t cs = nullptr;
+                POOL_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+                copy_stream = cs;
+            } catch (CudaError const& error) {
+                // A shared-pair copy can always run on the generation stream.
+                if (d_frags_dedicated || error.code != cudaErrorMemoryAllocation) throw;
+                (void)cudaGetLastError();
             }
-            if (plot_runtime_options().gpu_trace) {
-                std::fprintf(stderr,
-                    "[pool] D2H overlap enabled (dedicated frags %.2f GB)\n",
-                    frags_dedicated_bytes / 1e9);
-            }
-        } else if (plot_runtime_options().gpu_trace) {
-            std::fprintf(stderr,
-                "[pool] D2H overlap disabled (%s)\n",
-                !allow_overlap ? "disabled by caller"
-                                 : "insufficient free VRAM headroom");
+        }
+        if (plot_runtime_options().gpu_trace) {
+            char const* mode = !copy_stream ? "serial" :
+                d_frags_dedicated ? "dedicated output" : "shared sorted pair";
+            std::fprintf(stderr, "[pool] D2H transfer: %s\n", mode);
         }
     } catch (...) {
         release_allocations(true);
@@ -392,7 +386,7 @@ void GpuBufferPool::release_allocations(bool partial) noexcept
         if (error != cudaSuccess) std::fprintf(stderr, "CUDA pool handle cleanup failed: %s (status %d)\n",
             cuda_error_description(error), static_cast<int>(error));
     };
-    for (auto* handle : {&e_t3_sorted, &e_evacuated, &e_d2h_done})
+    for (auto* handle : {&e_t3_sorted, &e_d2h_done})
         if (auto* event = std::exchange(*handle, nullptr)) report(cudaEventDestroy(static_cast<cudaEvent_t>(event)));
     if (auto* stream = std::exchange(copy_stream, nullptr)) report(cudaStreamDestroy(static_cast<cudaStream_t>(stream)));
 }

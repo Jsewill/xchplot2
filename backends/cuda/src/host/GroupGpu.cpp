@@ -326,11 +326,24 @@ struct GpuProducer::Impl
 
     uint64_t finish_output(uint64_t member = 0)
     {
-        if (!profile || !handoff.pending()) { handoff.finish(); return 0; }
-        OutputWallTimings wall(true, "output-slot-wait", member);
-        handoff.finish();
+        bool const timed = profile && handoff.pending();
+        OutputWallTimings wall(timed, "output-slot-wait", member);
+        try { handoff.finish(); }
+        catch (...)
+        {
+            // A consumer can fail to bind its device before it waits on DMA.
+            // Drain on the owning thread before the pinned slot can be freed.
+            drain_failed_copy();
+            throw;
+        }
         wall.complete = true;
-        return wall_stamp() - wall.begin;
+        return timed ? wall_stamp() - wall.begin : 0;
+    }
+
+    void drain_failed_copy() const noexcept
+    {
+        if (pool && pool->copy_stream)
+            try { finish_stream(static_cast<cudaStream_t>(pool->copy_stream)); } catch (...) {}
     }
 
     uint64_t transfer_capacity() const
@@ -753,23 +766,39 @@ std::shared_future<uint64_t> GpuProducer::generate_borrowed_into_async(std::arra
     OutputWallTimings wall(impl_->profile, "generation-borrowed", impl_->next_profile_member());
     if (impl_->transfer) wall.slot_wait_ns += impl_->finish_output(wall.member);
     impl_->release(impl_->transfer);
-    auto const result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, 0,
+    auto result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, 0,
         [&] { before_copy(); wall.slot_wait_ns += impl_->finish_output(wall.member); });
-    pos2gpu::wait_pipeline_d2h(result);
-    auto const fragments = result.fragments();
-    if (!result.t3_fragments_storage.empty() || fragments.size() > impl_->capacity)
-        throw std::logic_error("GPU producer returned invalid borrowed output");
-    bool const profile_output = impl_->prepared_borrowed_output && impl_->profile;
-    if (profile_output) wall.bytes = fragments.size_bytes();
-    auto pending = impl_->handoff.launch([fragments, consume = std::move(consume), profile = profile_output, member = wall.member]
+    try
     {
-        OutputWallTimings consumer(profile, "output-borrowed", member);
-        { AddWallTime timing(consumer.consume_ns, profile); consume(fragments); }
-        consumer.complete = true;
-        return uint64_t(fragments.size());
-    });
-    wall.complete = true;
-    return pending;
+        if (!result.t3_fragments_storage.empty() || result.external_fragments_count > impl_->capacity)
+            throw std::logic_error("GPU producer returned invalid borrowed output");
+        bool const profile = impl_->prepared_borrowed_output && impl_->profile;
+        if (profile) wall.bytes = result.external_fragments_count * sizeof(uint64_t);
+        auto pending = impl_->handoff.launch([impl = impl_.get(), result = std::move(result),
+                                              consume = std::move(consume), profile, member = wall.member]
+        {
+            OutputWallTimings consumer(profile, "output-borrowed", member);
+            if (result.d2h_done_event)
+            {
+                consumer.observes_copy_wait = true;
+                AddWallTime timing(consumer.transfer_wait_ns, profile);
+                pos2gpu::bind_current_device(impl->options.device_id);
+                pos2gpu::wait_pipeline_d2h(result);
+            }
+            auto const fragments = result.fragments();
+            { AddWallTime timing(consumer.consume_ns, profile); consume(fragments); }
+            consumer.complete = true;
+            return uint64_t(fragments.size());
+        });
+        wall.complete = true;
+        return pending;
+    }
+    catch (...)
+    {
+        // A failed launch leaves nobody to wait on the pinned slot.
+        impl_->drain_failed_copy();
+        throw;
+    }
 }
 uint64_t GpuProducer::generate_into(std::array<uint8_t, 32> const& plot_id,
     std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
@@ -940,7 +969,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         try { finish_stream(nullptr); } catch (...) {}
         try { context.release(); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
-        try { finish_stream(static_cast<cudaStream_t>(impl_->pool->copy_stream)); } catch (...) {}
+        impl_->drain_failed_copy();
         throw;
     }
 }

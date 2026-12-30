@@ -764,6 +764,7 @@ struct ResidentDevice {
     int phase = -1;
     resident::SharedWriter writer{};
     cudaStream_t download = nullptr;
+    cudaEvent_t previous_copy = nullptr;
 
     void end() { finish(phase); phase = -1; }
     void begin(char const* name)
@@ -859,6 +860,7 @@ struct ResidentDevice {
         auto* out = reinterpret_cast<uint32_t*>(a);
         uint64_t const n = 1u << cfg.k;
         CHECK(launch_xs_gen(cfg.plot_id.data(), cfg.k, false, in, in + cap, stream));
+        if (previous_copy) CHECK(cudaStreamWaitEvent(stream, previous_copy, 0));
         cub::DoubleBuffer<uint32_t> keys(in, out), values(in + cap, out + cap);
         size_t space = bytes;
         CHECK(radix_sort_pairs(scratch, space, keys, values, n, 0, cfg.k, stream));
@@ -994,8 +996,11 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     };
 
     // A dedicated output can double as the alternate packed-key buffer.
-    auto* const dedicated = pool.overlap_d2h
-        ? static_cast<uint64_t*>(pool.d_frags_dedicated) : nullptr;
+    auto* const dedicated = static_cast<uint64_t*>(pool.d_frags_dedicated);
+    // Only the radix sort needs B. Xs generation writes A and can already
+    // start while the preceding member transfers from B to pinned memory.
+    auto const previous_copy = pool.copy_stream && !dedicated
+        ? static_cast<cudaEvent_t>(pool.e_d2h_done) : nullptr;
     auto* d_t3 = reinterpret_cast<T3PairingGpu*>(pair_a);
     uint64_t t1_count, t2_count, t3_count;
     bool packed = false;
@@ -1005,6 +1010,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         ResidentDevice<decltype(begin_phase), decltype(end_phase)> device{
             cfg, stream, begin_phase, end_phase, d_count, d_sort_scratch, index_size, prefix};
         auto* counts = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_sort_scratch) + index_size);
+        device.previous_copy = previous_copy;
         auto const rows = resident::match(device, d_frags_out, reinterpret_cast<uint64_t*>(pair_a),
                                           storage, cap, 1u << cfg.strength,
                                           static_cast<uint64_t*>(d_sort_scratch), counts);
@@ -1027,6 +1033,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         end_phase(p_gen);
         int const p_xs_sort = begin_phase("Xs sort");
         {
+            if (previous_copy) CHECK(cudaStreamWaitEvent(stream, previous_copy, 0));
             cub::DoubleBuffer<uint32_t> keys(pair_a, pair_b);
             cub::DoubleBuffer<uint32_t> values(pair_a + cap, pair_b + cap);
             size_t sort_bytes = pool.sort_scratch_bytes;
@@ -1202,8 +1209,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         if (t3_count > cap) throw std::runtime_error("T3 overflow");
     }
 
-    // A dedicated destination enables D2H overlap; the existing evacuation
-    // event protects the actual sorted input until its copy finishes.
+    // The final radix pass can leave sorted fragments in either buffer.
     uint64_t* d_frags_in = reinterpret_cast<uint64_t*>(d_t3);
     if (output) {
         d_frags_out = output->destination(t3_count).data();
@@ -1214,7 +1220,6 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
     }
     uint64_t* d_frags_sorted = d_frags_out;
     int p_t3_sort = begin_phase("T3 sort");
-    bool sort_ended_in_dedicated = true;
     {
         cub::DoubleBuffer<uint64_t> dfrag(d_frags_in, d_frags_out);
         size_t sort_bytes = pool.sort_scratch_bytes;
@@ -1223,7 +1228,6 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
             dfrag,
             t3_count, /*begin_bit=*/0, /*end_bit=*/2 * cfg.k, stream));
         d_frags_sorted = dfrag.Current();
-        sort_ended_in_dedicated = (dfrag.Current() == d_frags_out);
     }
     end_phase(p_t3_sort);
 
@@ -1258,41 +1262,34 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         }
     }
     if (!output && !sink && t3_count > 0) {
-        if (pool.overlap_d2h && pool.copy_stream && pool.e_t3_sorted &&
-            pool.e_evacuated && pool.e_d2h_done)
-        {
-            auto e_t3  = static_cast<cudaEvent_t>(pool.e_t3_sorted);
-            auto e_evac = static_cast<cudaEvent_t>(pool.e_evacuated);
-            auto e_d2h = static_cast<cudaEvent_t>(pool.e_d2h_done);
-            auto cs    = static_cast<cudaStream_t>(pool.copy_stream);
-
-            CHECK(cudaEventRecord(e_t3, stream));
-            CHECK(cudaStreamWaitEvent(cs, e_t3, 0));
-
-            uint64_t const* d2h_src = d_frags_sorted;
-            if (!sort_ended_in_dedicated) {
-                int const p_evac = begin_phase("D2D stage T3 fragments", cs);
-                // Evacuate before the next plot reuses the input columns.
-                CHECK(cudaMemcpyAsync(d_frags_out,
-                                      const_cast<uint64_t*>(d_frags_sorted),
-                                      sizeof(uint64_t) * t3_count,
-                                      cudaMemcpyDeviceToDevice, cs));
+        if (pool.copy_stream) {
+            auto const sorted = static_cast<cudaEvent_t>(pool.e_t3_sorted);
+            auto const e_d2h = static_cast<cudaEvent_t>(pool.e_d2h_done);
+            auto const cs = static_cast<cudaStream_t>(pool.copy_stream);
+            if (!dedicated) {
+                // Both pairs have the same capacity. Keep the sorted one in
+                // B for the copy engine without staging a full member.
+                if (d_frags_sorted == pool.d_pair_a) std::swap(pool.d_pair_a, pool.d_pair_b);
+            } else if (d_frags_sorted != dedicated) {
+                int const p_evac = begin_phase("D2D stage T3 fragments");
+                CHECK(cudaMemcpyAsync(dedicated, d_frags_sorted, sizeof(uint64_t) * t3_count,
+                                      cudaMemcpyDeviceToDevice, stream));
                 end_phase(p_evac);
-                CHECK(cudaEventRecord(e_evac, cs));
-                d2h_src = d_frags_out;
-            } else {
-                // Uniform wait: record e_evacuated immediately after sort.
-                CHECK(cudaEventRecord(e_evac, cs));
+                d_frags_sorted = dedicated;
             }
-            // Next plot's default stream waits once on evacuation.
-            CHECK(cudaStreamWaitEvent(stream, e_evac, 0));
-
+            CHECK(cudaEventRecord(sorted, stream));
+            CHECK(cudaStreamWaitEvent(cs, sorted, 0));
             int const p_d2h = begin_phase("D2H copy T3 fragments (pinned)", cs);
-            CHECK(cudaMemcpyAsync(h_pinned_t3, d2h_src,
-                                  sizeof(uint64_t) * t3_count,
+            CHECK(cudaMemcpyAsync(h_pinned_t3, d_frags_sorted, sizeof(uint64_t) * t3_count,
                                   cudaMemcpyDeviceToHost, cs));
-            end_phase(p_d2h);
-            CHECK(cudaEventRecord(e_d2h, cs));
+            try {
+                end_phase(p_d2h);
+                CHECK(cudaEventRecord(e_d2h, cs));
+            } catch (...) {
+                // Without a completion event, keep the slot until DMA ends.
+                (void)cudaStreamSynchronize(cs);
+                throw;
+            }
             result.d2h_done_event = e_d2h;
             // The consumer waits for this event. Only profiling waits here.
         } else {
