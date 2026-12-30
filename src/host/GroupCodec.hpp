@@ -927,6 +927,54 @@ private:
         return finish_encode(uint16_t(old_members + new_members.size()), bit_count, previous, size_only);
     }
 
+    // Fresh compact k28 chunks can pack complete words from bit zero.
+    // compact_bounds checked every region and encode_impl reserved both arrays.
+    uint64_t encode_compact_28(MemberRegions members, uint64_t previous, size_t& bit_count)
+    {
+        static_assert(std::endian::native == std::endian::little);
+        constexpr unsigned field_bits = 28 + PlotGroupFile::PROOFS_PER_CHUNK_BITS;
+        constexpr unsigned low_bits = 28 - 8;
+        constexpr uint64_t low_mask = (1ull << low_bits) - 1;
+        auto* high = high_.data.get();
+        auto* low = low_.data.get();
+        uint64_t pending = 0;
+        unsigned used = 0;
+        for (size_t m = 0; m < members.size(); ++m)
+        {
+            auto const region = members[m];
+            uint64_t const offset = uint64_t(m) << field_bits;
+            bool first = true;
+            region.visit<field_bits>(0, region.size(), [&](uint64_t fragment)
+            {
+                uint64_t const current = fragment + offset;
+                uint64_t const delta = current - previous;
+                if (!delta && !first) return; // A zero first delta is a real symbol.
+                first = false;
+                previous = current;
+
+                uint64_t const upper = delta >> low_bits;
+                group_tools::require(upper < (64 - low_bits) * 178u, "unencodable group fragment delta");
+                uint32_t const quotient = uint32_t(upper) / 178u;
+                *high++ = uint8_t(uint32_t(upper) % 178u);
+                uint64_t const code = (((1ull << quotient) - 1) << low_bits) | (delta & low_mask);
+                pending |= code << used;
+                unsigned const next = used + low_bits + 1 + quotient;
+                if (next >= 64)
+                {
+                    std::memcpy(low, &pending, sizeof(pending));
+                    low += sizeof(pending);
+                    // Discard 64 - used bits without shifting by 64 on an exact fit.
+                    pending = (code >> 1) >> (63 - used);
+                }
+                used = next & 63;
+            });
+        }
+        high_.size = size_t(high - high_.data.get());
+        if (used) std::memcpy(low, &pending, bytes_for_bits(used));
+        bit_count = size_t(low - low_.data.get()) * 8 + used;
+        return previous;
+    }
+
     size_t encode_impl(uint64_t ordinal, std::span<uint8_t const> old_chunk,
         uint16_t old_members, MemberRegions new_members,
         bool size_only)
@@ -974,7 +1022,10 @@ private:
         reserve(high_, symbols);
         size_t low_size = bytes_for_bits(total_bits);
         if (!size_only) resize(low_, low_size);
-        previous = append_deltas(ordinal, old_members, new_members, previous, size_only, bit_count);
+        if (bounded && !size_only && !old_members && k_ == 28)
+            previous = encode_compact_28(new_members, previous, bit_count);
+        else
+            previous = append_deltas(ordinal, old_members, new_members, previous, size_only, bit_count);
         if (bounded)
         {
             group_tools::require(high_.size <= symbols && bit_count <= total_bits,

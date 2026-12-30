@@ -378,10 +378,7 @@ impl Controller {
             {
                 return Err("Reopen the farm and try again with a new request.".into());
             }
-            let key = format!(
-                "{:x}",
-                Sha256::digest(format!("{epoch}.{}.{request}", device.id))
-            );
+            let key = hex::encode(Sha256::digest(format!("{epoch}.{}.{request}", device.id)));
             if let Some(old) = self.jobs.lock().unwrap().outcome(&key) {
                 return Ok(json!({"outcome":old["outcome"]}));
             }

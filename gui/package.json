@@ -17,10 +17,11 @@
     "svelte": "^5.63.0"
   },
   "devDependencies": {
+    "@sveltejs/ts-content-mapper": "^0.2.2",
     "@sveltejs/vite-plugin-svelte": "^7.4.0",
     "@tauri-apps/cli": "^2.13.1",
     "svelte-check": "^4",
-    "typescript": "^6",
+    "typescript": "^7",
     "vite": "^8.4.6"
   }
 }
