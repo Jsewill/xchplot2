@@ -3955,22 +3955,66 @@ struct Producer
         // generation, but the recovery hash only needs the sealed member.
         // Keep its view valid until the codec task joins, including on
         // cancellation or a failed attempt at a higher GPU tier.
+        // One codec task extends the canonical prefix in member order, so
+        // a producer faster than the hash never waits for it between members.
         struct PendingHash
         {
+            std::mutex mutex;
+            std::deque<std::pair<uint16_t, group_grow::MemberView>> queued;
+            bool draining = false;
             std::future<void> ready;
             void finish() { if (ready.valid()) ready.get(); }
             ~PendingHash() { if (ready.valid()) ready.wait(); }
         } digest;
         auto hash_member = [&](uint16_t index)
         {
-            digest.ready = backend.cpu_scheduler->submit([this, hash, index, member = values.back().view()]
             {
-                group_grow::ConstructionTiming timing;
-                hash->append(member, [this] { check_cancel(args); });
-                timing.finish("member_hash", identity.params.get_plot_group_id(), identity.params.get_meta_group(),
-                              target, index, 1);
-            });
+                std::lock_guard lock(digest.mutex);
+                digest.queued.emplace_back(index, values.back().view());
+                if (digest.draining) return;
+            }
+            // The previous task has stopped taking members. Report its
+            // failure before another one starts on the same prefix.
+            digest.finish();
+            { std::lock_guard lock(digest.mutex); digest.draining = true; }
+            try
+            {
+                digest.ready = backend.cpu_scheduler->submit([this, hash, &digest]
+                {
+                    for (;;)
+                    {
+                        std::pair<uint16_t, group_grow::MemberView> next;
+                        {
+                            std::lock_guard lock(digest.mutex);
+                            if (digest.queued.empty()) { digest.draining = false; return; }
+                            next = digest.queued.front();
+                            digest.queued.pop_front();
+                        }
+                        try
+                        {
+                            group_grow::ConstructionTiming timing;
+                            hash->append(next.second, [this] { check_cancel(args); });
+                            timing.finish("member_hash", identity.params.get_plot_group_id(),
+                                          identity.params.get_meta_group(), target, next.first, 1);
+                        }
+                        catch (...)
+                        {
+                            std::lock_guard lock(digest.mutex);
+                            digest.queued.clear(); digest.draining = false;
+                            throw;
+                        }
+                    }
+                });
+            }
+            catch (...)
+            {
+                std::lock_guard lock(digest.mutex);
+                digest.queued.clear(); digest.draining = false;
+                throw;
+            }
         };
+        // Set while the pending member was generated without the hash.
+        bool pending_unhashed = false;
         bool considered_borrowed = false;
         auto admit_borrowed = [&](size_t remaining, uint64_t retained, uint64_t pending_allocation)
         {
@@ -3995,7 +4039,9 @@ struct Producer
                 values.push_back(pending->take(pending->ready.get()));
                 progress_generated(backend.progress);
                 Backend::report_compact_cpu(pending->index, pending->compact_cpu, pending->profile);
+                auto const index = pending->index;
                 pending.reset();
+                if (std::exchange(pending_unhashed, false)) hash_member(index);
             }
         };
 #endif
@@ -4075,9 +4121,27 @@ struct Producer
             {
                 bool const overlaps = pending &&
                     pending->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-                auto next = generate_pending(index, retained, hash, borrowed.gpu != nullptr, count + 1 == wanted, digest.ready);
+                // Hashing a packed transfer unpacks the member while its
+                // consumer holds the device slot, so a fast GPU waits for
+                // the digest. Seal the member first and let the digest
+                // follow on a codec worker. A raw transfer hashes its
+                // input as it arrives and gains nothing. Views stay valid
+                // only while the batch keeps its storage.
+                bool const defer_hash = hash && !borrowed.gpu && backend.gpu->packed_overlap_available() &&
+                    backend.generation_overlap && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap() &&
+                    values.capacity() >= wanted;
+                if (!defer_hash && pending_unhashed)
+                {
+                    // An inline digest must follow every queued member.
+                    finish_pending();
+                    digest.finish();
+                }
+                std::future<void> none;
+                auto next = generate_pending(index, retained, defer_hash ? nullptr : hash, borrowed.gpu != nullptr,
+                    count + 1 == wanted, defer_hash ? none : digest.ready);
                 finish_pending();
                 pending = std::move(next);
+                pending_unhashed = defer_hash;
                 if (overlaps) ++overlap_members;
             }
             else if (overlap_hash)
@@ -4109,8 +4173,8 @@ struct Producer
             if (borrow) break;
         }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
-        digest.finish();
         finish_pending();
+        digest.finish();
         borrowed.release();
 #endif
         size_t const added = values.size() - before;
