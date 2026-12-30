@@ -1749,6 +1749,20 @@ void indexed_members()
     };
     auto const canonical = contents(name + "/fresh.gplot");
     require(contents(name + "/cached.gplot") == canonical, "cached digest changed canonical output bytes");
+    for (bool overlap : {false, true})
+    {
+        auto local = config;
+        local.io_overlap = overlap;
+        local.workers = 3;
+        auto const path = name + (overlap ? "/local-overlap.gplot" : "/local-serial.gplot");
+        {
+            Engine engine(path, local, false, identity);
+            engine.confirm_identity();
+            auto const result = engine.append(moved);
+            require(result.accepted && result.fresh_single_pass, "compact append did not use fresh planning");
+        }
+        require(contents(path) == canonical, "worker-local compact encoding changed canonical bytes");
+    }
     auto compact_suffix = [&]
     {
         std::vector<Member> result;

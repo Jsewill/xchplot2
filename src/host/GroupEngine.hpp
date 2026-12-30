@@ -199,6 +199,8 @@ struct Plan
     uint64_t final_bytes = 0, peak_file_bytes = 0, workspace_bytes = 0;
     uint64_t minimum_peak_file_bytes = 0;
     uint64_t largest_chunk_bytes = 0;
+    // Used only within append(), while members and worker grants are unchanged.
+    uint64_t largest_fresh_work = 0;
     uint16_t new_members = 0;
     std::string reason;
     Header header{};
@@ -652,10 +654,11 @@ private:
             ready_.notify_one();
             thread_.join();
         }
-        std::future<std::unique_ptr<Window>> encode(uint64_t first, uint64_t count, uint64_t source)
+        std::future<std::unique_ptr<Window>> encode(uint64_t first, uint64_t count, uint64_t source,
+                                                     uint64_t compact_work = 0)
         {
-            std::packaged_task<std::unique_ptr<Window>()> task([this, first, count, source]
-            { return engine_.encode_owned(first, count, source, members_); });
+            std::packaged_task<std::unique_ptr<Window>()> task([this, first, count, source, compact_work]
+            { return engine_.encode_owned(first, count, source, members_, compact_work); });
             auto future = task.get_future();
             {
                 std::lock_guard lock(mutex_);
@@ -770,15 +773,16 @@ private:
     void replay(Record& record);
     void rewrite(Plan const& plan, Members members, Record& record);
     Result finish(Plan const& plan);
-    Result create(Plan& plan, Members members, Record& record);
-    Result apply_prepared(Plan& plan, Members members);
+    Result create(Plan& plan, Members members, Record& record, uint64_t compact_work = 0);
+    Result apply_prepared(Plan& plan, Members members, uint64_t compact_work = 0);
     template <typename Receive>
     std::optional<AppendResult> write_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
     struct FreshSpaceLimit { char const* reason = nullptr; uint64_t required = 0, available = 0; };
     bool admit_fresh_space(Plan& plan, uint64_t payload_end, FreshSpaceLimit* limit = nullptr);
     void initialize_prepared(Plan& plan);
     Result finish_fresh(Plan& plan, Record const& record);
-    std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin, Members members);
+    std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin,
+                                         Members members, uint64_t compact_work = 0);
     void retain_planned_window(uint64_t first, uint64_t source_begin, std::span<EncodedBlock const> blocks,
                                std::span<uint64_t const> sizes, std::array<uint8_t, 32> const& digest);
     uint64_t load_index(Header const& header, uint64_t bytes, std::vector<uint64_t>& sizes) const;
@@ -1903,6 +1907,7 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
         for (size_t i = 0; i < count; ++i)
         {
             admit_chunk(work[i]);
+            result.largest_fresh_work = std::max(result.largest_fresh_work, work[i]);
             if (!lower.empty()) minimum = grow_add(minimum, lower[i]);
             uint64_t const bound = result.sizes[first + i];
             if (bound > config_.window_bytes || !index.can_encode(bound) ||
@@ -2139,16 +2144,24 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     // plan_fresh already admitted every chunk before any encoder output
     // was borrowed. No caller can change the workers or members between
     // phases here. Public apply and resume repeat admission independently.
-    if (plan->accepted) result.result = apply_prepared(*plan, members);
+    if (plan->accepted)
+    {
+        // Only a local, immutable, compact batch can materialize each
+        // worker's input row directly from the admitted members.
+        uint64_t work = plan->fresh_single_pass && !config_.remote_encoder ? plan->largest_fresh_work : 0;
+        for (size_t i = 0; work && i < members.size(); ++i)
+            if (!members[i].compact() || !members[i].immutable_id()) work = 0;
+        result.result = apply_prepared(*plan, members, work);
+    }
     return result;
 }
 
-inline Result Engine::apply_prepared(Plan& plan, Members members)
+inline Result Engine::apply_prepared(Plan& plan, Members members, uint64_t compact_work)
 {
     config_.check_running();
     PhaseTimer timing(stats_, WorkPhase::encode, config_.progress);
     initialize_prepared(plan);
-    if (plan.fresh_single_pass) return create(plan, members, *record_);
+    if (plan.fresh_single_pass) return create(plan, members, *record_, compact_work);
     rewrite(plan, members, *record_);
     return finish(plan);
 }
@@ -2223,13 +2236,28 @@ inline void Engine::initialize_prepared(Plan& plan)
 }
 
 inline std::unique_ptr<Engine::Window> Engine::encode_owned(uint64_t first, uint64_t count,
-                                                         uint64_t source_begin, Members members)
+                                                         uint64_t source_begin, Members members, uint64_t compact_work)
 {
     auto window = std::make_unique<Window>();
     window->first = first;
     window->count = count;
     window->source_begin = source_begin;
     window->sizes.resize(size_t(count));
+    if (compact_work)
+    {
+        require(!source_begin && !identity_.old_members && first < old_sizes_.size() &&
+            count <= old_sizes_.size() - first && count <= task_limit(members.size()), "invalid compact window bounds");
+        window->regions.resize(std::min<size_t>(active_workers_, count) * members.size());
+        if (!encoder_) encoder_ = std::make_unique<ParallelEncoder>(identity_.header.k, active_workers_,
+            config_.codec_bytes, config_.cpu_scheduler);
+        auto const begin = std::chrono::steady_clock::now();
+        auto const blocks = encoder_->encode_fresh_compact(first, members, window->sizes, window->regions,
+                                                           compact_work, overlap_);
+        stats_.codec_ns += elapsed_ns(begin);
+        stats_.encode_chunks += count;
+        window->blocks.assign(blocks.begin(), blocks.end());
+        return window;
+    }
     auto const blocks = encode_window(first, count, source_begin,
         std::span<uint64_t const>(old_sizes_).subspan(size_t(first), size_t(count)), members,
         window->tasks, window->regions, window->sizes, false, true);
@@ -2260,12 +2288,30 @@ inline void Engine::tune_checkpoint(PackingCheckpointHistory& history, uint64_t 
     config_.checkpoint_bytes = history.select(config_.checkpoint_bytes, ceiling, remaining, true);
 }
 
-inline Result Engine::create(Plan& plan, Members members, Record& record)
+inline Result Engine::create(Plan& plan, Members members, Record& record, uint64_t compact_work)
 {
     ConstructionTiming payload(&stats_);
     uint64_t const chunks = old_sizes_.size();
     ConstructionTiming::Payload writes{chunks - record.remaining, record.remaining, record.new_frontier};
     uint64_t const payload_bound = record.target.chunk_index_offset;
+    // Reserve each lane against its worst admitted chunk. Skewed batches
+    // still fit. Neither the total codec grant nor the window cap increases.
+    uint64_t uniform = 0;
+    if (compact_work)
+    {
+        auto const base = ChunkCodec::estimate_base();
+        auto const lane = window_codec_bytes() / active_workers_;
+        require(compact_work > base && compact_work <= lane, "invalid compact work bound");
+        uniform = std::min<uint64_t>(task_limit(members.size()),
+                                     ((lane - base) / (compact_work - base)) * active_workers_);
+        require(uniform, "empty compact window");
+    }
+    auto batch_count = [&](uint64_t first)
+    {
+        if (!compact_work) return window_count(first, false, members);
+        config_.check_running();
+        return std::min(uniform, chunks - first);
+    };
     std::future<std::unique_ptr<Window>> pending;
     auto worker = overlap_ ? try_window_worker<WindowWorker>(*this, members) : nullptr;
     auto next = record;
@@ -2295,7 +2341,7 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
         bool const measure = observe && !first_payload;
         auto const window_start = measure ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto window = pending.valid() ? pending.get() :
-            encode_owned(first, window_count(first, false, members), 0, members);
+            encode_owned(first, batch_count(first), 0, members, compact_work);
         uint64_t const count = window->count;
         auto const sizes = std::span(plan.sizes).subspan(size_t(first), size_t(count));
         std::copy(window->sizes.begin(), window->sizes.end(), sizes.begin());
@@ -2303,10 +2349,10 @@ inline Result Engine::create(Plan& plan, Members members, Record& record)
         if ((worker || (observe && first_payload)) && first + count < chunks)
         {
             uint64_t const following = first + count;
-            following_count = window_count(following, false, members);
+            following_count = batch_count(following);
             if (worker)
             {
-                pending = worker->encode(following, following_count, 0);
+                pending = worker->encode(following, following_count, 0, compact_work);
                 ++stats_.overlap_windows;
             }
         }
