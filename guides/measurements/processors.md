@@ -6,6 +6,29 @@ Compare CPU-only runs at the same k, strength, output device and worker count. T
 
 ## Native CPU plotting
 
+### December 30 EPYC 7542
+
+On a 32-core EPYC 7542, automatic scheduling ran four CPU workers and
+averaged **7.98 s/plot** combined. Each worker finished a plot every
+30.2 to 32.6 s. A CPU-only group of ten took **124.66 s** to publish,
+or 12.47 s per member.
+
+| Job | Workers | Result | Peak resident RAM |
+|---|---:|---:|---:|
+| `bench -d cpu -n 4` | 4 (automatic) | 7.98 s/plot | 18.2 GiB |
+| `plot --group-members 10 -d cpu` | automatic | 124.66 s/group | 14.2 GiB |
+
+Both used the 0.19.0 native CUDA release on Linux at k28 and strength
+2, with 64 threads, 220 GiB of RAM and output to a RAM drive. The
+benchmark measured 13 plots after one warmup per worker. The group is
+one job, timed from process start through publication. Peak resident
+memory excludes the RAM drive.
+
+`bench -d cpu --cpu-workers max` did not complete on this host. It
+admitted 64 workers at 214.4 GiB of the 215.4 GiB available while the
+output also went to RAM, and 54 plots failed to allocate. Write to a
+disk or set `--max-host-ram` when using every core with RAM output.
+
 ### CPU plotting with a 3 to 4 GiB allowance
 
 The Ryzen 9 5950X needed three passes at 3 GiB. At 3,456 MiB it
