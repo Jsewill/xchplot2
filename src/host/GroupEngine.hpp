@@ -786,13 +786,24 @@ private:
     void rewrite(Plan const& plan, Members members, Record& record);
     Result finish(Plan const& plan);
     Result create(Plan& plan, Members members, Record& record, uint64_t compact_work = 0);
-    std::optional<Plan> size_fresh(Members members, uint64_t* rejected_minimum);
-    Result apply_prepared(Plan& plan, Members members, uint64_t compact_work = 0, std::future<void>* digest = nullptr);
+    // Sizing can decline a batch or return a moved plan while its last
+    // member is being hashed. Keep the task and its result with append.
+    struct FreshAppend
+    {
+        MemberBatchHash const* prefix;
+        bool local_compact = false;
+        std::array<uint8_t, 32> digest{};
+        std::future<void> ready;
+        explicit FreshAppend(MemberBatchHash const* hash) : prefix(hash) {}
+        ~FreshAppend() { if (ready.valid()) ready.wait(); }
+    };
+    std::optional<Plan> size_fresh(Members members, uint64_t* rejected_minimum, FreshAppend* fresh = nullptr);
+    Result apply_prepared(Plan& plan, Members members, FreshAppend* fresh = nullptr);
     template <typename Receive>
     std::optional<AppendResult> write_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
     struct FreshSpaceLimit { char const* reason = nullptr; uint64_t required = 0, available = 0; };
     bool admit_fresh_space(Plan& plan, uint64_t payload_end, FreshSpaceLimit* limit = nullptr);
-    void initialize_prepared(Plan& plan, std::future<void>* digest = nullptr);
+    void initialize_prepared(Plan& plan, FreshAppend* fresh = nullptr);
     Result finish_fresh(Plan& plan, Record const& record);
     std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin,
                                          Members members, uint64_t compact_work = 0);
@@ -1893,7 +1904,7 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     return result;
 }
 
-inline std::optional<Plan> Engine::size_fresh(Members members, uint64_t* rejected_minimum)
+inline std::optional<Plan> Engine::size_fresh(Members members, uint64_t* rejected_minimum, FreshAppend* fresh)
 {
     if (rejected_minimum) *rejected_minimum = 0;
     config_.check_running();
@@ -1912,9 +1923,21 @@ inline std::optional<Plan> Engine::size_fresh(Members members, uint64_t* rejecte
     size_t const chunks = old_sizes_.size();
     result.sizes.resize(chunks);
     ConstructionTiming sizing;
+    auto* const scheduler = config_.cpu_scheduler.get();
+    if (fresh && !config_.remote_encoder)
+    {
+        // prepare_members has finished with the digest cache. Only sealed
+        // inputs can share their rows with both readers.
+        fresh->local_compact = true;
+        for (size_t i = 0; fresh->local_compact && i < members.size(); ++i)
+            fresh->local_compact = members[i].compact() && members[i].immutable_id();
+        if (fresh->local_compact && fresh->prefix && fresh->prefix->size() < members.size() &&
+            scheduler && scheduler->can_overlap())
+            fresh->ready = scheduler->submit([this, members, fresh]
+            { fresh->digest = digest_members(members, fresh->prefix); });
+    }
     // The encoder is still idle. Use its admitted task space to measure
     // disjoint chunk ranges and keep admission in original chunk order.
-    auto* const scheduler = config_.cpu_scheduler.get();
     size_t const lanes = scheduler && scheduler->can_overlap()
         ? std::min<size_t>({active_workers_, scheduler->workers(), chunks, max_tasks}) : 1;
     // Bound cancellation latency to at most max_tasks member regions per lane.
@@ -2212,13 +2235,20 @@ inline Result Engine::apply(Plan& plan, Members members)
 
 inline AppendResult Engine::append(Members members, MemberBatchHash const* hash, bool reject_window)
 {
+    FreshAppend fresh(hash);
     std::optional<Plan> plan;
     try
     {
         uint64_t minimum = 0;
-        plan = size_fresh(members, &minimum);
+        plan = size_fresh(members, &minimum, &fresh);
         if (minimum) return {false, false, minimum, minimum, "final output exceeds capacity", {}};
-        if (!plan) plan = this->plan(members, hash);
+        if (!plan)
+        {
+            // Exact planning prepares the members again and consults the
+            // same digest cache. Return its ownership before falling back.
+            if (fresh.ready.valid()) fresh.ready.get();
+            plan = this->plan(members, hash);
+        }
     }
     catch (UnencodableChunkSize const& error)
     {
@@ -2240,44 +2270,25 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     // phases here. Public apply and resume repeat admission independently.
     if (plan->accepted)
     {
-        // Only a local, immutable, compact batch can materialize each
-        // worker's input row directly from the admitted members.
-        uint64_t work = plan->fresh_single_pass && !config_.remote_encoder ? plan->largest_fresh_work : 0;
-        for (size_t i = 0; work && i < members.size(); ++i)
-            if (!members[i].compact() || !members[i].immutable_id()) work = 0;
-        // Only fresh, immutable inputs can overlap the remaining digest
-        // with allocation. No recovery record may precede its completion.
-        std::future<void> digest;
-        struct Drain
-        {
-            std::future<void>& task;
-            ~Drain() { if (task.valid()) task.wait(); }
-        } drain{digest};
-        if (plan->fresh_single_pass)
-        {
-            auto bind = [this, members, hash, &target = plan->members_digest]
-            { target = digest_members(members, hash); };
-            if (work && hash && hash->size() < members.size() &&
-                config_.cpu_scheduler && config_.cpu_scheduler->can_overlap())
-                digest = config_.cpu_scheduler->submit(bind);
-            else bind();
-        }
-        result.result = apply_prepared(*plan, members, work, digest.valid() ? &digest : nullptr);
+        if (plan->fresh_single_pass && !fresh.ready.valid())
+            plan->members_digest = digest_members(members, hash);
+        result.result = apply_prepared(*plan, members, plan->fresh_single_pass ? &fresh : nullptr);
     }
     return result;
 }
 
-inline Result Engine::apply_prepared(Plan& plan, Members members, uint64_t compact_work, std::future<void>* digest)
+inline Result Engine::apply_prepared(Plan& plan, Members members, FreshAppend* fresh)
 {
     config_.check_running();
     PhaseTimer timing(stats_, WorkPhase::encode, config_.progress);
-    initialize_prepared(plan, digest);
-    if (plan.fresh_single_pass) return create(plan, members, *record_, compact_work);
+    initialize_prepared(plan, fresh);
+    if (plan.fresh_single_pass)
+        return create(plan, members, *record_, fresh && fresh->local_compact ? plan.largest_fresh_work : 0);
     rewrite(plan, members, *record_);
     return finish(plan);
 }
 
-inline void Engine::initialize_prepared(Plan& plan, std::future<void>* digest)
+inline void Engine::initialize_prepared(Plan& plan, FreshAppend* fresh)
 {
     auto saved = std::make_unique<Record>();
     std::memcpy(saved->magic.data(), "XCHPLOT2GROWv1\0\0\0", saved->magic.size());
@@ -2322,7 +2333,11 @@ inline void Engine::initialize_prepared(Plan& plan, std::future<void>* digest)
     try
     {
         require(file_io::resize_file(fd_, file_io::Offset(plan.peak_file_bytes)) == 0, "cannot extend allocated construction file");
-        if (digest) digest->get();
+        if (fresh && fresh->ready.valid())
+        {
+            fresh->ready.get();
+            plan.members_digest = fresh->digest;
+        }
         saved->members_digest = plan.members_digest;
         checkpoint(*saved);
     }

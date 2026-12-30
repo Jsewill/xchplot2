@@ -1937,6 +1937,19 @@ void indexed_members()
         moved[i] = builder.finish();
     }
     hash.truncate(1);
+    // With room for the exact encoding but not the conservative fresh
+    // bound, the second planner must take back the digest cache first.
+    {
+        auto local = config;
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(local.workers);
+        local.capacity_bytes = canonical.size() + 2 * local.window_bytes;
+        auto const path = name + "/prefix-exact.gplot";
+        Engine engine(path, local, false, identity);
+        engine.confirm_identity();
+        auto const result = engine.append(moved, &hash);
+        require(result.accepted && !result.fresh_single_pass && contents(path) == canonical,
+                "fresh sizing fallback with a partial digest changed canonical bytes");
+    }
     // Only the digest can run off-thread with one encoding lane. Cancel it
     // before the first checkpoint, then retry on the very same engine.
     {
