@@ -108,9 +108,6 @@ struct Config
     bool io_overlap = true;
     bool release_cache = false;
     bool private_output = false;
-#ifdef XCHPLOT2_CUDA_AJ
-    bool preallocate_batch = false;
-#endif
     // Persist an identity before a farm admits another speculative writer.
     bool identify_new_output = false;
     unsigned workers = 1;
@@ -564,6 +561,10 @@ public:
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
     int& publication_handle() { return fd_; }
     void confirm_identity();
+#ifdef XCHPLOT2_CUDA_AJ
+    static constexpr uint64_t early_output_bytes = 9792ull << 20;
+    void reserve_fresh_output();
+#endif
     Stats const& stats() const { return stats_; }
     // Set between operations. Backward rewriting reports the first durably
     // consumed chunk after its codec readers have stopped borrowing that tail.
@@ -1006,26 +1007,6 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
 #endif
         if (created_ && config_.identify_new_output) fresh_header_bytes_ = sizeof(Header) + initial->memo.size();
         discover(allow_resume, initial);
-#ifdef XCHPLOT2_CUDA_AJ
-        if (created_ && !allow_resume && initial && !identity_.old_members && identity_.header.k == 28 &&
-            config_.preallocate_batch && config_.private_output && !config_.remote_encoder &&
-            growth_filesystem(fd_) == TMPFS_MAGIC &&
-            !cow_filesystem_ && config_.capacity_bytes >= (10ull << 30) && allocation.f_frsize &&
-            allocation.f_bavail >= (12ull << 30) / allocation.f_frsize &&
-            uint64_t(info.st_size) <= fresh_header_bytes_)
-        {
-            // KEEP_SIZE leaves the original EOF intact. No nonzero credit on error.
-            try {
-                constexpr uint64_t bytes = 9792ull << 20;
-                warm_space_ = std::async(std::launch::async, [fd = fd_]() -> uint64_t {
-                    int status;
-                    do { status = file_io::allocate_file(fd, file_io::keep_size, 0, file_io::Offset(bytes)); }
-                    while (status && errno == EINTR);
-                    return status ? 0 : bytes;
-                });
-            } catch (std::system_error const&) {}
-        }
-#endif
     }
     catch (...)
     {
@@ -1039,6 +1020,31 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
         throw;
     }
 }
+#ifdef XCHPLOT2_CUDA_AJ
+inline void Engine::reserve_fresh_output()
+{
+    if (!created_ || identity_.pending || identity_.old_members || !config_.private_output ||
+        config_.remote_encoder || cow_filesystem_ || config_.capacity_bytes < (10ull << 30) ||
+        warm_space_.valid() || warm_bytes_ || growth_filesystem(fd_) != TMPFS_MAGIC) return;
+    file_io::Space allocation{};
+    if (file_io::space_fd(fd_, &allocation) || !allocation.f_frsize ||
+        allocation.f_bavail < (12ull << 30) / allocation.f_frsize) return;
+
+    // KEEP_SIZE leaves the original EOF intact. No credit on failure.
+    try
+    {
+        warm_space_ = std::async(std::launch::async, [fd = fd_]() -> uint64_t {
+            int status;
+            do { status = file_io::allocate_file(fd, file_io::keep_size, 0, file_io::Offset(early_output_bytes)); }
+            while (status && errno == EINTR);
+            return status ? 0 : early_output_bytes;
+        });
+    }
+    catch (std::system_error const&) {}
+    catch (std::bad_alloc const&) {}
+}
+#endif
+
 inline Engine::~Engine()
 {
     if (fd_ >= 0)

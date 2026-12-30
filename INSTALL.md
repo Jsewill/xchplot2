@@ -898,12 +898,13 @@ The plot format, verifier and persistent file size are unchanged.
 For the tested setup, use a private tmpfs directory with room for the
 outputs and construction workspace. Pass `--batch-members 10`,
 `--construction incremental`, `--member-storage compact`,
-`--generation-overlap auto` and `--io-overlap on`. On a fresh local K28
-job with at least 12 GiB free on tmpfs, the profile can reserve 9792 MiB
-of the output early while generation runs. The reservation counts against
-filesystem space and consumes host memory in addition to process buffers.
-Size the tmpfs and host RAM accordingly. Compare results with both flags
-off on your own card before using this profile for longer runs.
+`--generation-overlap auto` and `--io-overlap on`. For a fresh local k28
+strength-2 GPU group, the profile can reserve 9,792 MiB of output early.
+It does this only when all ten members fit in one batch, tmpfs has at least
+12 GiB free and available RAM covers both the workspace and reservation.
+Otherwise the writer reserves space at the usual time. Output on tmpfs
+uses RAM in addition to the process budget. Compare results with both
+flags off on your own card before using this profile for longer runs.
 
 Both CMake builds fetch the pinned `pos2-chip` and mdns sources.
 To use local copies, add `-DPOS2_CHIP_DIR=/path/to/pos2-chip` and

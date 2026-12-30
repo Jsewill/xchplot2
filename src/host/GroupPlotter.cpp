@@ -5001,10 +5001,6 @@ group_grow::Config configuration(Arguments const& args, uint64_t capacity, uint6
     config.io_overlap = args.io_overlap;
     config.release_cache = args.cache_release;
     config.private_output = !args.migration_stage;
-#ifdef XCHPLOT2_CUDA_AJ
-    config.preallocate_batch = args.batch == 10 && args.io_overlap && !args.protected_resources &&
-        args.member_storage == "compact" && args.construction == "incremental" && !args.resume && !has_compute(args);
-#endif
     config.cancelled = args.cancelled;
     require(caller_fixed < args.max_ram, "caller metadata exceeds --max-host-ram");
     config.memory_limit_bytes = args.max_ram - caller_fixed;
@@ -6858,6 +6854,36 @@ uint64_t allocated_bytes(fs::path const& path)
     return product(uint64_t(value.st_blocks), 512);
 }
 
+#ifdef XCHPLOT2_CUDA_AJ
+// --batch-members is only a ceiling. A tmpfs reservation consumes real RAM
+// alongside every new member, the generator and the writer's workspace.
+bool early_output_fits(std::string_view mode, uint64_t maximum, size_t wanted,
+                       uint64_t workspace, std::optional<uint64_t> available)
+{
+    return mode == "gpu" && maximum == 10 && wanted == 10 && available && workspace <= *available &&
+        group_grow::Engine::early_output_bytes <= *available - workspace;
+}
+
+void reserve_compact_output(Construction& engine, Producer const& producer, uint64_t maximum, size_t wanted)
+{
+#if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+    auto const& args = producer.args;
+    if (!engine.incremental || !producer.backend.gpu || producer.fixture || args.batch != 10 ||
+        !args.io_overlap || args.protected_resources || args.member_storage != "compact" ||
+        args.construction != "incremental" || args.resume || has_compute(args) ||
+        producer.identity.params.get_k() != 28 || producer.identity.params.get_strength() != 2) return;
+    auto const member = member_storage_bound(args, producer.identity);
+    auto const generation = std::max(producer.next_peak(0),
+        sum(producer.backend.gpu->host_borrowed_generation_peak_bytes(), member));
+    auto const workspace = sum(producer.fixed, sum(generation, product(wanted - 1, member)));
+    if (early_output_fits(producer.backend.mode, maximum, wanted, workspace, available_host_bytes()))
+        engine.incremental->reserve_fresh_output();
+#else
+    (void)engine; (void)producer; (void)maximum; (void)wanted;
+#endif
+}
+#endif
+
 // Retained members and their descriptors grow together. Resolve the admitted
 // batch bound before reserving the engine's per-member tables; exact producer
 // and engine admission still handle unusually large members and recovery.
@@ -8220,6 +8246,9 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
                 group_grow::WorkerGenerationWindow generation = work_horizon(metrics.members, wanted);
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
                 generation.private_singleton = std::move(terminal_private);
+#endif
+#ifdef XCHPLOT2_CUDA_AJ
+                if (!metrics.members && wanted) reserve_compact_output(engine, producer, maximum, wanted);
 #endif
                 metrics.generated_members += producer.fill(incoming, uint16_t(metrics.members), size_t(wanted), prefetched.resident_bytes(),
                     hash.get(), &borrowed, fixture ? "loading fixture member " : "generating " + backend->mode + " member ",
@@ -28417,6 +28446,9 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 task.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
             task.members.reserve(wanted);
             require(task.members.capacity() <= d.batch_cap, "destination batch exceeds admitted metadata capacity");
+#ifdef XCHPLOT2_CUDA_AJ
+            if (!farm && !first && wanted) reserve_compact_output(*d.engine, producer, d.maximum, wanted);
+#endif
             d.metrics.generated_members += producer.fill(task.members, first, wanted, other_held, task.hash.get(), &task.lease,
                 assignment(d).label() + ": generating " + backend->mode + " member ", [&]
                 {
