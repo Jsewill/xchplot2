@@ -34,7 +34,7 @@ qrcodegen = "1.8"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "net", "io-util"] }
 dirs = "7"
 tempfile = "3"
-base64 = "0.22"
+base64 = "0.23"
 url = "2"
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-no-provider", "json"] }

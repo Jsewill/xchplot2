@@ -5094,7 +5094,7 @@ version = "0.19.0"
 dependencies = [
  "async-stream",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "dirs",
  "getrandom 0.3.4",
  "hyper",
