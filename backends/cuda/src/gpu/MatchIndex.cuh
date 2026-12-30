@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/CompactMatchIndex.hpp"
 #include "gpu/XsKernel.cuh"
 #include "host/PlotParameters.hpp"
 #include "host/PoolSizing.hpp"
@@ -12,6 +13,10 @@
 namespace pos2gpu {
 
 struct T1MatchParams;
+
+template<class Offset>
+inline constexpr bool exact_match_offsets =
+    std::is_same_v<Offset, uint32_t> || std::is_same_v<Offset, uint16_t>;
 
 __host__ __device__ inline uint32_t matching_section(uint32_t section, int bits)
 {
@@ -88,9 +93,9 @@ cudaError_t prepare_match_index(Params const& p, Row const* sorted, uint64_t tot
 // Each row owns the targets strictly after its predecessor and through
 // its own key. Duplicates own an empty interval. The extra row writes the
 // trailing gap and end offset, including when the entire range is empty.
-template<class Row>
+template<class Row, class Word>
 __global__ void index_targets(Row const* sorted, uint64_t row_start, uint64_t const* offsets,
-                              uint32_t bucket, uint32_t count, int target_bits, uint32_t* index)
+                              uint32_t bucket, uint32_t count, int target_bits, Word* index)
 {
     uint64_t const lo = offsets[bucket], hi = offsets[bucket + count];
     uint32_t const base = bucket << target_bits;
@@ -98,13 +103,21 @@ __global__ void index_targets(Row const* sorted, uint64_t row_start, uint64_t co
     for (uint64_t j = lo + blockIdx.x * blockDim.x + threadIdx.x; j <= hi; j += gridDim.x * blockDim.x) {
         uint32_t const first = j == lo ? 0 : match_info(sorted[j - row_start - 1]) - base + 1;
         uint32_t const last = j == hi ? targets : match_info(sorted[j - row_start]) - base;
-        for (uint32_t i = first; i <= last; ++i) index[i] = static_cast<uint32_t>(j);
+        for (uint32_t i = first; i <= last; ++i) {
+            if constexpr (std::is_same_v<Word, uint16_t>) {
+                compact_match_index::store(index, targets + 1, i, uint32_t(j), uint32_t(lo),
+                                           compact_match_index::needs_full_width(hi));
+            } else {
+                index[i] = static_cast<uint32_t>(j);
+            }
+        }
     }
 }
 
-// T2 and T3 share the same 32-bit index kernels, instantiated in T2Kernel.cu.
+// T2 and T3 share the index kernels for 32-bit rows, instantiated in T2Kernel.cu.
 extern template __global__ void compute_match_offsets(uint32_t const*, uint64_t, int, uint32_t, uint64_t*);
 extern template __global__ void index_targets(uint32_t const*, uint64_t, uint64_t const*, uint32_t, uint32_t, int, uint32_t*);
+extern template __global__ void index_targets(uint32_t const*, uint64_t, uint64_t const*, uint32_t, uint32_t, int, uint16_t*);
 
 // The coarse table stays live for the entire plot phase. The remaining
 // storage holds either a global prefix index or a batch of exact offsets.
@@ -131,15 +144,23 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
         uint32_t const section = begin / keys;
         uint32_t const right = matching_section(section, p.num_section_bits) * keys + begin % keys;
         uint32_t const count = std::min({end - begin, keys / 4, keys - begin % keys});
-        if (!reuse_targets || count != end - begin) {
-            unsigned const groups = (count << p.num_match_target_bits) / 256 + 1;
-            index_targets<<<groups, 256, 0, stream>>>(
-                sorted, row_start, offsets, right, count, p.num_match_target_bits, exact);
-            if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
-        }
+        auto run = [&](auto* targets) -> cudaError_t {
+            if (!reuse_targets || count != end - begin) {
+                unsigned const groups = (count << p.num_match_target_bits) / 256 + 1;
+                index_targets<<<groups, 256, 0, stream>>>(
+                    sorted, row_start, offsets, right, count, p.num_match_target_bits, targets);
+                if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
+            }
+            launch(dim3(blocks, count), offsets, targets, begin, begin + count);
+            return cudaGetLastError();
+        };
+
+        // For k28 strength 2, one bucket fills the exact directory. Keep
+        // the representation stable when later launches reuse that bucket.
+        bool const compact = p.k == 28 && p.strength == 2 && count == 1;
+        auto const err = compact ? run(reinterpret_cast<uint16_t*>(index)) : run(exact);
+        if (err != cudaSuccess) return err;
         reuse_targets = false;
-        launch(dim3(blocks, count), offsets, exact, begin, begin + count);
-        if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
         begin += count;
     }
     return cudaSuccess;
@@ -149,10 +170,17 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
 // range, without allocating the exact table or losing repeated keys.
 template<class Offset, class Row, class Visit>
 __device__ __forceinline__ void visit_matches(
-    Offset const* index, Row const* sorted, uint64_t row_start, uint32_t right_bucket,
+    Offset const* index, uint64_t const* offsets, Row const* sorted, uint64_t row_start, uint32_t right_bucket,
     int target_bits, int fine_bits, uint32_t target, Visit visit)
 {
-    if constexpr (std::is_same_v<Offset, uint32_t>) {
+    if constexpr (std::is_same_v<Offset, uint16_t>) {
+        uint32_t const stride = (1u << target_bits) + 1;
+        uint32_t const base = uint32_t(offsets[right_bucket]);
+        bool const wide = compact_match_index::needs_full_width(offsets[right_bucket + 1]);
+        uint32_t const first = compact_match_index::load(index, stride, target, base, wide);
+        uint32_t const last = compact_match_index::load(index, stride, target + 1, base, wide);
+        for (uint32_t r = first; r < last; ++r) visit(r - row_start);
+    } else if constexpr (std::is_same_v<Offset, uint32_t>) {
         uint32_t const i = (blockIdx.y << target_bits) | target;
         uint32_t const end = index[i + 1];
         for (uint32_t r = index[i]; r < end; ++r) visit(r - row_start);

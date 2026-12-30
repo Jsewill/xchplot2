@@ -70,6 +70,12 @@ if(NOT XCHPLOT2_BACKEND STREQUAL "cuda")
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
 endif()
 
+if(XCHPLOT2_BACKEND STREQUAL "cuda")
+    add_executable(compact_match_index_test backends/cuda/tools/parity/compact_match_index_test.cpp)
+    target_include_directories(compact_match_index_test PRIVATE ${_xchplot2_backend_include})
+    target_compile_features(compact_match_index_test PRIVATE cxx_std_20)
+endif()
+
 # host_spill_policy_test — the host-RAM disk-offload budget policy. Same
 # argument as the two above: HostRamPolicy is pure integer arithmetic with no
 # SYCL/CUDA/device probe, so every branch is reachable here on any machine.

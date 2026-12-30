@@ -230,6 +230,15 @@ void synthetic()
             require(codec.scan(ordinal, encoded, 1) == encoded.size() &&
                     codec.encoded_size(ordinal, encoded, 1, {}) == encoded.size(),
                     "wide field decoding or sizing differs");
+            if (k == 28)
+            {
+                CompactMemberBuilder wide_builder(k, fields.size());
+                wide_builder.append(fields);
+                auto const wide_member = wide_builder.finish();
+                auto const region = wide_member.view().region(ordinal);
+                require(region.validated_deltas(k) && copy(codec.encode(ordinal, {}, 0, {&region, 1})) == encoded,
+                        "maximum-width compact encoding differs from raw input");
+            }
             // Vary the previous member's final byte alignment. Each small
             // delta adds k - 7 bits, an odd number for every supported k.
             auto prior = first;
@@ -857,6 +866,37 @@ void compact_regions()
                     codec.encoded_size(chunk, canonical, 1, {&region, 1}) == combined.size() &&
                     copy(codec.output()) == combined,
                     "compact bounds changed combined bytes, append bytes, or size-only output");
+        }
+        if (k == 28)
+        {
+            // Exercise a zero first delta, duplicates, non-word-aligned
+            // regions and cross-word tails with typical K28 chunk sizes.
+            std::vector<uint64_t> rows;
+            for (auto chunk : samples)
+            {
+                for (uint64_t i = 0; i < 64; ++i)
+                {
+                    rows.push_back(chunk * range + i * ((range - 1) / 63));
+                    if (i == 0 || i == 31 || i == 63) rows.push_back(rows.back());
+                }
+            }
+            CompactMemberBuilder group_builder(k, rows.size());
+            group_builder.append(rows);
+            auto const member = group_builder.finish();
+            for (size_t i = 0; i < samples.size(); ++i)
+            {
+                auto const raw_region = std::span<uint64_t const>(rows).subspan(i * 67, 67);
+                auto const region = member.view().region(samples[i]);
+                for (size_t count : {1, 2, 10, 11, 72, 128})
+                {
+                    std::vector<std::span<uint64_t const>> raw_group(count, raw_region);
+                    std::vector<FragmentRegion> packed_group(count, region);
+                    auto const reference = copy(codec.encode(samples[i], {}, 0, raw_group));
+                    require(copy(codec.encode(samples[i], {}, 0, packed_group)) == reference &&
+                            codec.encoded_size(samples[i], {}, 0, packed_group) == reference.size(),
+                            "fresh compact group chunk differs from raw input");
+                }
+            }
         }
         rejects([&] { packed.view().region(chunks); });
         rejects([&] { packed.view().region(0, 1, 1); });
