@@ -17,8 +17,40 @@ directory in **one** example below.
 
 With one worker, this measures ten plots after one warmup. With several,
 the workers share a queue. Use `-v` to see the count each one completed.
-For a real fill, compare [seconds per newly published member](dashboard.md#read-the-operations-view).
-That includes group assembly and publication.
+To include assembly and publication, [time a group of ten](#time-a-group-of-ten).
+During a real fill, compare [seconds per newly published member](dashboard.md#read-the-operations-view).
+
+## Time a group of ten
+
+This Linux example measures **one finished k28 group at strength 2**.
+It uses the [RTX 5090 comparison](measurements/gpus.md#hashing-members-after-the-transfer)
+input. You need no keys and the test file cannot be farmed.
+
+Check free space with `df -h /dev/shm`. The file alone takes 9.22 GiB,
+in addition to plotting memory and working space. On a smaller machine,
+replace `/dev/shm` with a directory on the drive you want to measure.
+For CPU plotting, replace `gpu0` with `cpu`.
+
+```bash
+(
+  set -e
+  dir=$(mktemp -d /dev/shm/xchplot2.XXXXXXXX)
+  echo "Benchmark directory $dir"
+  id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  printf '28 2 0 0 gplot-v2-grouped %s "" "%s" trial.gplot 10\n' "$id" "$dir" > "$dir/job.tsv"
+  time xchplot2 batch "$dir/job.tsv" --devices gpu0 --no-progress
+  printf '842f1abc52271cc60aebb47e79f48feb753a067b96f34920eb0a4cd325a755b4  %s\n' "$dir/trial.gplot" | sha256sum -c -
+  xchplot2 verify "$dir/trial.gplot" --full --trials 12
+  rm -- "$dir/trial.gplot" "$dir/job.tsv"
+  rmdir -- "$dir"
+)
+```
+
+Divide the `real` time in seconds by ten to get **seconds per member**.
+It includes startup, generation, assembly and publication. The checksum,
+proof checks and cleanup run afterward. If a command fails, inspect the
+printed directory before removing it. Add `--phase-timing on` to the
+`batch` command to see where the time went.
 
 ## Verify a plot
 

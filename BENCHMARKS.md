@@ -188,6 +188,9 @@ Choose a device from `xchplot2 devices -v` and an output directory on the storag
 xchplot2 bench --devices gpu0 -k 28 -s 2 -n 10 --warmup 1 -o /mnt/plots
 ```
 
+For **one file with ten members**, [run the grouped comparison](guides/verify-and-bench.md#time-a-group-of-ten).
+It includes startup, assembly and publication and checks the finished file.
+
 Record whether the farm was running, the output filesystem, available memory and the chosen tier. For an actual `fill`, use the Operations view or the final summary. Record the members newly published, elapsed time and any members inherited on resume. [Benchmark controls and output](guides/verify-and-bench.md#benchmark-a-device)
 
 ## Earlier CPU comparisons

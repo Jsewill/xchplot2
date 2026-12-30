@@ -46,8 +46,10 @@ Each time averages jobs built from the same commit with and without
 the change, run in alternating order with `batch --devices gpu0
 --phase-timing on` on the same synthetic input: four jobs before
 (34.67 to 35.26 s) and three after (28.47 to 28.56 s). All outputs
-were 9,899,041,114 bytes with SHA-256 `842f1abc…a755b4`, the digest
-of the CPU raw-member run in the pull request that preceded this one.
+were 9,899,041,114 bytes with SHA-256 `842f1abc…a755b4`, matching
+the raw-member CPU run in [MattHintz’s group writer change](https://github.com/Jsewill/xchplot2/pull/71).
+[DaOneLuna contributed the hash change and measurements](https://github.com/Jsewill/xchplot2/pull/72).
+[Run the same ten-member input](../verify-and-bench.md#time-a-group-of-ten).
 The phase rows come from one job of each build.
 
 The digest is now the longest stage after generation. It finishes
@@ -58,8 +60,7 @@ transfer, which hashes its input as it arrives, and its time did not
 change (45.66 and 46.12 s before, 45.67 and 45.84 s after).
 
 On a RAM drive, reserving the 10 GiB output took another 4.1 s in
-`fallocate` before the first write. Disk filesystems reserve blocks
-without touching them, so expect this only with RAM output.
+`fallocate` before the first write. Reservation time varies by filesystem.
 
 ## December 26 Tiny with limited RAM and VRAM
 
