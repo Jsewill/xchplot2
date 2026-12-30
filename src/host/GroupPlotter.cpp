@@ -6673,7 +6673,7 @@ group_grow::ConstructionModeChoice admitted_construction(Arguments const& args, 
 // the destination. Only the work left to stage spends scratch write credit.
 uint64_t external_staging_writes(Identity const& identity, group_grow::Config const& config,
     group_grow::ExternalConfig const& layout, uint16_t current, uint16_t maximum, uint16_t batch,
-    uint64_t extra, std::span<group_grow::ConstructionRun const> existing = {})
+    uint64_t extra, bool resident_input, std::span<group_grow::ConstructionRun const> existing = {})
 {
     if (current >= maximum) return 0;
     if (!current) existing = {};
@@ -6683,6 +6683,17 @@ uint64_t external_staging_writes(Identity const& identity, group_grow::Config co
     auto const retained = std::min(config.capacity_bytes, product(run, batches));
     uint64_t const expected = sum(product(2, retained), extra);
     auto const inputs = layout.packing_inputs ? layout.packing_inputs : layout.fan_in;
+    if (resident_input && !extra && !current && maximum != UINT16_MAX && batches <= inputs)
+    {
+        // A local batch produces one run. If all fit the final reader set,
+        // balance() never copies them. Space for two sets of live runs is
+        // still reserved separately. Count even the normally resident last
+        // batch, but charge the short first batch only for its own members.
+        auto const first = group_grow::construction_initial_batch(maximum, batch);
+        auto const data = sum(external_run_bound(identity, first), product(batches - 1, run));
+        auto const overhead = group_grow::ExternalEngine::staging_overhead_bytes(uint8_t(identity.params.get_k()), layout);
+        return std::min(expected, sum(data, product(batches, overhead)));
+    }
     if (existing.size() + batches <= inputs) return expected;
     auto const member = static_cast<long double>(run) / batch;
     auto const work = group_grow::construction_external_forecast(uint8_t(identity.params.get_k()), config,
@@ -6736,7 +6747,8 @@ std::optional<group_grow::ExternalConfig> temporary_grant(group_grow::ScratchPoo
             }
         }
         if (!minimum) return {};
-        if (limited && optional_scratch && config.scratch_writes->remaining() < desired)
+        // The reader grant below determines whether staging needs a merge.
+        if (limited && optional_scratch && config.scratch_writes->remaining() < minimum)
         {
             reason = ScratchRefusal::write_limit;
             return {};
@@ -6764,7 +6776,8 @@ std::optional<group_grow::ExternalConfig> temporary_grant(group_grow::ScratchPoo
         if (limited) check_traffic.fits = [&](group_grow::ExternalConfig& layout, uint64_t pending)
         {
             auto const incoming = desired - 2 * retained;
-            auto const expected = external_staging_writes(identity, config, layout, 0, maximum, batch, incoming);
+            auto const expected = external_staging_writes(identity, config, layout, 0, maximum, batch, incoming,
+                !input && !pool_contributions && !pool_packed);
             // Explicit external construction and required streamed input can
             // start with one run's credit once earlier writers have drained.
             auto const left = config.scratch_writes->remaining();
@@ -7215,7 +7228,7 @@ bool prepare_successor(GroupSuccessor& next, Arguments const& args, Backend& bac
     if (auto const& traffic = next.scratch->write_forecast)
     {
         auto const expected = external_staging_writes(next.requested, cfg, *next.scratch, 0,
-            next.maximum, batch, traffic->incoming);
+            next.maximum, batch, traffic->incoming, !receive_task_bytes);
         if (!pool.admit_writes(owner, expected, args.construction == "auto")) return cancel();
     }
     uint64_t const workspace = memory(batch);
@@ -7740,7 +7753,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
                     else if (count < batch)
                     {
                         auto const writes = external_staging_writes(identity, config, *scratch, 0,
-                            maximum, count, scratch->write_forecast->incoming);
+                            maximum, count, scratch->write_forecast->incoming, !has_compute(args));
                         if (!scratch_pool->admit_writes(0, writes, true))
                         {
                             scratch_refusal = ScratchRefusal::write_limit;
@@ -25141,7 +25154,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto admit_writes = [&](bool optional)
         {
             auto const expected = external_staging_writes(d.requested, cfg, *d.scratch, uint16_t(d.metrics.members),
-                d.maximum, batch, d.scratch->write_forecast->incoming, d.execution_runs);
+                d.maximum, batch, d.scratch->write_forecast->incoming, !input_required && !pooled_generation, d.execution_runs);
             return scratch_pool->admit_writes(d.scratch_owner, expected, optional);
         };
         // Reader buffers and current RAM pressure can shrink the batch
@@ -26969,7 +26982,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     // existing ones. Include it before admitting another lane.
                     auto& traffic = *d.scratch->write_forecast;
                     traffic.revise(external_staging_writes(d.requested, d.engine->config, *d.scratch,
-                        uint16_t(d.metrics.members), d.maximum, 1, traffic.incoming, d.execution_runs));
+                        uint16_t(d.metrics.members), d.maximum, 1, traffic.incoming, false, d.execution_runs));
                 }
                 // Prepared and compressed inputs can write directly through
                 // the external engine after a new member grant is durable.

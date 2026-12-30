@@ -427,11 +427,18 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     require(!choose(true, 1, true) && refusal == ScratchRefusal::write_limit &&
         !choose(true, 1) && refusal == ScratchRefusal::write_limit && config.capacity_bytes == full,
         "automatic scratch ignored repeated merge writes or shrank the destination to bypass the allowance");
+    // Four resident batches need one set of writes, even when the grant
+    // leaves room to hold the source and destination of a possible merge.
+    config.scratch_writes = std::make_shared<ScratchWriteBudget>(full);
+    require(choose(true, 32, true).has_value(), "preview charged a merge the final readers avoid");
     auto first = choose(true, 32);
-    require(first && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == 2 * full,
+    require(first && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == full,
         "four runs that pack directly were refused or a preview charged the write allowance");
-    auto const wide = external_staging_writes(id, config, *first, 0, 128, 32, 0);
-    auto const narrow = external_staging_writes(id, config, *first, 0, 128, 1, 0);
+    auto const wide = external_staging_writes(id, config, *first, 0, 128, 32, 0, true);
+    auto const narrow = external_staging_writes(id, config, *first, 0, 128, 1, 0, true);
+    require(wide > 4 * external_run_bound(id, 32) && wide <= full &&
+        external_staging_writes(id, config, *first, 0, 128, 32, 0, false) > full,
+        "direct scratch estimate lost the checkpoint overhead or discounted incoming worker runs");
     require(limited.admit_writes(0, wide, true) && !limited.admit_writes(0, narrow, true) &&
         first->write_forecast->remaining() == wide && narrow > 2 * full,
         "RAM pressure changed the batch without repricing its scratch traffic");
@@ -443,7 +450,7 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     };
     require(!second(true, true) && refusal == ScratchRefusal::write_limit &&
         !second(true) && refusal == ScratchRefusal::write_limit &&
-        !second(false) && refusal == ScratchRefusal::write_limit && config.scratch_writes->remaining() == 2 * full,
+        !second(false) && refusal == ScratchRefusal::write_limit && config.scratch_writes->remaining() == full,
         "concurrent outputs spent the same scratch allowance");
     limited.release_scratch_after_cleanup(0);
     require(second(true).has_value(), "unused write forecast survived scratch cleanup");

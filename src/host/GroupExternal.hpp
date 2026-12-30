@@ -238,6 +238,7 @@ public:
                                        MemoryPhase phase, uint16_t batch_members = 1);
     static uint64_t read_buffer_bytes(uint8_t k, Config const& config, ExternalConfig const& external);
     static uint64_t metadata_bytes(uint8_t k, ExternalConfig const& external);
+    static uint64_t staging_overhead_bytes(uint8_t k, ExternalConfig const& external);
     static bool scratch_overlap(uint64_t window, ExternalConfig const& external)
     {
         return external.scratch.size() > 1 && external.scratch.size() <= max_runs &&
@@ -1134,6 +1135,13 @@ inline uint64_t ExternalEngine::metadata_bytes(uint8_t k, ExternalConfig const& 
     // Immutable staging summaries are physically reserved in scratch instead.
     return multiply(2, grow_add(checkpoint_buffer_bytes(external),
         multiply(PlotGroupFile::getChunkCountForK(k), sizeof(uint64_t))));
+}
+inline uint64_t ExternalEngine::staging_overhead_bytes(uint8_t k, ExternalConfig const& external)
+{
+    // Each append can replace its scratch summary and create segment headers
+    // up to the descriptor limit shared by all live runs and summaries.
+    return grow_add(multiply(PlotGroupFile::getChunkCountForK(k), sizeof(Summary)),
+        multiply(descriptor_limit(external), segment_header_bytes));
 }
 inline ExternalEngine::MemoryLayout::MemoryLayout(ExternalConfig const& external)
     : checkpoint_bytes(checkpoint_buffer_bytes(external)),
