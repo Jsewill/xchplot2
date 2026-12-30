@@ -1,55 +1,7 @@
-// SpillEngine.hpp — host-RAM disk-offload: generalized overlapped/
-// double-buffered spill.
-//
-// (User-facing shape: the README's "Host RAM and disk-offload"; the budget
-// policy that selects what lands here is HostRamPolicy.hpp.) Two cooperating
-// pieces:
-//
-//   SpillEngine — ONE per pipeline invocation. Owns the background I/O
-//     worker pool, the TWO ping-pong staging windows (64 MiB pinned
-//     total), and a single monotonic ticket space. EVERY spilled
-//     table shares this one engine, so the pinned staging cost stays
-//     fixed at 64 MiB no matter how many tables spill — that is the
-//     whole point of the generalization over P1.5's per-table windows.
-//
-//   SpillBuffer — one per spilled table (h_t1_meta, h_t3, ...). Owns
-//     ONLY a TempFile (its own on-disk backing) plus its element size;
-//     it holds no windows and no threads. All of its device<->disk
-//     traffic flows through the shared engine's windows. The spilled
-//     tables have disjoint access phases (h_t1_meta in T1, h_t3 in T3),
-//     so the shared windows are never contended; the per-slot / drain
-//     waits serialize any cross-table op and preserve the exact
-//     byte-for-byte semantics of the original single-table path — the
-//     ping-pong cursor and slot tickets are shared, so a deferred write
-//     always lands before its window is repopulated, across tables too.
-//
-// Semantics (unchanged from P1.5, now table-agnostic):
-//   - WRITES are DEFERRED + ping-pong: D2H into a free window (wait),
-//     hand it to the pool for pwrite, return. The pwrite overlaps the
-//     caller's next kernel. A window is not reused until its prior op
-//     completes (per-slot wait).
-//   - READS are double-buffered: drain pending writes, then pipeline
-//     pread(chunk+1) with H2D(chunk).
-//   - The streaming-partition source-tile read (T1 sort) is driven via
-//     SpillTileReader (see gpu/SpillTileReader.hpp), also double-buffered.
-//   - A drain() barrier lands all outstanding writes before a re-read.
-// Each table is selected by the host RAM budget policy in BatchPlotter.
-//
-// WHY THIS IS A HEADER AND NOT PART OF GpuPipeline.cpp
-// ----------------------------------------------------
-// It used to be an anonymous-namespace struct inside a 5000-line SYCL
-// translation unit, which made it unreachable by any test. That is backwards
-// relative to risk: the ticket protocol below is the code most able to produce
-// a SILENTLY wrong plot — a wait that returns before its own data lands hands
-// back another chunk's bytes over a range SpillCoverage considers written, and
-// no end-to-end hash can attribute that. Meanwhile the pieces that DID have
-// tests (interval arithmetic, budget arithmetic, canaries) are the ones whose
-// failures are loud.
-//
-// The only things the engine needed from SYCL were two staging allocations and
-// a blocking device<->host copy, so those are injected as SpillHostOps.
-// GpuPipeline.cpp supplies the USM implementation; spill_engine_test supplies a
-// std::memcpy one and hammers the protocol with no GPU present.
+// One engine serves all spilled tables in a pipeline. Two shared 32 MiB
+// windows let device copies overlap file I/O without pinning more memory
+// for each table. A table owns its TempFile and tracks its written ranges.
+// The engine owns both windows, their tickets and the worker threads.
 
 #pragma once
 
@@ -78,13 +30,8 @@
 
 namespace pos2gpu {
 
-// The engine's whole dependency on the GPU stack, which is two allocations and
-// one blocking copy. Implemented over SYCL USM in the pipeline and over plain
-// memcpy in the test.
-//
-// `copy_blocking` MUST have completed when it returns: the caller immediately
-// hands the window to an I/O thread (write path) or to the consumer (read
-// path), and an outstanding async copy would be a data race against both.
+// CUDA and SYCL provide pinned staging and synchronous transfers. A copy
+// must finish before the caller hands the window to a worker or consumer.
 struct SpillHostOps {
     virtual ~SpillHostOps() = default;
 
@@ -99,54 +46,20 @@ struct SpillHostOps {
 };
 
 struct SpillEngine {
-    // 32 MiB per window. TWO windows = 64 MiB pinned resident, SHARED by
-    // all spilled tables. Each window also bounds the streaming-partition
-    // source tile (32 MiB / 8 B = 4M u64 entries), see SpillBuffer.
     static constexpr uint64_t kStageBytes = 32ULL << 20;
-    // TWO windows, and four was MEASURED not to be worth it (2026-08-02).
-    // The triple partition needs a u64 and a u32 tile resident together, so it
-    // consumes both windows and has no cross-tile prefetch; four windows would
-    // let tile t+1 load while tile t partitions. Built, byte-parity clean,
-    // A/B'd at k=28 Tiny over 3 reps: spill stall 8.08 s (4 windows) vs 8.45 s
-    // (2) — a 0.37 s difference against a 0.81-1.43 s spread, i.e. nothing.
-    // The mechanism explains it: ONE I/O worker thread served the engine, and
-    // both preads of a pair are already submitted before either is waited on,
-    // so the queue is 2 deep and the worker never idled. A deeper queue cannot
-    // make a serial worker faster. The lever for the ~17%-of-wall spill stall
-    // is I/O PARALLELISM, not more windows — and 64 MiB of extra pinned
-    // staging is the wrong thing to spend on the tier that exists because RAM
-    // is scarce.
-    //
-    // That parallelism is now here, and it deliberately did NOT come from more
-    // worker threads pulling whole jobs off the queue. The number of jobs that
-    // can be in flight is bounded by kNumWindows, not by the worker count:
-    // every caller waits for a window before reusing it, so with two windows
-    // at most two jobs exist at once and a pool of eight threads would leave
-    // six idle. Splitting each JOB across the workers by byte range is not
-    // bounded that way — see kPartBytes and worker_loop.
+    // The streaming partition can need a u64 tile and a u32 tile together.
+    // Split each I/O across workers instead of pinning more windows.
     static constexpr int      kNumWindows = 2;
 
-    // Smallest slice of a job worth handing to its own thread. A job is cut
-    // into one part per worker, floored at this size: at the default two
-    // threads a full 32 MiB chunk becomes two 16 MiB pwrites, and the floor
-    // only binds on the tail chunk of a table (or at high thread counts,
-    // where it caps the split at kStageBytes/kPartBytes = 8 parts). All parts
-    // of a job read the SAME window at disjoint byte ranges, which is safe
-    // without any extra staging memory, and is the whole reason this beats
-    // adding windows. Below a few MiB the syscall and wake-up overhead stops
-    // being worth it, and the tail chunk should not be shredded into slivers.
+    // A full window at the default two workers uses two 16 MiB slices.
+    // Avoid splitting small tails just to wake more threads.
     static constexpr size_t   kPartBytes = 4ull << 20;
 
     SpillHostOps*     ops = nullptr;
     uint8_t*          win[kNumWindows] = {};   // byte windows; typed by SpillBuffer
 
     enum class Op { Write, Read };
-    // A byte range of one JOB, which is what a worker actually executes. A job
-    // is the caller-visible unit of I/O — window `slot` <-> `file` at
-    // `off_bytes` — and is atomic from the caller's point of view: its ticket
-    // completes only when every part of it has. `win_off` is the offset inside
-    // the window; the file offset is the job's plus the same amount, so parts
-    // are disjoint in both spaces.
+    // Disjoint slices of the same window and file share a completion ticket.
     struct Part { Op op; int slot; pos2gpu::TempFile* file;
                   uint64_t file_off; size_t win_off; size_t bytes;
                   uint64_t ticket; };
@@ -165,106 +78,32 @@ struct SpillEngine {
     // ticket completes when its entry reaches zero.
     std::unordered_map<uint64_t, unsigned> parts_left;
     uint64_t                next_ticket = 0;         // last enqueued
-    // Completion is no longer monotonic in ticket order: N workers finish
-    // parts of different jobs in whatever order the kernel schedules them, so
-    // job 7 can land before job 6. `done_upto` is the watermark below which
-    // EVERY ticket is complete, and `done_above` holds the completed tickets
-    // that are still above it. is_done() answers for any single ticket.
-    //
-    // Getting this wrong is not a performance bug. The old code's
-    // `done_ticket >= target` meant "my job is done" only because one FIFO
-    // worker made completion order equal enqueue order; with a pool it would
-    // mean "some LATER job is done", a wait that returns before its own data
-    // has landed, and a silently wrong plot.
+    // A later ticket can finish first. Only tickets up to the watermark
+    // and the individual completions above it are safe to consume.
     uint64_t                done_upto = 0;
     std::set<uint64_t>      done_above;
     uint64_t                slot_ticket[kNumWindows] = {};  // last job ENQUEUED against each window
-    // Last job the worker actually COMPLETED into each window, and the
-    // ticket a reader is waiting to consume from it. These exist because
-    // wait_slot() waits on slot_ticket[slot] — the LATEST job queued for
-    // that window, not the one the caller is about to read. The two are
-    // the same only while callers consume each window before resubmitting
-    // to it. If that discipline ever breaks, wait_slot() returns happily
-    // and hands back a DIFFERENT chunk's bytes: the range is fully written,
-    // so SpillCoverage sees nothing wrong, and the result is a silently
-    // wrong plot. wait_ticket() below turns that into a hard error for one
-    // integer compare, so it stays on in release builds.
+    // A window can be refilled after its read completed. A reader must
+    // check the ticket whose bytes it needs, even for a fully written range.
     uint64_t                win_last_done[kNumWindows]   = {};
     uint64_t                pending_ticket[kNumWindows]  = {};
     int                     write_slot = 0;          // ping-pong cursor for writes (SHARED across tables)
     std::string             io_error;                // first worker error, re-raised on wait/drain
     bool                    overlap = true;          // the fixture can exercise synchronous I/O
-    // The verification fixture round-trips every written chunk (pread it back
-    // into the other window and memcmp) before moving on. Debug only — it
-    // serialises the pipeline. This exists to split "the spill I/O itself
-    // corrupts data" from "the spill only perturbs the timing of a bug that
-    // lives elsewhere", which no amount of end-to-end plot hashing can
-    // distinguish. Throws on the first mismatch, naming file+offset.
+    // Tests can serialize and round-trip writes or stretch I/O to expose races.
     bool                    verify  = false;
     uint64_t                verified_chunks = 0;
-    // Tests can delay a worker by a specified number of microseconds before
-    // each job. Race amplification, debug only. Every ordering rule in here is
-    // "the main thread must not touch a window / a file range until the I/O
-    // thread has finished with it"; stretching each I/O turns any violation of
-    // that from a rare timing coincidence into a near-certain one. A fault
-    // that reproduces under delay and stops reproducing after a fix is much
-    // stronger evidence than a soak at the natural ~5% rate.
     unsigned                io_delay_us = 0;
     uint64_t                blocked_ns = 0;          // wall the main thread spent stalled on disk I/O (this plot)
-    // Bytes this plot actually moved to and from the temp dir. Counted in the
-    // worker after the syscall returns, so they are I/O that happened, not
-    // I/O that was planned.
-    //
-    // They exist because the modelled figure was wrong and nothing caught it:
-    // the budget message assumed every spilled table is written once and read
-    // once, when the meta tables are sorted IN PLACE and make five passes. A
-    // user sizing an NVMe's endurance from that was told about half the truth.
-    // HostRamPolicy now models the passes per table, but a model that mirrors
-    // control flow in another TU can drift silently — so the run reports what
-    // it really did, and the two can be compared.
+    // Count completed I/O, including rewrites by the in-place sorts.
     std::atomic<uint64_t>   bytes_written{0};
     std::atomic<uint64_t>   bytes_read{0};
-    // StreamingPinnedScratch::quiet — the stall line below is per PLOT, so on
-    // a long batch it is the noisiest thing the pipeline emits. Suppressed
-    // under -q; the verification tally is not, because asking for the
-    // verify pass IS asking for its verdict.
     bool                    quiet   = false;
-    // Workers in the pool. --spill-io-threads overrides; 1 restores the
-    // single serial worker exactly (one part per job, FIFO), which is the A/B
-    // arm for any measurement here.
-    int                     num_io_threads = kDefaultIoThreads;
-
-    // TWO, and four was measured not to beat it. k=28 Tiny, --max-host-ram
-    // min, 6 reps per arm, spill stall in seconds:
-    //
-    //   1 thread   mean 7.925   sigma 0.607   (7.22 .. 8.60)
-    //   2 threads  mean 6.620   sigma 0.562   (5.95 .. 7.64)
-    //   4 threads  mean 6.858   sigma 0.407   (6.41 .. 7.58)
-    //
-    // 1 -> 2 is -1.305 s, -16.5%. Quoted as "about 2.2 sigma" when it landed,
-    // which undersells it: that compares the difference of MEANS against a
-    // single arm's sample spread. The two-sample statistic is
-    // 1.305 / sqrt(0.607^2/6 + 0.562^2/6) = 3.86, and every 2-thread rep but
-    // one sits below every 1-thread rep. 2 -> 4 is 0.238 s in the WRONG
-    // direction (0.84 by the same statistic), i.e. nothing.
-    //
-    // CAVEAT ON PROVENANCE: these reps were taken on a box whose GPU was not
-    // idle. The spill stall is disk-bound so the ranking is unlikely to move,
-    // but the absolute seconds are not a clean baseline — re-measure before
-    // quoting them anywhere user-facing.
-    //
-    // That ceiling is the same one the four-window experiment hit (see
-    // kNumWindows), and it is consistent: this NVMe stops rewarding
-    // concurrency somewhere around two outstanding operations, so neither
-    // more windows nor more threads buys a third. Anyone testing on a device
-    // with a deeper sweet spot — a RAID, a datacentre drive — should try
-    // --spill-io-threads higher and measure before assuming it helps.
-    static constexpr int    kDefaultIoThreads = 2;
+    int                     num_io_threads;
 
     SpillEngine(SpillHostOps& ops_, bool quiet_)
-        : ops(&ops_), quiet(quiet_)
+        : ops(&ops_), quiet(quiet_), num_io_threads(pos2gpu::plot_runtime_options().spill_io_threads)
     {
-        num_io_threads = pos2gpu::plot_runtime_options().spill_io_threads;
         io_threads.reserve(num_io_threads);
         try {
             for (auto& window : win)
@@ -315,16 +154,11 @@ private:
 public:
     // ---- completion bookkeeping (call with `mtx` held) ----
 
-    // Has this specific ticket completed? Not "has anything at least this
-    // recent completed" — with a worker pool those are different questions,
-    // and only this one is safe to consume data on.
     bool is_done_locked(uint64_t ticket) const {
         return ticket <= done_upto || done_above.count(ticket) != 0;
     }
 
-    // Record a completed ticket and slide the watermark over any run of
-    // completions that now sits directly above it. Keeps `done_above` bounded
-    // by the number of jobs actually in flight, which is at most kNumWindows.
+    // Advance over the contiguous run that starts just above the watermark.
     void mark_done_locked(uint64_t ticket) {
         done_above.insert(ticket);
         while (done_above.erase(done_upto + 1) != 0) ++done_upto;
@@ -377,15 +211,8 @@ public:
         }
     }
 
-    // Enqueue one disk op against window `slot` targeting `file`. The
-    // window MUST already be safe to touch (caller did wait_slot + D2H
-    // for writes; the read path enqueues only into a window whose last
-    // H2D has completed).
-    //
-    // Split across the pool by byte range. The parts touch disjoint ranges of
-    // both the window and the file, so they need no coordination with each
-    // other — the only thing that has to be atomic is the TICKET, which
-    // completes when the last part does.
+    // The caller must have finished copying to or from this window.
+    // All parts must land before the ticket completes, including on error.
     uint64_t enqueue(Op op, int slot, pos2gpu::TempFile* file,
                      uint64_t off_bytes, size_t bytes) {
         std::lock_guard<std::mutex> lk(mtx);
@@ -490,9 +317,7 @@ public:
     }
 };
 
-// One spilled table. Owns its TempFile + element size; borrows the
-// shared SpillEngine for all windows/threads/tickets. Method names match
-// the original single-table object so the call sites are unchanged.
+// Each buffer borrows the engine, which must outlive it.
 struct SpillBuffer {
     SpillEngine*      eng  = nullptr;
     pos2gpu::TempFile file;                          // mkstemp+unlink; honors --temp-dir
@@ -511,18 +336,8 @@ struct SpillBuffer {
     SpillBuffer(SpillBuffer const&)            = delete;
     SpillBuffer& operator=(SpillBuffer const&) = delete;
 
-    // Queued jobs hold a RAW pointer to `file`. Destroying this buffer with a
-    // deferred pwrite still in the queue would hand an I/O thread a dangling
-    // TempFile — a use-after-free that would read as data corruption. Every
-    // present call site happens to drain first (the reads do it implicitly);
-    // draining here makes that a property of the type instead of an unwritten
-    // rule the next caller has to know.
-    //
-    // Draining here is itself only safe while the engine outlives the buffer.
-    // The pipeline declares the engine FIRST and the buffers after, so
-    // reverse-order destruction of those locals gets it right — an ordering
-    // nothing in the type system enforces, which is why spill_engine_test
-    // pins it.
+    // Queued operations hold a pointer to file. Wait for deferred writes
+    // before destroying it, including when unwinding a failed plot.
     ~SpillBuffer() {
         if (!eng) return;
         try { eng->drain(); } catch (...) { /* dtor: late I/O errors are lost */ }
