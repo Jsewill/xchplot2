@@ -1118,6 +1118,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
 
         t2_count = read_match_count(q, d_count, "T2 match count");
         if (t2_count > cap) throw std::runtime_error("T2 overflow");
+        if (device_output && device_output->try_release) device_output->try_release(device_output->context);
 
         int p_t2_sort = phases.begin("T2 sort");
         if (staged_keys) {

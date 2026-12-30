@@ -877,34 +877,18 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         throw std::logic_error("GPU producer member overlap is unavailable");
     OutputWallTimings wall(impl_->profile, "generation-device-output", impl_->next_profile_member());
     BorrowedFragments const lease({}, impl_->handoff.borrowed());
-    auto release = [&] { if (before_wait) std::exchange(before_wait, {})(); };
+    detail::DeviceOutputContext context{*impl_, wall, before_wait};
     if (!impl_->transfer)
     {
-        if (impl_->handoff.pending()) release();
+        if (impl_->handoff.pending()) context.release();
         wall.slot_wait_ns += impl_->finish_output(wall.member);
         impl_->prepare_tiled_output();
     }
     pos2gpu::GpuDeviceFragmentOutput output;
     output.pinned_count = impl_->transfer_data() + impl_->payload_window().size();
-    struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
-    output.try_release = [](void* opaque)
-    {
-        auto& context = *static_cast<Context*>(opaque);
-        if (!context.impl.handoff.try_finish()) return false;
-        context.before_wait();
-        return true;
-    };
-    output.acquire = [](void* opaque, uint64_t count)
-    {
-        auto& context = *static_cast<Context*>(opaque);
-        auto& impl = context.impl;
-        if (count > impl.capacity)
-            throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
-        context.before_wait();
-        context.wall.slot_wait_ns += impl.finish_output(context.wall.member);
-        return std::span<uint64_t>{impl.device_output, impl.capacity};
-    };
+    output.try_release = decltype(context)::try_release;
+    output.acquire = decltype(context)::acquire;
     try
     {
         auto const result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, output);
@@ -954,7 +938,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         // both streams and that consumer before exposing the failure or reuse.
         // Preserve the original generation/callback error if cleanup also fails.
         try { finish_stream(nullptr); } catch (...) {}
-        try { release(); } catch (...) {}
+        try { context.release(); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
         try { finish_stream(static_cast<cudaStream_t>(impl_->pool->copy_stream)); } catch (...) {}
         throw;

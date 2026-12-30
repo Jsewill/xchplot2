@@ -82,6 +82,39 @@ private:
     std::atomic<bool> borrowed_{false};
     std::shared_future<uint64_t> pending_;
 };
+
+// Both backends poll on the generating thread. Only a completed transfer
+// can hand its member to the hash worker before the T3 destination is needed.
+template<class Producer, class Timings>
+struct DeviceOutputContext
+{
+    Producer& producer;
+    Timings& wall;
+    std::function<void()>& before_wait;
+
+    void release() { if (before_wait) std::exchange(before_wait, {})(); }
+
+    static bool try_release(void* opaque)
+    {
+        auto& context = *static_cast<DeviceOutputContext*>(opaque);
+        auto& handoff = context.producer.handoff;
+        if (!handoff.pending()) return true;
+        if (!handoff.try_finish()) return false;
+        context.release();
+        return true;
+    }
+
+    static std::span<uint64_t> acquire(void* opaque, uint64_t count)
+    {
+        auto& context = *static_cast<DeviceOutputContext*>(opaque);
+        auto& impl = context.producer;
+        if (count > impl.capacity)
+            throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
+        context.release();
+        context.wall.slot_wait_ns += impl.finish_output(context.wall.member);
+        return {impl.device_output, impl.capacity};
+    }
+};
 } // namespace detail
 
 // Only grouped generation can use the pool. Keep the streaming choices

@@ -351,17 +351,16 @@ void member_output(std::span<uint64_t const> source)
     struct Destination
     {
         group_grow::detail::OutputHandoff& handoff;
-        std::span<uint64_t> slot;
-        std::promise<void>& next_generated;
-    } destination{handoff, device_slot, next_generated};
-    pos2gpu::GpuDeviceFragmentOutput output{&destination,
-        [](void* opaque, uint64_t)
-        {
-            auto& destination = *static_cast<Destination*>(opaque);
-            destination.next_generated.set_value();
-            destination.handoff.finish();
-            return destination.slot;
-        }};
+        uint64_t* device_output;
+        size_t capacity;
+        uint64_t finish_output(uint64_t) { handoff.finish(); return 1; }
+    } destination{handoff, device_slot.data(), device_slot.size()};
+    struct Timings { uint64_t member = 0, slot_wait_ns = 0; } wall;
+    std::function<void()> notify = [&] { next_generated.set_value(); };
+    group_grow::detail::DeviceOutputContext slot{destination, wall, notify};
+    pos2gpu::GpuDeviceFragmentOutput output{&slot, decltype(slot)::acquire};
+    output.try_release = decltype(slot)::try_release;
+    require(!output.try_release(output.context) && notify, "busy output released its CPU grant at T2");
     controller = std::async(std::launch::async, [&]
     {
         next_generated_future.get();
@@ -371,6 +370,7 @@ void member_output(std::span<uint64_t const> source)
     });
     auto const reused = output.destination(source.size());
     controller.get();
+    require(!notify && wall.slot_wait_ns == 1, "acquisition failed to release or charge the wait");
     require(pending.get() == source.size() && reentry_rejected && reused.data() == device_slot.data(),
             "member output count, thread ownership or slot reuse changed");
     require(std::equal(source.begin(), source.end(), transfers.received.begin(), transfers.received.end()),
@@ -396,13 +396,22 @@ void member_output(std::span<uint64_t const> source)
             "member consumer error escaped before its transfers drained");
     auto recovered = handoff.launch([&] { return uint64_t(source.size()); });
     recovered.wait();
-    require(handoff.try_finish() && !handoff.pending(), "completed output slot still busy");
+    unsigned notifications = 0;
+    notify = [&] { ++notifications; };
+    require(output.try_release(output.context) && !handoff.pending() && notifications == 1,
+            "completed output did not start its consumer at T2");
+    require(output.destination(source.size()).data() == device_slot.data() && notifications == 1,
+            "T3 repeated an earlier handoff");
+    notify = [&] { ++notifications; };
+    require(output.try_release(output.context) && notifications == 1, "unused slot released its CPU grant early");
+    rejects([&] { output.destination(device_slot.size() + 1); });
+    require(notifications == 1, "invalid output count triggered a handoff");
     require(recovered.get() == source.size(), "failed member prevented drained slot reuse");
 
     auto failed_transfer = handoff.launch([]() -> uint64_t { throw std::runtime_error("failed transfer"); });
     failed_transfer.wait();
-    rejects([&] { (void)handoff.try_finish(); });
-    require(handoff.try_finish(), "reported transfer error prevented slot reuse");
+    rejects([&] { (void)output.try_release(output.context); });
+    require(output.try_release(output.context) && notifications == 1, "failed transfer was handed off as ready");
 
     pos2gpu::GpuDeviceFragmentOutput no_acquire{};
     rejects([&] { no_acquire.destination(source.size()); });

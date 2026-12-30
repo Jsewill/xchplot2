@@ -161,10 +161,10 @@ struct GpuDeviceFragmentOutput {
 #ifdef XCHPLOT2_NATIVE_CUDA
     // Optional pinned word reserved for the generating thread alone.
     uint64_t* pinned_count = nullptr;
-    // The pool's dedicated output can double as T2 sort space once its
-    // consumer has finished. Never wait for it here. acquire still runs at T3.
-    bool (*try_release)(void* context) = nullptr;
 #endif
+    // A completed transfer can start hashing at T2. Native CUDA can also
+    // borrow the idle slot for sorting. T3 still calls acquire in either case.
+    bool (*try_release)(void* context) = nullptr;
 
     void validate() const
     {
