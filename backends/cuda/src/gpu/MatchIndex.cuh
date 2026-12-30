@@ -114,9 +114,10 @@ __global__ void index_targets(Row const* sorted, uint64_t row_start, uint64_t co
     }
 }
 
-// T2 and T3 share the same 32-bit index kernels, instantiated in T2Kernel.cu.
+// T2 and T3 share the index kernels for 32-bit rows, instantiated in T2Kernel.cu.
 extern template __global__ void compute_match_offsets(uint32_t const*, uint64_t, int, uint32_t, uint64_t*);
 extern template __global__ void index_targets(uint32_t const*, uint64_t, uint64_t const*, uint32_t, uint32_t, int, uint32_t*);
+extern template __global__ void index_targets(uint32_t const*, uint64_t, uint64_t const*, uint32_t, uint32_t, int, uint16_t*);
 
 // The coarse table stays live for the entire plot phase. The remaining
 // storage holds either a global prefix index or a batch of exact offsets.
@@ -154,13 +155,10 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
             return cudaGetLastError();
         };
 
-        // Keep the representation fixed across launches that reuse a bucket.
-#ifdef XCHPLOT2_CUDA_COMPACT_INDEX
-        bool const compact = p.k == 28 && p.strength == 2 && p.num_match_target_bits == 24 && count == 1;
+        // For k28 strength 2, one bucket fills the exact directory. Keep
+        // the representation stable when later launches reuse that bucket.
+        bool const compact = p.k == 28 && p.strength == 2 && count == 1;
         auto const err = compact ? run(reinterpret_cast<uint16_t*>(index)) : run(exact);
-#else
-        auto const err = run(exact);
-#endif
         if (err != cudaSuccess) return err;
         reuse_targets = false;
         begin += count;
