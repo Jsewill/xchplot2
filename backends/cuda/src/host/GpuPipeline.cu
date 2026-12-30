@@ -912,6 +912,25 @@ struct ResidentDevice {
                                               values, n, 0, 24, stream));
         return keys.Current();
     }
+    resident::SortedRight sort_packed(resident::Right right, uint64_t* raw, uint64_t* out,
+                                      uint64_t* spare, uint32_t tile, uint32_t n)
+    {
+        // The high four key bits already selected this bin. Sort the
+        // remaining 24 with the X bits attached and metadata alongside.
+        cub::DoubleBuffer<uint64_t> probe_keys(nullptr, nullptr), probe_values(nullptr, nullptr);
+        size_t space = 0;
+        CHECK(radix_sort_pairs(nullptr, space, probe_keys, probe_values, n, 32, 56, stream));
+        if (space > bytes - prefix) return {};
+        cub::DoubleBuffer<uint64_t> keys(raw, out), values(raw + tile, spare);
+        apply(n, resident::PackRight{right, raw, raw + tile});
+        CHECK(radix_sort_pairs(static_cast<uint8_t*>(scratch) + prefix, space, keys, values, n, 32, 56, stream));
+        // Unpack into the unused value buffer. The match can then write
+        // to out regardless of which side holds the sorted keys.
+        auto* sorted = reinterpret_cast<uint32_t*>(values.Alternate());
+        unpack_match_keys<<<(n + 255) / 256, 256, 0, stream>>>(keys.Current(), sorted, sorted + tile, n);
+        CHECK(cudaGetLastError());
+        return {values.Current(), sorted + tile, sorted};
+    }
     void third(uint64_t* l, uint32_t* lx, uint64_t lo, uint64_t* r, uint32_t* rx,
                    uint32_t* keys, uint64_t ro, uint64_t* out, uint32_t cap, uint32_t first, uint32_t last,
                     uint32_t left_rows = 0, bool reuse_targets = false)

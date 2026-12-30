@@ -162,12 +162,32 @@ struct Right {
     uint32_t* keys;
     uint32_t* indices;
 
+    POS2_DEVICE_INLINE unsigned producer(uint32_t i) const
+    {
+        return (i >= start[1]) + (i >= start[2]) + (i >= start[3]);
+    }
+
     POS2_DEVICE_INLINE void operator()(uint32_t i) const
     {
-        unsigned const part = (i >= start[1]) + (i >= start[2]) + (i >= start[3]);
+        auto const part = producer(i);
         auto const row = i - start[part];
         keys[i] = runs[part].key(bin, bin * stride + row);
         indices[i] = (row << 2) | part;
+    }
+};
+
+struct PackRight {
+    Right input;
+    uint64_t* keys;
+    uint64_t* meta;
+
+    POS2_DEVICE_INLINE void operator()(uint32_t i) const
+    {
+        auto const part = input.producer(i);
+        auto const src = input.bin * input.stride + (i - input.start[part]);
+        auto const& run = input.runs[part];
+        keys[i] = (uint64_t(run.key(input.bin, src)) << 32) | run.xs[src];
+        meta[i] = run.metadata(src);
     }
 };
 
@@ -185,6 +205,12 @@ struct GatherRight {
         unsigned const part = row & 3;
         indices[i] = staged_xs && part >= 2 ? staged_xs[(part - 2) * input.stride + (row >> 2)] : run.xs[src];
     }
+};
+
+struct SortedRight {
+    uint64_t* meta;
+    uint32_t* xs;
+    uint32_t* keys;
 };
 
 // A device can split a quarter into smaller dispatches. Give each
@@ -382,28 +408,39 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
                 inputs.right[part][i] = inputs.right[part][i - 1] + sizes[i - 1][4 * r + part];
         gpu.write(index, &inputs, sizeof(inputs));
         gpu.apply(length, Left{a, left_xs, index, 4 * l, stride});
+        auto output = [&](unsigned i) { return step ? runs[i].meta + l * tile : a + 3 * section + i * tile; };
         for (uint32_t part = 0; part < 4; ++part) {
             auto const bin = 4 * r + part;
             uint32_t const n = prefix[bin + 1] - prefix[bin];
             if (!n) continue;
             auto* words = reinterpret_cast<uint32_t*>(meta);
             Right right{index->runs, bin, stride, index->right[part], words, words + tile};
-            gpu.apply(n, right);
-            auto sorted = gpu.sort(words, mi, tile, n);
-            auto* other = reinterpret_cast<uint64_t*>(sorted == words ? mi : words);
-            auto* xs = sorted + tile;
-            auto* staged_xs = cache ? cache + section : nullptr;
-            if (cache) {
-                for (unsigned j = 2; j < 4; ++j)
-                    gpu.copy(staged_xs + (j - 2) * stride, runs[j].xs + bin * stride, sizes[j][bin] * sizeof(uint32_t));
+            auto* out = output(part);
+            auto* spare = part + 1 < 4 ? output(part + 1) : nullptr;
+            // Carry metadata through the radix passes when two unfilled
+            // output tiles are available. The last part has only its own
+            // tile. Mapped runs still need the staged X reads below.
+            SortedRight sorted{};
+            if constexpr (requires { gpu.sort_packed(right, meta, out, spare, tile, n); }) {
+                if (!cache && spare) sorted = gpu.sort_packed(right, meta, out, spare, tile, n);
             }
-            gpu.apply(n, GatherRight{right, other, xs, staged_xs});
+            if (!sorted.keys) {
+                gpu.apply(n, right);
+                sorted.keys = gpu.sort(words, mi, tile, n);
+                sorted.meta = sorted.keys == words ? meta + tile : meta;
+                sorted.xs = sorted.keys + tile;
+                auto* staged_xs = cache ? cache + section : nullptr;
+                if (cache) {
+                    for (unsigned j = 2; j < 4; ++j)
+                        gpu.copy(staged_xs + (j - 2) * stride, runs[j].xs + bin * stride, sizes[j][bin] * sizeof(uint32_t));
+                }
+                gpu.apply(n, GatherRight{right, sorted.meta, sorted.xs, staged_xs});
+            }
             if (width > 1)
-                gpu.apply(width - 1, Offsets{sorted, offsets, n, gpu.target_bits(), bin * width + 1, prefix[bin]});
+                gpu.apply(width - 1, Offsets{sorted.keys, offsets, n, gpu.target_bits(), bin * width + 1, prefix[bin]});
             auto const begin = l * keys + part * width;
-            auto* out = step ? runs[part].meta + l * tile : a + 3 * section + part * tile;
             gpu.begin_matches();
-            gpu.third(a, left_xs, prefix[l * 4], other, xs, sorted, prefix[bin],
+            gpu.third(a, left_xs, prefix[l * 4], sorted.meta, sorted.xs, sorted.keys, prefix[bin],
                       out, tile, begin, begin + width);
             auto const produced = gpu.match_count();
             if (produced > tile) throw Overflow("T3 output exceeded its k28 tile");
