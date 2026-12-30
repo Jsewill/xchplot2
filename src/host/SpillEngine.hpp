@@ -310,7 +310,8 @@ public:
 struct SpillBuffer {
     SpillEngine*      eng  = nullptr;
     pos2gpu::TempFile file;                          // mkstemp+unlink; honors --temp-dir
-    size_t            elem = 1;                       // element width in bytes
+    size_t const      elem;                           // element width in bytes
+    uint64_t const    capacity;                       // reserved entries
 
     // `max_entries` is the table's full capacity, not the count it will end
     // up holding — the file is reserved for the worst case so a disk that
@@ -318,9 +319,13 @@ struct SpillBuffer {
     // somewhere inside T2 with the batch already running. See
     // TempFile::preallocate.
     SpillBuffer(SpillEngine& e, size_t elem_bytes, uint64_t max_entries)
-        : eng(&e), elem(elem_bytes)
+        : eng(&e), elem(elem_bytes), capacity(max_entries)
     {
-        file.preallocate(max_entries * uint64_t(elem_bytes));
+        if (!elem || elem > SpillEngine::kStageBytes)
+            throw std::invalid_argument("Spill entry must fit in a staging window");
+        if (capacity > uint64_t(INT64_MAX) / elem)
+            throw std::overflow_error("Spill table exceeds the file offset range");
+        file.preallocate(capacity * elem);
     }
     SpillBuffer(SpillBuffer const&)            = delete;
     SpillBuffer& operator=(SpillBuffer const&) = delete;
@@ -341,6 +346,8 @@ struct SpillBuffer {
 
     // Throws unless [off, off+len) is fully covered by prior writes.
     void require_written(uint64_t off, uint64_t len, char const* what) const {
+        if (off > capacity * elem || len > capacity * elem - off)
+            throw std::out_of_range("Spill read exceeds the reserved table size");
         if (coverage.covered(off, len)) return;
         throw std::runtime_error(
             std::string("SpillBuffer::") + what + ": read of NEVER-WRITTEN range in " +
@@ -356,7 +363,7 @@ struct SpillBuffer {
     uint64_t win_entries() const { return SpillEngine::kStageBytes / elem; }
     uint64_t tile_count_for(uint64_t count) const {
         uint64_t const we = win_entries();
-        return (count + we - 1) / we;
+        return count / we + (count % we != 0);
     }
     void drain() { eng->drain(); }
 
@@ -372,8 +379,16 @@ struct SpillBuffer {
     }
 
 private:
+    // Validate in entries before either offset or length is converted to bytes.
+    void check_range(uint64_t off, uint64_t count) const {
+        if (off > capacity || count > capacity - off)
+            throw std::out_of_range("Spill operation exceeds the reserved table size");
+    }
+
     template<class Copy>
     void write_staged(void const* source, uint64_t entry_off, uint64_t n, Copy copy) {
+        if (n == 0) return;
+        check_range(entry_off, n);
         auto const* src = static_cast<uint8_t const*>(source);
         uint64_t const nb  = n * elem;
         uint64_t const base = entry_off * elem;
@@ -423,6 +438,7 @@ public:
     // ---- READ: disk -> device buffer, double-buffered ----
     void read_to_device(void* d_dst, uint64_t entry_off, uint64_t n) {
         if (n == 0) return;
+        check_range(entry_off, n);
         uint8_t*       dst  = static_cast<uint8_t*>(d_dst);
         uint64_t const nb   = n * elem;
         uint64_t const base = entry_off * elem;

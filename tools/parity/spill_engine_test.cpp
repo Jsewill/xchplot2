@@ -267,6 +267,30 @@ int main()
         try { buf.read_to_device(dst.data(), n, n); }   // past the written range
         catch (std::exception const&) { threw = true; }
         check(threw, "reading a never-written range throws instead of returning zeros");
+
+        constexpr std::uint64_t wrapped = UINT64_MAX / sizeof(std::uint64_t) + 1;
+        bool invalid = false;
+        try { buf.read_to_device(dst.data(), wrapped, 1); }
+        catch (std::out_of_range const&) { invalid = true; }
+        check(invalid, "a wrapped read offset cannot alias the first entry");
+        invalid = false;
+        try { buf.write_from_host(src.data(), n * 2, 1); }
+        catch (std::out_of_range const&) { invalid = true; }
+        check(invalid, "writes stop at the reserved entry count");
+        invalid = false;
+        try { SpillBuffer huge(*e, sizeof(std::uint64_t), wrapped); }
+        catch (std::overflow_error const&) { invalid = true; }
+        check(invalid, "a wrapped table reservation cannot become an empty file");
+        for (std::uint64_t width : {std::uint64_t{0}, SpillEngine::kStageBytes + 1}) {
+            invalid = false;
+            try { SpillBuffer bad(*e, width, 1); }
+            catch (std::invalid_argument const&) { invalid = true; }
+            check(invalid, "entry width must allow progress in a staging window");
+        }
+        buf.read_to_device(nullptr, wrapped, 0);
+        buf.write_from_host(nullptr, wrapped, 0);
+        check(buf.tile_count_for(UINT64_MAX) == UINT64_MAX / buf.win_entries() + 1,
+              "tile count rounds up without overflowing");
     }
 
     // ---------------------------------------------------------------
