@@ -1515,6 +1515,26 @@ void print_bench_workers(pos2gpu::BenchStats const& stats,
     if (verbose) print_batch_sizing("[bench]", pos2gpu::pick_batch_sizing(rates, worker_devices), worker_devices);
 }
 
+pos2gpu::BenchmarkOutput benchmark_output(std::string const& directory, int k, bool keep, size_t plots_per_worker)
+{
+    namespace io = group_grow::file_io;
+    // Batch preflight creates missing directories after worker selection.
+    std::error_code error;
+    auto path = std::filesystem::absolute(io::native_path(directory.empty() ? "." : directory), error);
+    while (!error && !std::filesystem::exists(path, error) && path.has_relative_path())
+        path = path.parent_path();
+    if (error || !pos2gpu::TempFile::dir_is_ram_backed(io::path_text(path))) return {plots_per_worker};
+    // Single k28 outputs average about 0.94 GiB. Budget a full 32 bits
+    // per fragment, also covering the smaller supported plot sizes.
+    pos2gpu::BenchmarkOutput output{plots_per_worker, uint64_t{4} << k, keep};
+    auto const space = pos2gpu::TempFile::free_space(io::path_text(path), error);
+    if (!error) {
+        auto const files = space / output.ram_per_file;
+        output.writer_limit = std::max<size_t>(1, files / (keep ? plots_per_worker : 1));
+    }
+    return output;
+}
+
 std::vector<pos2gpu::BatchEntry> build_bench_entries(
     int k, int strength, bool testnet, int count, std::string const& out_dir)
 {
@@ -1602,6 +1622,7 @@ bool run_bench_pass(
     pos2gpu::BatchOptions run_opts = opts;
     run_opts.skip_existing = false;
     run_opts.continue_on_error = false;
+    run_opts.benchmark_output = benchmark_output(out_dir, k, keep_files, opts.benchmark_output.plots_per_worker);
     if (!keep_files) run_opts.temporary_output_writers = workers;
     pass.plot_sizes.reserve(entries.size());
     namespace io = group_grow::file_io;
@@ -2812,11 +2833,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         opts.progress = resolve_progress(progress_tri, opts.quiet);
         opts.measure_stages = opts.verbose || json;
-        opts.benchmark_plots_per_worker = std::size_t(warmup) + std::size_t(measured);
         std::cerr << "[bench] " << pos2gpu::plot_format_warning;
 
         std::size_t worker_count;
         try {
+            opts.benchmark_output = benchmark_output(out_dir, k, keep, std::size_t(warmup) + std::size_t(measured));
             if (!opts.pci_device_tiers.empty()) pos2gpu::bind_batch_pci_devices(opts, pos2gpu::list_gpu_devices());
             worker_count = pos2gpu::batch_worker_count(opts, k, strength);
         } catch (std::exception const& e) {

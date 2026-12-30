@@ -780,9 +780,16 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
     cpu::BatchTeam cpus;
+    // A single-worker retry changes concurrency, not the number of
+    // files retained by a RAM-disk benchmark with --keep.
+    size_t admission_count = entries.size();
+    if (attempt.single_worker) {
+        if (opts.benchmark_output.ram_per_file) opts.benchmark_output.writer_limit = 1;
+        else admission_count = 1;
+    }
     std::vector<int> device_ids =
         admit_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, cpus,
-                            attempt.single_worker ? 1 : entries.size(), selection);
+                            admission_count, selection);
     if (device_ids.empty() && !prior.lost_gpu_devices.empty() && !opts.cpu_selected())
         throw BatchGpuUnavailable("No selected GPU remains after a device failure. Check devices -v and resume with a working device.");
     for (auto const& reason : rejected)
@@ -955,8 +962,7 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     seed_worker_rates(live.workers, live.worker_prior_s, pool_k, pool_strength, opts.cpu_workers == kCpuWorkersAuto);
     // Reserve each GPU's selected tier before dividing spare RAM. Equal total
     // shares can starve one tier while its lighter peer has unused headroom.
-    auto const cpu_bytes = cpus.bytes;
-    auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_bytes));
+    auto const shares = gpus.shares(device_ids, gpus.budget(opts, N, entries.size(), cpus.bytes));
     for (size_t i = 0; i < N; ++i) {
         auto it = shares.find(device_ids[i]);
         if (it != shares.end()) live.workers[i].gpu_host_share = it->second;

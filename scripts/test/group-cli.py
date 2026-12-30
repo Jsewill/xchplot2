@@ -5580,6 +5580,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     short = bench.copy()
     short[short.index("--cpu-workers") + 1] = 2
     comparison = run(*short, "--compute-only", "-v")
+    if "[tmpfs]" in comparison.stderr or "[ramdisk]" in comparison.stderr:
+        assert " MiB estimated for RAM-disk output" in comparison.stderr, comparison.stderr
     first, second = json.loads(comparison.stdout)["passes"]
     assert "LOWER BOUND" not in comparison.stderr and "every worker busy" not in comparison.stderr
     for label, summary in (("[bench] steady-state:", first), ("[bench] end-to-end:", first),

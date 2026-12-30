@@ -42,6 +42,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -49,6 +50,31 @@
 #include <vector>
 
 namespace pos2gpu {
+
+// RAM disks share physical memory with the plotters, but their files
+// are outside the process cap. Only --keep retains the whole queue.
+struct BenchmarkOutput {
+    size_t plots_per_worker = 0;
+    uint64_t ram_per_file = 0;
+    bool keep = false;
+    size_t writer_limit = SIZE_MAX;
+
+    size_t queue_size(size_t writers, size_t jobs) const
+    {
+        if (jobs != SIZE_MAX || !plots_per_worker) return jobs;
+        if (writers > SIZE_MAX / plots_per_worker)
+            throw std::invalid_argument("benchmark queue size exceeds the supported range");
+        return writers * plots_per_worker;
+    }
+
+    uint64_t bytes(size_t writers, size_t jobs) const
+    {
+        if (!ram_per_file) return 0;
+        auto const queue = queue_size(writers, jobs);
+        auto const files = keep ? queue : std::min(writers, queue);
+        return files > UINT64_MAX / ram_per_file ? UINT64_MAX : files * ram_per_file;
+    }
+};
 
 // CPU and replay workers write their own files. A GPU with a dedicated
 // consumer can generate the next member during the previous write.

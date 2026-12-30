@@ -85,6 +85,16 @@ struct GpuHostReservations {
         // addition to the host working set or the higher tier floor.
         physical += std::max(floor, shared_device + gpu_worker_host_peak_bytes(k));
     }
+    uint64_t budget(BatchOptions const& opts, size_t writers, size_t jobs, uint64_t assigned,
+                    std::optional<uint64_t> available = host_free_bytes_now()) const {
+        auto room = available.value_or(UINT64_MAX);
+        if (available) {
+            room -= std::min(room, host_reserve);
+            room -= std::min(room, opts.benchmark_output.bytes(writers, jobs));
+        }
+        if (opts.has_max_host_ram && opts.max_host_ram) room = std::min(room, opts.max_host_ram);
+        return room - std::min(room, assigned);
+    }
     std::map<int, uint64_t> shares(std::vector<int> const& devices, uint64_t budget) const {
         std::map<int, uint64_t> result;
         auto remaining = budget;
@@ -100,6 +110,39 @@ struct GpuHostReservations {
         return result;
     }
 };
+
+inline std::vector<int> admit_gpu_host_floors(std::vector<int> const& device_ids,
+    std::map<int, uint64_t> const& host_floors, BatchOptions const& opts, int k, size_t jobs,
+    GpuHostReservations& gpus, std::vector<std::string>* rejected,
+    std::map<int, uint64_t> const& device_ram = {})
+{
+    if (host_floors.empty()) return device_ids;
+    auto const available = host_free_bytes_now();
+    auto const first = gpus.budget(opts, 1, jobs, 0, available);
+    bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
+    std::vector<int> admitted;
+    bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
+        [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= first; });
+    for (int id : device_ids) {
+        auto it = host_floors.find(id);
+        if (it == host_floors.end()) { admitted.push_back(id); continue; }
+        auto const writers = admitted.size() + 1;
+        auto const budget = gpus.budget(opts, writers, jobs, gpus.minimum, available);
+        // A GPU-only request with no fit runs its first device alone for
+        // the detailed allocation error.
+        if (writers > opts.benchmark_output.writer_limit) {
+            if (rejected) rejected->push_back(device_label(id) + ": insufficient room for another RAM-disk output");
+        } else if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
+            gpus.admit(id, it->second, k, device_ram.empty() ? 0 : device_ram.at(id));
+            admitted.push_back(id);
+        } else if (rejected) {
+            rejected->push_back(device_label(id) + ": selected tier needs at least " +
+                std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
+                (minimum ? " (--max-host-ram min admits one GPU)" : ""));
+        }
+    }
+    return admitted;
+}
 
 inline uint64_t cpu_budget_ceiling(BatchOptions const& opts, int k, int strength, GpuHostReservations const& gpus)
 {
@@ -151,16 +194,18 @@ inline int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, G
         total += node_limits.back();
     }
     auto const concurrency = host_cores;
-    auto const slots = cpu::benchmark_cpu_limit(jobs, opts.benchmark_plots_per_worker, gpu_count);
-    if (opts.has_max_host_ram && !opts.max_host_ram) jobs = std::min<size_t>(jobs, 1);
+    auto const& output = opts.benchmark_output;
+    auto const slots = cpu::benchmark_cpu_limit(jobs, output.plots_per_worker, gpu_count);
+    if (!output.plots_per_worker && opts.has_max_host_ram && !opts.max_host_ram) jobs = std::min<size_t>(jobs, 1);
     auto const available = host_free_bytes_now();
     if (!available && !opts.has_max_host_ram && is_max) jobs = std::min<size_t>(jobs, automatic_limit);
     auto const target = std::min<uint64_t>({total, concurrency, jobs, slots});
     auto const ceiling = cpu_budget_ceiling(opts, k, strength, gpus);
-    auto const budget = cpu_budget_bytes(available, ceiling, gpus);
-    if (is_auto && opts.benchmark_plots_per_worker)
+    auto const physical = cpu_budget_bytes(available, INT64_MAX, gpus);
+    auto const budget = std::min(physical, ceiling);
+    if (output.plots_per_worker)
         team = cpu::plan_benchmark_workers(k, strength, nodes, node_limits, host_cores, jobs, budget,
-                                           opts.benchmark_plots_per_worker, gpu_count);
+                                           output, gpu_count, is_auto, physical);
     else
         team = cpu::plan_batch_workers(k, strength, nodes, node_limits, host_cores, jobs, budget, is_auto, slots);
     auto const fits = team.workers.size();
@@ -175,6 +220,8 @@ inline int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, G
 
     if (note) {
         auto const host = available ? ", host has " + gib(*available) + " GiB available" : ", available host RAM unknown";
+        auto const writers = gpu_count + (slots ? std::max<size_t>(fits, 1) : 0);
+        auto const files = output.bytes(writers, jobs);
         auto reserves = [&](std::string& s) {
             if (opts.has_max_host_ram) s += ", --max-host-ram " + cpu::ram_setting(opts.max_host_ram);
             if (gpu_count > 0) {
@@ -184,6 +231,11 @@ inline int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, G
             }
             if (std::uint64_t const held = plot_runtime_options().reserve_ram; held > 0) {
                 s += ", " + gib(held) + " GiB kept back (--reserve-ram)";
+            }
+            if (files) {
+                auto const size = files < (uint64_t{1} << 30) ?
+                    std::to_string(files >> 20) + " MiB" : gib(files) + " GiB";
+                s += ", " + size + " estimated for RAM-disk output";
             }
         };
 
@@ -195,7 +247,10 @@ inline int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, G
                 ", " + gib(team.bytes) + " GiB total at k=" + std::to_string(k);
             detail += cpu::batch_replay_note(k, strength, team);
             if (fits < target) {
-                if (is_auto && fits < budget / minimum)
+                if (writers == output.writer_limit)
+                    detail += " (room for " + std::to_string(writers) + " RAM-disk output" +
+                        (writers == 1 ? "" : "s") + " at once)";
+                else if (is_auto && fits < std::min(budget, physical - std::min(physical, files)) / minimum)
                     detail += " (auto expects this job to finish sooner with fewer workers)";
                 else
                     detail += " (RAM fits " + std::to_string(fits) + " of " + std::to_string(target) + " workers)";
@@ -206,6 +261,8 @@ inline int cpu_workers_that_fit(BatchOptions const& opts, int k, int strength, G
             detail = "the benchmark queue is already covered by GPU workers";
         } else {
             detail = cpu::insufficient_batch_ram(k, minimum, opts.has_max_host_ram ? opts.max_host_ram : 0, gpu_peer);
+            if (files && budget >= minimum)
+                detail += ". Use -o with a disk directory to leave more RAM for plotting";
         }
         if (!note->empty()) *note += "; ";
         *note += detail + host;
@@ -468,7 +525,9 @@ inline std::unique_ptr<CpuMemoryGate> bind_cpu_workers(BatchOptions const& opts,
     CpuMemoryGate::AvailableMemory available_now = host_free_bytes_now)
 {
     if (cpus.workers.empty()) return nullptr;
-    auto const ceiling = std::min<uint64_t>(INT64_MAX, cpu_budget_ceiling(opts, k, strength, {}));
+    // Do not let the first worker spend memory set aside for future files.
+    auto const ceiling = std::min<uint64_t>(opts.benchmark_output.ram_per_file ? cpus.bytes : INT64_MAX,
+                                            cpu_budget_ceiling(opts, k, strength, {}));
     auto const available = available_now();
     auto const physical = cpu_budget_bytes(available, INT64_MAX, gpus);
     size_t index = 0;

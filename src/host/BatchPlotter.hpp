@@ -187,7 +187,7 @@ struct BatchOptions {
     bool verbose           = false;
     bool measure_stages    = false;
     // Bench sizes its shared queue from this allowance, including warmup.
-    std::size_t benchmark_plots_per_worker = 0;
+    BenchmarkOutput benchmark_output;
     group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.

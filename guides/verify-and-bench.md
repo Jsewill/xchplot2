@@ -145,9 +145,16 @@ The disk-overhead estimate compares steady-state seconds per plot on disk
 and in RAM. Both passes must use the same workers and pipelines, with a
 measurement for every worker.
 
-Bench records each plot’s size and completion time, then releases that temporary
-file. The output volume needs room for the simultaneous writers. `--keep` lists
-and retains all completed plots in the output directory. If interrupted before a pass
+Bench records each plot’s size and completion time, then removes the file.
+`--keep` lists and retains all completed plots in the output directory.
+
+**Writing to a RAM disk?** Allow about 1 GiB per active writer at k28.
+With `--keep`, allow that much for **every** plot, including warmups.
+The planner accounts for this space separately from `--max-host-ram`
+when it detects a RAM disk. If fewer workers start than you expected,
+check `-v` or use `-o` with a disk directory.
+
+If interrupted before a pass
 finishes, bench reports the number of plots published in that pass and exits
 with status 4 after cleanup. Bench also cleans up its temporary RAM directory
 and any output that became visible before its publication could be confirmed.

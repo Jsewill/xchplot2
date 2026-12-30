@@ -24,10 +24,11 @@ benchmark measured 13 plots after one warmup per worker. The group is
 one job, timed from process start through publication. Peak resident
 memory excludes the RAM drive.
 
-`bench -d cpu --cpu-workers max` did not complete on this host. It
+`bench -d cpu --cpu-workers max` did not complete on this host in 0.19.0. It
 admitted 64 workers at 214.4 GiB of the 215.4 GiB available while the
-output also went to RAM, and 54 plots failed to allocate. Write to a
-disk or set `--max-host-ram` when using every core with RAM output.
+output also went to RAM, and 54 plots failed to allocate. On 0.19.0,
+write to a disk or reduce `--max-host-ram` to leave room for output.
+Newer builds [include RAM-disk output in worker selection](../verify-and-bench.md#compare-two-runs).
 
 ### CPU plotting with a 3 to 4 GiB allowance
 
