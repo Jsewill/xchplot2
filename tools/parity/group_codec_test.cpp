@@ -1804,6 +1804,46 @@ void indexed_members()
         }
         require(contents(path) == canonical, "worker-local compact encoding changed canonical bytes");
     }
+#ifdef __linux__
+    // A private tmpfs reservation buys pages, never bytes visible to the
+    // reader. Ordinary disks and jobs with no spare RAM keep the serial path.
+    for (std::string const mode : {"overlap", "no-room", "serial", "lost-pages", "reopen"})
+    {
+        auto local = config;
+        local.private_output = true;
+        local.io_overlap = mode != "serial";
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(local.workers);
+        auto const path = name + "/reserve-" + mode + ".gplot";
+        constexpr uint64_t prefix = 128 * 1024;
+        // Simulate interruption between allocation and the first checkpoint.
+        if (mode == "reopen")
+        {
+            int const fd = create_group_target(path, local, identity, 0);
+            require(fd >= 0, "cannot create the interrupted private group");
+            if (growth_filesystem(fd) == TMPFS_MAGIC)
+                require(!file_io::allocate_file(fd, file_io::keep_size, 0, prefix), "cannot prepare the interrupted group");
+            file_io::close_file(fd);
+        }
+        Engine engine(path, local, mode == "reopen", identity);
+        engine.confirm_identity();
+        int const fd = engine.publication_handle();
+        file_io::Stat before{};
+        require(!file_io::inspect_fd(fd, &before), "cannot inspect the private group");
+        bool const room = mode != "no-room";
+        engine.prepare_ram_output(prefix, room ? 0 : UINT64_MAX, uint16_t(moved.size()));
+        auto plan = engine.plan_fresh(moved);
+        file_io::Stat info{};
+        require(plan && !file_io::inspect_fd(fd, &info) && !info.st_size,
+            "output preparation changed the fresh group before commit");
+        if (growth_filesystem(fd) == TMPFS_MAGIC && room && local.io_overlap && mode != "reopen")
+            require(uint64_t(info.st_blocks) * 512 >= prefix, "idle tmpfs output was not prepared");
+        else require(info.st_blocks == before.st_blocks, "output preparation ignored storage, overlap or memory limits");
+        if (mode == "lost-pages")
+            require(!file_io::resize_file(fd, 0), "cannot release the test reservation");
+        engine.apply(*plan, moved);
+        require(contents(publication::path(path)) == canonical, "output preparation changed the group's bytes");
+    }
+#endif
     auto compact_suffix = [&]
     {
         std::vector<Member> result;

@@ -6623,6 +6623,35 @@ uint64_t canonical_bound(Identity const& identity, uint16_t members)
         sum(sum(bits / 8 + chunks, ans), product(chunks, 18)));
 }
 
+// A RAM-backed destination competes with the generator. Only prepare the
+// part of the first output that fits alongside the entire resident batch.
+// Preserve room for the optional pinned output, even if it is not live yet.
+void prepare_ram_output(Construction& engine, Producer& producer, uint16_t members, uint64_t retained)
+{
+#if defined(__linux__) && defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+    auto const& args = producer.args;
+    auto const& backend = producer.backend;
+    if (!members || producer.fixture || !engine.incremental || !backend.gpu || !args.io_overlap ||
+        args.protected_resources || args.replot || args.resume || args.member_storage != "compact" ||
+        has_compute(args) || !backend.cpu_scheduler || !backend.cpu_scheduler->can_overlap()) return;
+    auto const& identity = producer.identity;
+    auto const output = canonical_bound(identity, members);
+    if (output > engine.config.capacity_bytes) return;
+    auto host = std::max(backend.retained(), backend.generation_peak(identity, args));
+    if (backend.generation_overlap && backend.gpu->tier() == "pool" && !backend.gpu->member_overlap_available())
+        host = std::max(host, backend.gpu->host_borrowed_generation_peak_bytes());
+    auto const batch = product(members, member_storage_bound(args, identity));
+    auto const working = sum(sum(producer.fixed, retained), sum(host, batch));
+    auto const available = available_host_bytes();
+    auto const keep = sum(working, std::max<uint64_t>(512 * mib, pos2gpu::plot_runtime_options().reserve_ram));
+    if (!available || *available <= keep || producer.budget <= working) return;
+    auto const bytes = std::min({output, *available - keep, producer.budget - working});
+    engine.incremental->prepare_ram_output(bytes, keep, members);
+#else
+    (void)engine; (void)producer; (void)members; (void)retained;
+#endif
+}
+
 uint64_t temporary_output_capacity(Arguments const& args, Identity const& identity,
                                    uint16_t maximum, uint64_t capacity)
 {
@@ -8228,6 +8257,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
                 generation.private_singleton = std::move(terminal_private);
 #endif
+                if (output_device.ram_backed && !metrics.members && incoming.empty() && wanted == maximum)
+                    prepare_ram_output(engine, producer, maximum, prefetched.resident_bytes());
                 metrics.generated_members += producer.fill(incoming, uint16_t(metrics.members), size_t(wanted), prefetched.resident_bytes(),
                     hash.get(), &borrowed, fixture ? "loading fixture member " : "generating " + backend->mode + " member ",
                     {}, !engine.external, std::move(generation));
@@ -28410,6 +28441,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 task.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
             task.members.reserve(wanted);
             require(task.members.capacity() <= d.batch_cap, "destination batch exceeds admitted metadata capacity");
+            if (devices[d.owner].ram_backed && !first && !writing && !task.select_merged && task.members.empty() && wanted == d.maximum)
+                prepare_ram_output(*d.engine, producer, d.maximum, other_held);
             d.metrics.generated_members += producer.fill(task.members, first, wanted, other_held, task.hash.get(), &task.lease,
                 assignment(d).label() + ": generating " + backend->mode + " member ", [&]
                 {

@@ -8,6 +8,9 @@
 #include "host/GroupScratchBudget.hpp"
 #include "host/GroupFile.hpp"
 #include "host/FileReservation.hpp"
+#ifdef __linux__
+#include "host/HostMemory.hpp"
+#endif
 #include "host/GroupPublication.hpp"
 #include "host/GroupConstructionIdentity.hpp"
 #include "pos2_keygen.h"
@@ -560,6 +563,9 @@ public:
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
     int& publication_handle() { return fd_; }
     void confirm_identity();
+#ifdef __linux__
+    void prepare_ram_output(uint64_t bytes, uint64_t keep_free, uint16_t members);
+#endif
     Stats const& stats() const { return stats_; }
     // Set between operations. Backward rewriting reports the first durably
     // consumed chunk after its codec readers have stopped borrowing that tail.
@@ -701,6 +707,12 @@ private:
     bool created_ = false, finalizing_ = false;
     bool initialization_orphan_ = false, confirmed_ = false;
     uint64_t fresh_header_bytes_ = 0;
+#ifdef __linux__
+    std::future<void> reserving_;
+    uint64_t reserved_prefix_ = 0;
+    uint64_t reserved_prefix();
+    std::atomic<bool> stop_reserving_ = false;
+#endif
     std::vector<uint64_t> old_sizes_;
     std::vector<FragmentBoundaries> member_boundaries_;
     // The encoder alone borrows this source window. Completed codec output
@@ -999,6 +1011,13 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
 }
 inline Engine::~Engine()
 {
+#ifdef __linux__
+    if (reserving_.valid())
+    {
+        stop_reserving_ = true;
+        reserving_.wait();
+    }
+#endif
     if (fd_ >= 0)
     {
 #ifdef __linux__
@@ -1470,6 +1489,52 @@ inline void Engine::confirm_identity()
         "existing construction exceeds supplied capacity");
     confirmed_ = true;
 }
+
+#ifdef __linux__
+// tmpfs faults in the pages during fallocate. Overlap that work with
+// generation, without extending EOF or changing recovery state. The normal
+// admission and checkpoint path remains responsible for the exact extent.
+inline void Engine::prepare_ram_output(uint64_t bytes, uint64_t keep_free, uint16_t members)
+{
+    if (!confirmed_ || !created_ || identity_.pending || identity_.old_members || !config_.private_output ||
+        !config_.io_overlap || config_.remote_encoder || !config_.cpu_scheduler || config_.cpu_scheduler->idle_workers() < 2 ||
+        reserving_.valid() || reserved_prefix_ || bytes > config_.capacity_bytes || bytes < record_alignment_) return;
+    struct statfs fs{};
+    if (::fstatfs(fd_, &fs) || uint32_t(fs.f_type) != TMPFS_MAGIC || !fs.f_bsize ||
+        bytes / fs.f_bsize >= fs.f_bavail) return;
+    bytes -= bytes % record_alignment_;
+    stop_reserving_ = false;
+    reserving_ = config_.cpu_scheduler->submit([this, bytes, keep_free, members]
+    {
+        ConstructionTiming timing;
+        while (reserved_prefix_ < bytes && !stop_reserving_)
+        {
+            if (config_.cancelled && config_.cancelled()) break;
+            auto const step = std::min<uint64_t>(64ull << 20, bytes - reserved_prefix_);
+            auto const room = profile_detail::available_memory();
+            if (room < step || room - step < keep_free) break;
+            if (file_io::allocate_file(fd_, file_io::keep_size,
+                    file_io::Offset(reserved_prefix_), file_io::Offset(step))) break;
+            reserved_prefix_ += step;
+        }
+        timing.finish("reserve_output", identity_.header.group_id, identity_.header.meta_group, path_, 0, members);
+    });
+}
+
+inline uint64_t Engine::reserved_prefix()
+{
+    if (reserving_.valid()) reserving_.get();
+    if (!reserved_prefix_) return 0;
+    check_path();
+    file_io::Stat info{};
+    if (file_io::inspect_fd(fd_, &info) || info.st_nlink != 1 ||
+        uint64_t(info.st_dev) != device_ || uint64_t(info.st_ino) != inode_ ||
+        info.st_size < 0 || uint64_t(info.st_size) > sizeof(Header) + identity_.memo.size() ||
+        info.st_blocks < 0 || uint64_t(info.st_blocks) < reserved_prefix_ / 512)
+        reserved_prefix_ = 0;
+    return reserved_prefix_;
+}
+#endif
 
 inline void Engine::prepare_members(Members members, uint16_t first)
 {
@@ -1978,6 +2043,19 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceL
     result.workspace_bytes = result.peak_file_bytes - result.final_bytes;
     if (result.peak_file_bytes > config_.capacity_bytes)
         return decline("file_capacity", result.peak_file_bytes, config_.capacity_bytes);
+    uint64_t allocated = 0;
+#ifdef __linux__
+    allocated = reserved_prefix();
+    // A crash can leave tmpfs pages beyond EOF before the first checkpoint.
+    // Count them for free space only. Reopening loses the contiguous-prefix
+    // guarantee, so preallocate() will reserve the whole range again.
+    if (!created_ && config_.private_output && !identity_.bytes && growth_filesystem(fd_) == TMPFS_MAGIC)
+    {
+        file_io::Stat info{};
+        if (!file_io::inspect_fd(fd_, &info) && info.st_blocks > 0)
+            allocated = std::min<uint64_t>(uint64_t(info.st_blocks), UINT64_MAX / 512) * 512;
+    }
+#endif
     file_io::Space space{};
     require(file_io::space_fd(fd_, &space) == 0 && space.f_frsize, "cannot inspect fresh allocation headroom");
     uint64_t const reserve = cow_filesystem_ ? 2 * record_alignment_ : 0;
@@ -1990,8 +2068,9 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceL
     }
     uint64_t const needed = grow_add(result.peak_file_bytes,
         cow_filesystem_ ? grow_add(config_.checkpoint_bytes, reserve) : 0);
-    uint64_t const blocks = needed / space.f_frsize + (needed % space.f_frsize != 0);
-    if (blocks > space.f_bavail) return decline("filesystem_space", needed, available);
+    uint64_t const additional = needed - std::min(allocated, needed);
+    uint64_t const blocks = additional / space.f_frsize + (additional % space.f_frsize != 0);
+    if (blocks > space.f_bavail) return decline("filesystem_space", additional, available);
     result.accepted = true;
     return true;
 }
@@ -2019,9 +2098,17 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
 #if defined(__linux__) || defined(_WIN32)
     if (end)
     {
-        int status;
-        do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(end)); }
-        while (status && errno == EINTR);
+        uint64_t begin = 0;
+#ifdef __linux__
+        begin = std::min(end, reserved_prefix());
+        reserved_prefix_ = 0;
+#endif
+        int status = 0;
+        if (begin < end)
+        {
+            do { status = file_io::allocate_file(fd_, file_io::keep_size, file_io::Offset(begin), file_io::Offset(end - begin)); }
+            while (status && errno == EINTR);
+        }
         if (status && pos2gpu::unsupported_reservation(errno))
         {
             // Fresh targets have a durable bootstrap. Existing groups can
