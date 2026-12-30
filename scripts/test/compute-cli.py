@@ -188,7 +188,10 @@ plotter({instantiateWasm, sendFrame(frame) {
             seq += 1
             data = data[4 + size:]
         assert seq
-    worker, view = wait(lambda w, v: w["sent"] == 3 and v["result"].get("stage") == "verified", 60)
+    # Proof verification and the broker's next free-slot report are independent.
+    # Start the second check only when the dashboard would enable its button.
+    worker, view = wait(lambda w, v: w["sent"] == 3 and v["result"].get("stage") == "verified"
+                        and v["accepting"], 60)
     assert worker["uploaded_bytes"] == view["lender"]["uploaded_bytes"] == uploaded > 0
     assert view["result"]["members"] == 3 and view["result"]["proofs"] and not view["large"]
     # A guided check has no alternate worker. Closing its tab should
