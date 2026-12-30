@@ -4,8 +4,12 @@
 #include "host/GpuPipeline.hpp"
 #include "host/PoolSizing.hpp"
 #include "host/HostMatchOffsets.hpp"
+#ifdef XCHPLOT2_NATIVE_CUDA
+#include "host/GroupGpuPacked.hpp"
+#else
 #include "host/StreamingHostSort.hpp"
 #include "host/VramBudget.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -148,99 +152,6 @@ struct DeferredTransfers
         copy.released = true;
     }
 };
-
-void match_readback()
-{
-    // A failed counter copy can leave either zero or a plausible old count.
-    // The native failure may be delivered only while finishing the readback.
-    for (auto const& [what, stale] : {std::pair{"T2 match count", 0u}, std::pair{"T3 match count", 19u}}) {
-        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
-        uint64_t count = 19;
-        std::optional<uint64_t> consumed;
-        auto consume = [&](auto finish) {
-            pos2gpu::finish_match_readback(what, finish);
-            consumed = count;
-        };
-        consume([&] { count = 0; });
-        require(consumed == 0, "an empty successful match must be usable");
-        char const* first = "ze_queue: copy failed (error code = ze:1879048195)";
-        char const* loss = "ze_node_event: could not wait for event (error code = ze:1879048193)";
-        count = stale;
-        consumed.reset();
-        try {
-            consume([&] {
-                pos2gpu::record_async_error(first);
-                pos2gpu::record_async_error(loss);
-            });
-        } catch (pos2gpu::GpuOutputError const& error) {
-            std::string_view message(error.what());
-            require(message.find(what) != message.npos && message.find(first) != message.npos &&
-                    message.find(loss) != message.npos, "readback error lost its table or native cause");
-            require(message.find("readback") != message.npos && message.find("engine reset") != message.npos,
-                    "readback did not identify the failed operation and recovery check");
-            require(error.device_loss == loss && pos2gpu::lost_gpu_backend(message) == "level_zero",
-                    "readback hid the lost device from its owner");
-        }
-        require(!consumed && pos2gpu::async_error_count() == 2,
-                "failed readback released its result or cleared its errors");
-    }
-}
-
-void matching_device_loss()
-{
-    char const* loss = "ze_node_event: Could not wait for event (error code = ze:1879048193)";
-    auto writer = std::async(std::launch::async, [loss] {
-        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
-        pos2gpu::record_async_error(loss);
-        pos2gpu::check_gpu_output("T1 bands", "writing matched rows");
-    });
-    try {
-        writer.get();
-    } catch (pos2gpu::GpuOutputError const& error) {
-        std::string_view message(error.what());
-        require(error.device_loss == loss && pos2gpu::async_device_loss().empty(),
-                "the native device loss did not travel with the worker exception");
-        require(message.find("T1 bands") != message.npos && message.find("writing matched rows") != message.npos,
-                "matching error lost the phase or pending operation");
-        require(message.find(loss) != message.npos && message.find(loss) == message.rfind(loss) &&
-                message.find("engine reset") != message.npos, "missing or repeated device-loss cause");
-        return;
-    }
-    throw std::runtime_error("matching continued after a lost device");
-}
-
-void hip_output()
-{
-    using pos2gpu::GpuWriterWindow;
-    require(GpuWriterWindow::bounded_hip_writer("gfx1030", 28, true) &&
-            GpuWriterWindow::bounded_hip_writer("gfx1030:xnack-", 28, true) &&
-            !GpuWriterWindow::bounded_hip_writer("gfx1030", 26, true) &&
-            !GpuWriterWindow::bounded_hip_writer("gfx1030", 28, false) &&
-            !GpuWriterWindow::bounded_hip_writer("gfx10300", 28, true) &&
-            GpuWriterWindow::bounded_hip_writer("gfx1031", 26, true) &&
-            GpuWriterWindow::bounded_hip_writer("gfx1031:xnack-", 28, false) &&
-            !GpuWriterWindow::bounded_hip_writer("gfx1100", 28, true),
-            "HIP writer window did not follow the adapter and platform");
-
-    for (auto failure : {"hip_queue: wait failed (error code = HIP:702)", "hipErrorLaunchTimeOut",
-                         "hip_queue: wait failed (error code = HIP:710)", "hipErrorAssert"}) {
-        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
-        pos2gpu::record_async_error("hip_allocator: allocation failed (error code = HIP:2)");
-        pos2gpu::record_async_error(failure);
-        require(pos2gpu::async_device_loss("hip") == failure && pos2gpu::async_device_loss("cuda").empty(),
-                "HIP execution failure lost behind allocation error");
-        bool stopped = false;
-        try { pos2gpu::check_gpu_output("T2 sort"); }
-        catch (pos2gpu::GpuOutputError const& error) {
-            std::string_view message(error.what());
-            stopped = error.device_loss == failure && message.find("T2 sort") != message.npos &&
-                message.find("amdgpu") != message.npos;
-        }
-        require(stopped, "HIP execution failure did not stop output with recovery advice");
-    }
-    require(!pos2gpu::is_gpu_device_loss("HIP:701)") && !pos2gpu::is_gpu_device_loss("HIP:7020)"),
-            "unrelated HIP resource or status code disabled the device");
-}
 
 void overlapped_output(std::span<uint64_t const> source)
 {
@@ -560,6 +471,419 @@ void fragment_partitions()
     }
 }
 
+void batch_output_slots()
+{
+    using pos2gpu::BatchOutputSlots;
+    auto push = [](BatchOutputSlots& ring, int expected) {
+        int const slot = ring.acquire();
+        require(slot == expected, "unexpected batch output slot");
+        ring.pushed(slot);
+    };
+    for (int count : {1, 2, 3}) {
+        BatchOutputSlots ring(count, true);
+        for (int i = 0; i < 4; ++i) {
+            push(ring, 0);
+            ring.signal_consumed();
+        }
+        // A producer failure between acquisition and enqueue leaves no lease.
+        for (int i = 0; i < count; ++i) {
+            require(ring.acquire() == i, "failed attempt lost its output slot");
+            push(ring, i);
+        }
+        std::promise<void> entered;
+        auto pending = std::async(std::launch::async, [&] {
+            entered.set_value();
+            return ring.acquire();
+        });
+        entered.get_future().wait();
+        auto const status = pending.wait_for(std::chrono::milliseconds(20));
+        ring.signal_consumed();
+        require(pending.get() == 0 && status == std::future_status::timeout,
+                "busy ring grew past its limit or released a slot before the writer finished");
+        ring.pushed(0);
+        if (count > 1) {
+            ring.signal_consumed();
+            push(ring, 1);
+        }
+        std::promise<void> waiting;
+        auto stopped = std::async(std::launch::async, [&] {
+            waiting.set_value();
+            try { ring.acquire(); }
+            catch (BatchOutputSlots::Stopped const&) { return true; }
+            return false;
+        });
+        waiting.get_future().wait();
+        ring.abort();
+        require(stopped.get(), "stopped writer did not wake a blocked batch producer");
+
+        if (count > 1) {
+            BatchOutputSlots limited(count, true);
+            push(limited, 0);
+            // Only an explicit refusal can shrink the ring. An unrelated
+            // backend error must reach the caller before the same slot retries.
+            rejects([&] { limited.acquire([](int) -> bool {
+                throw std::runtime_error("injected device loss");
+            }); });
+            std::promise<void> declined;
+            auto retry = std::async(std::launch::async, [&] {
+                return limited.acquire([&](int next) {
+                    require(next == 1, "unexpected optional pin");
+                    declined.set_value();
+                    return false;
+                });
+            });
+            declined.get_future().wait();
+            auto const waiting_for_writer = retry.wait_for(std::chrono::milliseconds(20));
+            limited.signal_consumed();
+            require(retry.get() == 0 && waiting_for_writer == std::future_status::timeout,
+                    "declined growth failed to reuse the writer's allocated slot");
+        }
+
+        BatchOutputSlots fixed(count, false);
+        for (int i = 0; i < 2 * count + 1; ++i) {
+            int const slot = fixed.acquire([](int) -> bool {
+                throw std::runtime_error("fixed ring attempted optional pinning");
+            });
+            require(slot == i % count, "fixed output ring did not rotate");
+            fixed.pushed(slot);
+            fixed.signal_consumed();
+        }
+        fixed.abort();
+        rejects([&] { fixed.acquire(); });
+    }
+}
+
+void output_destruction()
+{
+    for (bool fail : {false, true})
+    {
+        std::promise<void> entered, release, destroying;
+        auto entered_future = entered.get_future();
+        auto release_future = release.get_future();
+        auto destroying_future = destroying.get_future();
+        std::shared_future<uint64_t> pending;
+        bool completed = false;
+        std::future<void> controller;
+        {
+            group_grow::detail::OutputHandoff handoff;
+            struct UnblockOnFailure
+            {
+                std::promise<void>& destroying;
+                std::promise<void>& release;
+                bool active = true;
+                ~UnblockOnFailure()
+                {
+                    if (!active) return;
+                    try { destroying.set_value(); } catch (...) {}
+                    try { release.set_value(); } catch (...) {}
+                }
+            } unblock{destroying, release};
+            pending = handoff.launch([&]
+            {
+                entered.set_value();
+                release_future.get();
+                completed = true;
+                if (fail) throw std::runtime_error("consumer failed on destruction");
+                return uint64_t{};
+            });
+            entered_future.get();
+            controller = std::async(std::launch::async, [&]
+            {
+                destroying_future.get();
+                bool const blocked = pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
+                release.set_value();
+                require(blocked, "output consumer finished before owner destruction");
+            });
+            destroying.set_value();
+            unblock.active = false;
+        }
+        controller.get();
+        require(completed, "output owner released its state before consumer completion");
+        if (fail) rejects([&] { (void)pending.get(); });
+        else require(pending.get() == 0, "output owner changed the completed result");
+    }
+}
+#ifdef XCHPLOT2_NATIVE_CUDA
+void match_bucket_capacity()
+{
+    std::vector<std::pair<bool, uint64_t>> calls;
+    std::vector<uint64_t> copied;
+    uint64_t observed = 60, retried = 67;
+    auto match = [&](bool direct, uint64_t limit) {
+        calls.emplace_back(direct, limit);
+        return direct ? retried : observed;
+    };
+    auto copy = [&](uint64_t count) { copied.push_back(count); };
+    auto collect = [&] { return pos2gpu::collect_match_bucket(60, 92, match, copy); };
+
+    require(collect() == 60 && calls.size() == 1 && !calls.front().first &&
+            copied == std::vector<uint64_t>{60}, "in-range bucket did not use its staging buffer");
+    calls.clear();
+    copied.clear();
+    observed = 66;
+    require(collect() == 67 && calls == std::vector<std::pair<bool, uint64_t>>{{false, 60}, {true, 92}}
+            && copied.empty(), "overflowed bucket did not retry into the remaining output");
+    retried = 93;
+    rejects(collect);
+    retried = 65;
+    rejects(collect);
+    calls.clear();
+    observed = 93;
+    rejects(collect);
+    require(calls.size() == 1 && copied.empty(), "oversized bucket reached final output");
+}
+
+void host_merge_grants()
+{
+    pos2gpu::GpuPipelineConfig cfg{};
+    for (unsigned limit : {1u, 2u}) {
+        std::vector<uint64_t> values{9, 7, 5, 3, 1};
+        std::vector<uint64_t> ends{0, 1, 2, 3, 4, 5};
+        std::vector<unsigned> grants;
+        std::atomic<unsigned> live{0};
+        cfg.host_threads = limit;
+        bool sharing = false;
+        cfg.reserve_host_threads = [&](unsigned& lanes) {
+            require(lanes && lanes <= cfg.host_threads && live.load() == 0, "merge exceeded the host grant");
+            if (sharing) lanes = 1;
+            grants.push_back(lanes);
+            live = lanes;
+            return std::shared_ptr<void>(nullptr, [&](void*) { live = 0; });
+        };
+        pos2gpu::detail::parallel_merge_tree(cfg, 5, ends, [&](size_t left, size_t mid, size_t right) {
+            require(live.load() > 0, "merge ran outside its grant");
+            std::inplace_merge(values.begin() + left, values.begin() + mid, values.begin() + right);
+        });
+        require(std::is_sorted(values.begin(), values.end()) && grants == std::vector<unsigned>{limit, 1, 1} &&
+                live.load() == 0, "bounded merge changed data or retained a grant");
+        rejects([&] {
+            pos2gpu::detail::parallel_merge_tree(cfg, 5, ends, [&](size_t left, size_t, size_t) {
+                if (left == 2) throw std::runtime_error("merge callback failed");
+            });
+        });
+        require(live.load() == 0, "failed merge retained its grant");
+
+        for (auto input : {std::vector<uint64_t>{3, 8, 2, 8, 1, 8, 7}, {4, 4, 1}, {9}}) {
+            std::vector<uint64_t> boundaries{0};
+            auto const rows = (input.size() + 3) / 4;
+            for (unsigned tile = 0; tile < 4; ++tile) {
+                auto const end = std::min(input.size(), size_t(boundaries.back()) + rows);
+                std::sort(input.begin() + boundaries.back(), input.begin() + end);
+                boundaries.push_back(end);
+            }
+            auto expected = input;
+            auto staged = input;
+            std::sort(expected.begin(), expected.end());
+            grants.clear();
+            pos2gpu::detail::merge_fragment_runs(cfg, input.data(), boundaries);
+            require(input == expected, "final fragment merge changed or misplaced a row");
+            auto const wanted = limit == 1 ? std::vector<unsigned>{1, 1} : std::vector<unsigned>{2};
+            require(grants == wanted && !live, "final fragment merge did not share its bounded CPU grant");
+            if (limit == 2) {
+                auto copy = staged;
+                grants.clear();
+                sharing = true;
+                pos2gpu::detail::merge_fragment_runs(cfg, copy.data(), boundaries);
+                sharing = false;
+                require(copy == expected && !live && grants == std::vector<unsigned>{1},
+                        "single-lane fallback failed while sharing CPU with a digest");
+            }
+            std::vector<uint64_t> workspace(staged.size());
+            for (auto lanes : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
+                auto copy = staged;
+                cfg.host_threads = lanes;
+                grants.clear();
+                pos2gpu::detail::merge_fragment_runs(cfg, copy.data(), boundaries, workspace.data());
+                require(copy == expected && !live && grants == std::vector<unsigned>{std::min<unsigned>(lanes, copy.size())},
+                        "staged fragment merge changed data or exceeded its CPU grant");
+            }
+            cfg.host_threads = limit;
+        }
+    }
+}
+
+void xs_tile_merge(unsigned k)
+{
+    struct Row { uint32_t match_info, x; };
+    pos2gpu::GpuPipelineConfig cfg{};
+    cfg.k = k;
+    uint32_t const boundary = 1u << (cfg.k - 2);
+    unsigned grant = 0;
+    cfg.reserve_host_threads = [&](unsigned lanes) {
+        require(!grant && lanes && lanes <= cfg.host_threads, "pair merge exceeded its CPU grant");
+        grant = lanes;
+        return std::shared_ptr<void>(nullptr, [&](void*) { grant = 0; });
+    };
+    for (unsigned lanes : {1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 16u, 24u}) {
+        cfg.host_threads = lanes;
+        for (auto const& ends : std::vector<std::vector<uint64_t>>{
+                 {0, 4, 8}, {0, 2, 4, 6, 8}, {0, 0, 0, 3, 8}, {0, 2, 4, 6, 8, 8},
+                 {0, 2, 4, 6, 8, 8, 8, 8, 8}, {0, 0, 0, 1}}) {
+            std::vector<uint32_t> keys(ends.back()), values(ends.back());
+            std::vector<Row> rows(ends.back()), expected;
+            for (size_t t = 1; t < ends.size(); ++t) {
+                for (auto i = ends[t - 1]; i < ends[t]; ++i) {
+                    keys[i] = i == ends[t - 1] ? boundary : 3 * boundary;
+                    values[i] = static_cast<uint32_t>(i);
+                    expected.push_back({keys[i], values[i]});
+                }
+            }
+            std::stable_sort(expected.begin(), expected.end(), [](Row a, Row b) {
+                return a.match_info < b.match_info;
+            });
+            auto column_keys = keys, column_values = values;
+            unsigned const wanted = std::min({lanes, unsigned(ends.size() - 1), unsigned(keys.size())});
+            auto const caller = std::this_thread::get_id();
+            std::atomic<bool> helper_wrote{false};
+            pos2gpu::detail::merge_pair_tiles(cfg, ends, column_keys.data(), column_values.data(),
+                [&](uint64_t pos, uint32_t key, uint32_t value) {
+                    require(grant == wanted, "final pair merge wrote outside its CPU grant");
+                    if (std::this_thread::get_id() != caller) helper_wrote = true;
+                    column_keys[pos] = key;
+                    column_values[pos] = value;
+                });
+            require(helper_wrote == (wanted > 1) && !grant, "pair merge did not use or release its grant");
+            for (size_t i = 0; i < expected.size(); ++i)
+                require(column_keys[i] == expected[i].match_info && column_values[i] == expected[i].x,
+                        "paired column merge changed the stable permutation");
+            std::array<uint64_t, 5> starts{};
+            pos2gpu::detail::merge_xs_tiles(cfg, ends, keys.data(), values.data(), rows.data(), starts);
+            require(std::equal(rows.begin(), rows.end(), expected.begin(), [](Row a, Row b) {
+                return a.match_info == b.match_info && a.x == b.x;
+            }), "Xs merge changed the order of equal keys");
+            std::array<uint64_t, 5> expected_starts{};
+            for (auto const& row : expected) ++expected_starts[1 + row.match_info / boundary];
+            for (size_t i = 1; i < expected_starts.size(); ++i) expected_starts[i] += expected_starts[i - 1];
+            require(starts == expected_starts, "Xs merge misplaced an empty or nonempty T1 section");
+        }
+        std::vector<uint64_t> const ends{0, 2, 4};
+        std::array<uint32_t, 4> keys{1, 1, 1, 1}, values{};
+        rejects([&] {
+            pos2gpu::detail::merge_pair_tiles(cfg, ends, keys.data(), values.data(),
+                [](uint64_t pos, uint32_t, uint32_t) {
+                    if (pos == 3) throw std::runtime_error("final merge writer failed");
+                });
+        });
+        require(!grant, "failed final pair merge kept its CPU grant");
+    }
+}
+
+void compact_transfer_layout()
+{
+    using group_grow::detail::PackedTransferLayout;
+    auto empty = PackedTransferLayout(18, 0);
+    require(!empty.validation_groups && !empty.payload_words && empty.metadata_words == empty.boundary_words,
+            "empty compact output lost its boundaries");
+    auto layout = PackedTransferLayout(22, group_grow::detail::packed_values_per_group + 1);
+    require(layout.validation_groups == 2 && layout.payload_words == (2049u * 28 + 63) / 64,
+            "compact output omitted a partial CUDA block or payload word");
+    rejects([] { (void)PackedTransferLayout(28, uint64_t(UINT32_MAX) + 1); });
+    require(!group_grow::valid_gpu_tier("pinned") && group_grow::valid_gpu_tier("tiny"),
+            "native tier selection exposed an unsupported algorithm");
+}
+
+void backend_output()
+{
+    match_bucket_capacity();
+    host_merge_grants();
+    xs_tile_merge(18);
+    xs_tile_merge(28);
+    compact_transfer_layout();
+}
+#else
+void match_readback()
+{
+    // A failed counter copy can leave either zero or a plausible old count.
+    // The native failure may be delivered only while finishing the readback.
+    for (auto const& [what, stale] : {std::pair{"T2 match count", 0u}, std::pair{"T3 match count", 19u}}) {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        uint64_t count = 19;
+        std::optional<uint64_t> consumed;
+        auto consume = [&](auto finish) {
+            pos2gpu::finish_match_readback(what, finish);
+            consumed = count;
+        };
+        consume([&] { count = 0; });
+        require(consumed == 0, "an empty successful match must be usable");
+        char const* first = "ze_queue: copy failed (error code = ze:1879048195)";
+        char const* loss = "ze_node_event: could not wait for event (error code = ze:1879048193)";
+        count = stale;
+        consumed.reset();
+        try {
+            consume([&] {
+                pos2gpu::record_async_error(first);
+                pos2gpu::record_async_error(loss);
+            });
+        } catch (pos2gpu::GpuOutputError const& error) {
+            std::string_view message(error.what());
+            require(message.find(what) != message.npos && message.find(first) != message.npos &&
+                    message.find(loss) != message.npos, "readback error lost its table or native cause");
+            require(message.find("readback") != message.npos && message.find("engine reset") != message.npos,
+                    "readback did not identify the failed operation and recovery check");
+            require(error.device_loss == loss && pos2gpu::lost_gpu_backend(message) == "level_zero",
+                    "readback hid the lost device from its owner");
+        }
+        require(!consumed && pos2gpu::async_error_count() == 2,
+                "failed readback released its result or cleared its errors");
+    }
+}
+
+void matching_device_loss()
+{
+    char const* loss = "ze_node_event: Could not wait for event (error code = ze:1879048193)";
+    auto writer = std::async(std::launch::async, [loss] {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        pos2gpu::record_async_error(loss);
+        pos2gpu::check_gpu_output("T1 bands", "writing matched rows");
+    });
+    try {
+        writer.get();
+    } catch (pos2gpu::GpuOutputError const& error) {
+        std::string_view message(error.what());
+        require(error.device_loss == loss && pos2gpu::async_device_loss().empty(),
+                "the native device loss did not travel with the worker exception");
+        require(message.find("T1 bands") != message.npos && message.find("writing matched rows") != message.npos,
+                "matching error lost the phase or pending operation");
+        require(message.find(loss) != message.npos && message.find(loss) == message.rfind(loss) &&
+                message.find("engine reset") != message.npos, "missing or repeated device-loss cause");
+        return;
+    }
+    throw std::runtime_error("matching continued after a lost device");
+}
+
+void hip_output()
+{
+    using pos2gpu::GpuWriterWindow;
+    require(GpuWriterWindow::bounded_hip_writer("gfx1030", 28, true) &&
+            GpuWriterWindow::bounded_hip_writer("gfx1030:xnack-", 28, true) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx1030", 26, true) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx1030", 28, false) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx10300", 28, true) &&
+            GpuWriterWindow::bounded_hip_writer("gfx1031", 26, true) &&
+            GpuWriterWindow::bounded_hip_writer("gfx1031:xnack-", 28, false) &&
+            !GpuWriterWindow::bounded_hip_writer("gfx1100", 28, true),
+            "HIP writer window did not follow the adapter and platform");
+
+    for (auto failure : {"hip_queue: wait failed (error code = HIP:702)", "hipErrorLaunchTimeOut",
+                         "hip_queue: wait failed (error code = HIP:710)", "hipErrorAssert"}) {
+        pos2gpu::ScopedAsyncErrors scope(std::make_shared<pos2gpu::AsyncErrorLog>());
+        pos2gpu::record_async_error("hip_allocator: allocation failed (error code = HIP:2)");
+        pos2gpu::record_async_error(failure);
+        require(pos2gpu::async_device_loss("hip") == failure && pos2gpu::async_device_loss("cuda").empty(),
+                "HIP execution failure lost behind allocation error");
+        bool stopped = false;
+        try { pos2gpu::check_gpu_output("T2 sort"); }
+        catch (pos2gpu::GpuOutputError const& error) {
+            std::string_view message(error.what());
+            stopped = error.device_loss == failure && message.find("T2 sort") != message.npos &&
+                message.find("amdgpu") != message.npos;
+        }
+        require(stopped, "HIP execution failure did not stop output with recovery advice");
+    }
+    require(!pos2gpu::is_gpu_device_loss("HIP:701)") && !pos2gpu::is_gpu_device_loss("HIP:7020)"),
+            "unrelated HIP resource or status code disabled the device");
+}
+
 void streaming_host_sorts()
 {
     pos2gpu::GpuPipelineConfig cfg{};
@@ -700,138 +1024,15 @@ void automatic_overlap()
     }
 }
 
-void batch_output_slots()
+void backend_output()
 {
-    using pos2gpu::BatchOutputSlots;
-    auto push = [](BatchOutputSlots& ring, int expected) {
-        int const slot = ring.acquire();
-        require(slot == expected, "unexpected batch output slot");
-        ring.pushed(slot);
-    };
-    for (int count : {1, 2, 3}) {
-        BatchOutputSlots ring(count, true);
-        for (int i = 0; i < 4; ++i) {
-            push(ring, 0);
-            ring.signal_consumed();
-        }
-        // A producer failure between acquisition and enqueue leaves no lease.
-        for (int i = 0; i < count; ++i) {
-            require(ring.acquire() == i, "failed attempt lost its output slot");
-            push(ring, i);
-        }
-        std::promise<void> entered;
-        auto pending = std::async(std::launch::async, [&] {
-            entered.set_value();
-            return ring.acquire();
-        });
-        entered.get_future().wait();
-        auto const status = pending.wait_for(std::chrono::milliseconds(20));
-        ring.signal_consumed();
-        require(pending.get() == 0 && status == std::future_status::timeout,
-                "busy ring grew past its limit or released a slot before the writer finished");
-        ring.pushed(0);
-        if (count > 1) {
-            ring.signal_consumed();
-            push(ring, 1);
-        }
-        std::promise<void> waiting;
-        auto stopped = std::async(std::launch::async, [&] {
-            waiting.set_value();
-            try { ring.acquire(); }
-            catch (BatchOutputSlots::Stopped const&) { return true; }
-            return false;
-        });
-        waiting.get_future().wait();
-        ring.abort();
-        require(stopped.get(), "stopped writer did not wake a blocked batch producer");
-
-        if (count > 1) {
-            BatchOutputSlots limited(count, true);
-            push(limited, 0);
-            // Only an explicit refusal can shrink the ring. An unrelated
-            // backend error must reach the caller before the same slot retries.
-            rejects([&] { limited.acquire([](int) -> bool {
-                throw std::runtime_error("injected device loss");
-            }); });
-            std::promise<void> declined;
-            auto retry = std::async(std::launch::async, [&] {
-                return limited.acquire([&](int next) {
-                    require(next == 1, "unexpected optional pin");
-                    declined.set_value();
-                    return false;
-                });
-            });
-            declined.get_future().wait();
-            auto const waiting_for_writer = retry.wait_for(std::chrono::milliseconds(20));
-            limited.signal_consumed();
-            require(retry.get() == 0 && waiting_for_writer == std::future_status::timeout,
-                    "declined growth failed to reuse the writer's allocated slot");
-        }
-
-        BatchOutputSlots fixed(count, false);
-        for (int i = 0; i < 2 * count + 1; ++i) {
-            int const slot = fixed.acquire([](int) -> bool {
-                throw std::runtime_error("fixed ring attempted optional pinning");
-            });
-            require(slot == i % count, "fixed output ring did not rotate");
-            fixed.pushed(slot);
-            fixed.signal_consumed();
-        }
-        fixed.abort();
-        rejects([&] { fixed.acquire(); });
-    }
+    match_readback();
+    matching_device_loss();
+    hip_output();
+    streaming_host_sorts();
+    automatic_overlap();
 }
-
-void output_destruction()
-{
-    for (bool fail : {false, true})
-    {
-        std::promise<void> entered, release, destroying;
-        auto entered_future = entered.get_future();
-        auto release_future = release.get_future();
-        auto destroying_future = destroying.get_future();
-        std::shared_future<uint64_t> pending;
-        bool completed = false;
-        std::future<void> controller;
-        {
-            group_grow::detail::OutputHandoff handoff;
-            struct UnblockOnFailure
-            {
-                std::promise<void>& destroying;
-                std::promise<void>& release;
-                bool active = true;
-                ~UnblockOnFailure()
-                {
-                    if (!active) return;
-                    try { destroying.set_value(); } catch (...) {}
-                    try { release.set_value(); } catch (...) {}
-                }
-            } unblock{destroying, release};
-            pending = handoff.launch([&]
-            {
-                entered.set_value();
-                release_future.get();
-                completed = true;
-                if (fail) throw std::runtime_error("consumer failed on destruction");
-                return uint64_t{};
-            });
-            entered_future.get();
-            controller = std::async(std::launch::async, [&]
-            {
-                destroying_future.get();
-                bool const blocked = pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
-                release.set_value();
-                require(blocked, "output consumer finished before owner destruction");
-            });
-            destroying.set_value();
-            unblock.active = false;
-        }
-        controller.get();
-        require(completed, "output owner released its state before consumer completion");
-        if (fail) rejects([&] { (void)pending.get(); });
-        else require(pending.get() == 0, "output owner changed the completed result");
-    }
-}
+#endif
 } // namespace
 
 int main()
@@ -913,18 +1114,14 @@ int main()
         rejects([&] { no_window.drain(source.size(), transfer); });
         pos2gpu::GpuFragmentSink no_consumer{window, &consumer, nullptr};
         rejects([&] { no_consumer.drain(source.size(), transfer); });
-        match_readback();
-        matching_device_loss();
-        hip_output();
         overlapped_output(source);
         sorted_device_output();
         member_output(source);
         host_bucket_offsets();
         fragment_partitions();
-        streaming_host_sorts();
-        automatic_overlap();
         batch_output_slots();
         output_destruction();
+        backend_output();
         std::cout << "bounded GPU output handoff checks passed\n";
     }
     catch (std::exception const& error)
