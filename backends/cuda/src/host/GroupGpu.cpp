@@ -270,6 +270,28 @@ struct GpuProducer::Impl
             if (pool)
             {
                 selected = "pool";
+#ifdef XCHPLOT2_CUDA_AJ
+                // Only grouped resident output may use the retired key column.
+                // Keep pool sizing and dedicated device output policy unchanged.
+                // Pool ownership covers partial construction and all teardown.
+                if (options.member_overlap &&
+                    options.compact_transfer && !options.profile && k == 28 && strength == 2 &&
+                    !pool->overlap_d2h && !pool->copy_stream && !pool->d_frags_dedicated &&
+                    pool->storage_bytes == pool->cap * sizeof(uint32_t))
+                {
+                    cudaStream_t cs = nullptr;
+                    pos2gpu::check_cuda(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking),
+                                       "create resident output stream");
+                    pool->copy_stream = cs;
+                    for (auto* handle : {&pool->e_t3_sorted, &pool->e_evacuated, &pool->e_d2h_done})
+                    {
+                        cudaEvent_t event = nullptr;
+                        pos2gpu::check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
+                                           "create resident output event");
+                        *handle = event;
+                    }
+                }
+#endif
                 base_device_floor = pool->required_device_bytes + margin;
                 initial_device_modes = device_modes(k, capacity, true, base_device_floor, room,
                     options.member_overlap, options.compact_transfer);
@@ -733,7 +755,7 @@ bool GpuProducer::try_prepare_borrowed_output()
     OutputWallTimings wall(impl_->profile, "host-output-allocation", 0);
     try
     {
-        impl_->prepared_borrowed_output = impl_->pool->ensure_pinned(0) != nullptr;
+        impl_->prepared_borrowed_output = impl_->pool->ensure_borrowed_pinned() != nullptr;
         wall.complete = impl_->prepared_borrowed_output;
         return wall.complete;
     }
@@ -753,6 +775,54 @@ std::shared_future<uint64_t> GpuProducer::generate_borrowed_into_async(std::arra
     OutputWallTimings wall(impl_->profile, "generation-borrowed", impl_->next_profile_member());
     if (impl_->transfer) wall.slot_wait_ns += impl_->finish_output(wall.member);
     impl_->release(impl_->transfer);
+#ifdef XCHPLOT2_CUDA_AJ
+    if (!impl_->pool->overlap_d2h && impl_->pool->copy_stream)
+    {
+        try
+        {
+            auto result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, 0,
+                [&] { before_copy(); wall.slot_wait_ns += impl_->finish_output(wall.member); });
+            if (!result.t3_fragments_storage.empty() || result.external_fragments_count > impl_->capacity)
+                throw std::logic_error("GPU producer returned invalid borrowed output");
+            bool const profile_output = impl_->prepared_borrowed_output && impl_->profile;
+            if (profile_output) wall.bytes = result.external_fragments_count * sizeof(uint64_t);
+            auto pending = impl_->handoff.launch([result = std::move(result), consume = std::move(consume),
+                profile = profile_output, member = wall.member, device = impl_->options.device_id,
+                cs = static_cast<cudaStream_t>(impl_->pool->copy_stream)]
+            {
+                // The producer joins this task before re-recording the event
+                // or releasing the pinned slot. No host reads until it lands.
+                OutputWallTimings consumer(profile, "output-borrowed", member);
+                consumer.observes_copy_wait = true;
+                try
+                {
+                    AddWallTime timing(consumer.transfer_wait_ns, profile);
+                    pos2gpu::bind_current_device(device);
+                    pos2gpu::wait_pipeline_d2h(result);
+                }
+                catch (...)
+                {
+                    try { finish_stream(cs); } catch (...) {}
+                    throw;
+                }
+                auto const fragments = result.fragments();
+                { AddWallTime timing(consumer.consume_ns, profile); consume(fragments); }
+                consumer.complete = true;
+                return uint64_t(fragments.size());
+            });
+            wall.complete = true;
+            return pending;
+        }
+        catch (...)
+        {
+            // Includes failed copy submission, callback and handoff launch.
+            try { finish_stream(nullptr); } catch (...) {}
+            try { finish_stream(static_cast<cudaStream_t>(impl_->pool->copy_stream)); } catch (...) {}
+            try { impl_->handoff.finish(); } catch (...) {}
+            throw;
+        }
+    }
+#endif
     auto const result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, 0,
         [&] { before_copy(); wall.slot_wait_ns += impl_->finish_output(wall.member); });
     pos2gpu::wait_pipeline_d2h(result);

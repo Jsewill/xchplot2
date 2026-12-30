@@ -3,6 +3,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/GroupMembers.hpp"
 
+#include <array>
 #include <bit>
 #include <atomic>
 #include <condition_variable>
@@ -927,6 +928,73 @@ private:
         return finish_encode(uint16_t(old_members + new_members.size()), bit_count, previous, size_only);
     }
 
+#ifdef XCHPLOT2_CUDA_AJ
+    // Fresh K28 only, after compact_bounds checked all ten regions and
+    // encode_impl reserved both scratch arrays. No old bits to preserve.
+    uint64_t encode_compact_28(uint64_t ordinal, MemberRegions members, uint64_t previous, size_t& bit_count)
+    {
+        static_assert(PlotGroupFile::PROOFS_PER_CHUNK_BITS == 6);
+        static_assert(std::endian::native == std::endian::little);
+        constexpr uint64_t range = 1ull << 34;
+        constexpr uint64_t low_mask = (1ull << 20) - 1;
+        auto* high = high_.data.get();
+        auto* low = low_.data.get();
+        uint64_t pending = 0;
+        unsigned used = 0;
+        for (size_t m = 0; m < 10; ++m)
+        {
+            auto const region = members[m];
+            auto const* words = region.data_;
+            auto const* bytes = reinterpret_cast<uint8_t const*>(words);
+            uint64_t const base = (ordinal + m) * range;
+            auto emit = [&](uint64_t field, bool first)
+            {
+                uint64_t const current = base | (field & (range - 1));
+                uint64_t const delta = current - previous;
+                if (!delta && !first) return; // Keep a zero first delta.
+                previous = current;
+
+                uint64_t const upper = delta >> 20;
+                group_tools::require(upper < 44u * 178u, "unencodable group fragment delta");
+                // 5891 * 178 = 2^20 + 22. The checked input is <7832,
+                // so the reciprocal error stays below 1/178 for all fields.
+                uint32_t const q = (uint32_t(upper) * 5891u) >> 20;
+                *high++ = uint8_t(uint32_t(upper) - 178u * q);
+                uint64_t const code = (((1ull << q) - 1) << 20) | (delta & low_mask);
+                pending |= code << used;
+                unsigned const next = used + 21 + q;
+                if (next >= 64)
+                {
+                    std::memcpy(low, &pending, sizeof(pending));
+                    low += sizeof(pending);
+                    // Discard 64 - used bits, including the exact-fit case
+                    // with used == 0. Neither shift can reach 64.
+                    pending = (code >> 1) >> (63 - used);
+                }
+                used = next & 63;
+            };
+
+            size_t bit = (region.packed_base_ >> 6) & 63;
+            size_t const last = region.size() - 1;
+            // Two remaining 34-bit fields guarantee eight readable bytes.
+            for (size_t i = 0; i < last; ++i, bit += 34)
+            {
+                uint64_t word;
+                std::memcpy(&word, bytes + (bit >> 3), sizeof(word));
+                emit(word >> (bit & 7), i == 0);
+            }
+            size_t const index = bit >> 6;
+            unsigned const shift = unsigned(bit & 63);
+            uint64_t tail = words[index] >> shift;
+            if (shift > 30) tail |= words[index + 1] << (64 - shift);
+            emit(tail, last == 0);
+        }
+        high_.size = size_t(high - high_.data.get());
+        if (used) std::memcpy(low, &pending, bytes_for_bits(used));
+        bit_count = size_t(low - low_.data.get()) * 8 + used;
+        return previous;
+    }
+#endif
     size_t encode_impl(uint64_t ordinal, std::span<uint8_t const> old_chunk,
         uint16_t old_members, MemberRegions new_members,
         bool size_only)
@@ -974,7 +1042,12 @@ private:
         reserve(high_, symbols);
         size_t low_size = bytes_for_bits(total_bits);
         if (!size_only) resize(low_, low_size);
-        previous = append_deltas(ordinal, old_members, new_members, previous, size_only, bit_count);
+#ifdef XCHPLOT2_CUDA_AJ
+        if (bounded && !size_only && !old_members && members == 10 && k_ == 28)
+            previous = encode_compact_28(ordinal, new_members, previous, bit_count);
+        else
+#endif
+            previous = append_deltas(ordinal, old_members, new_members, previous, size_only, bit_count);
         if (bounded)
         {
             group_tools::require(high_.size <= symbols && bit_count <= total_bits,
@@ -1494,7 +1567,8 @@ public:
     // Build a single row per task instead of materializing a whole window
     // and walking it again to compute the same scratch estimates.
     std::span<EncodedBlock const> encode_fresh_compact(uint64_t first, Members members,
-        std::span<uint64_t> sizes, std::span<FragmentRegion> regions, uint64_t max_work, bool retain_previous)
+        std::span<uint64_t> sizes, std::span<FragmentRegion> regions, uint64_t max_work, bool retain_previous,
+        uint64_t lane_extra = 0)
     {
         std::lock_guard run(run_mutex_);
         size_t const lanes = std::min(sizes.size(), codecs_.size());
@@ -1502,7 +1576,8 @@ public:
         group_tools::require(lanes && !remote_ && !members.empty() && max_work > base &&
             regions.size() / members.size() >= lanes, "invalid compact encoder window");
         size_t const per_task = (sizes.size() - 1) / lanes + 1;
-        group_tools::require(per_task <= (UINT64_MAX - base) / (max_work - base), "compact window overflow");
+        group_tools::require(lane_extra <= UINT64_MAX - base &&
+            per_task <= (UINT64_MAX - base - lane_extra) / (max_work - base), "compact window overflow");
         if (retain_previous) for (auto& codec : codecs_) codec->next_window();
         blocks_.resize((sizes.size() - 1) / per_task + 1);
         scheduler_->run_ranges(sizes.size(), per_task, [&](size_t task, size_t begin, size_t end)
@@ -1511,9 +1586,15 @@ public:
             Observe observe{*this, cpu};
             ThreadCpuTimer timing(cpu);
             auto& codec = *codecs_[task];
-            codec.prepare(base + (end - begin) * (max_work - base));
+            codec.prepare(base + lane_extra + (end - begin) * (max_work - base));
             codec.clear_output();
             auto row = regions.subspan(task * members.size(), members.size());
+#ifdef XCHPLOT2_CUDA_AJ
+            // Avoid sharing cache lines between adjacent workers' descriptor rows.
+            alignas(64) std::array<FragmentRegion, 10> local_row;
+            if (k_ == 28 && members.size() == local_row.size())
+                row = std::span<FragmentRegion>(local_row);
+#endif
             for (size_t i = begin; i < end; ++i)
             {
                 for (size_t m = 0; m < members.size(); ++m)

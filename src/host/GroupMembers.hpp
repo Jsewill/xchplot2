@@ -187,6 +187,9 @@ public:
     Iterator begin() const { return {this, 0}; }
     Iterator end() const { return {this, count_}; }
 private:
+#ifdef XCHPLOT2_CUDA_AJ
+    friend class ChunkCodec;
+#endif
     friend class MemberView;
     uint64_t const* data_ = nullptr;
     size_t count_ = 0;

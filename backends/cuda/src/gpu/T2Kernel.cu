@@ -40,8 +40,14 @@ T2MatchParams make_t2_params(int k, int strength)
 
 namespace {
 
+#ifdef XCHPLOT2_CUDA_AJ
+constexpr unsigned min_blocks = 5;
+#else
+constexpr unsigned min_blocks = 4;
+#endif
+
 template<class Offset>
-__global__ __launch_bounds__(256, 4) void match_all_buckets(
+__global__ __launch_bounds__(256, min_blocks) void match_all_buckets(
     AesHashKeys keys,
     uint64_t const* __restrict__ meta_l_slice,
     uint64_t section_l_row_start,
@@ -66,8 +72,9 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     uint64_t out_capacity,
     uint32_t bucket_begin, uint32_t bucket_end)
 {
-    __shared__ MatchCandidates<uint64_t> pairs;
-    if (threadIdx.x == 0) pairs.count = 0;
+    __shared__ MatchCandidates<uint64_t, 191> pairs;
+    typename decltype(pairs)::Lane lane_work{};
+    pairs.reset();
     constexpr int banks = match_aes_banks<exact_match_offsets<Offset>>;
     __shared__ uint32_t sT[256 * (banks ? banks : 4)];
     if constexpr (banks) load_aes_t0_smem_rep<banks>(sT);
@@ -113,10 +120,10 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
         bool full = false;
         visit_matches(index, d_offsets, mi_r_slice, section_r_row_start, r_bucket,
                       num_match_target_bits, fine_bits, target_l, [&](uint64_t r) {
-            pairs.add(meta_l, meta_r_slice[r], full, emit);
+            pairs.add(meta_l, meta_r_slice[r], full, emit, lane_work);
         });
     }
-    pairs.drain(emit);
+    pairs.drain(emit, lane_work);
 }
 
 } // namespace

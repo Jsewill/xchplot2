@@ -764,6 +764,9 @@ struct ResidentDevice {
     int phase = -1;
     resident::SharedWriter writer{};
     cudaStream_t download = nullptr;
+#ifdef XCHPLOT2_CUDA_AJ
+    cudaEvent_t storage_ready = nullptr;
+#endif
 
     void end() { finish(phase); phase = -1; }
     void begin(char const* name)
@@ -857,13 +860,21 @@ struct ResidentDevice {
     {
         auto* in = reinterpret_cast<uint32_t*>(b);
         auto* out = reinterpret_cast<uint32_t*>(a);
+#ifdef XCHPLOT2_CUDA_AJ
+        // Prefer CUB finishing with packed pairs already in b.
+        if (cfg.k == 28 && cfg.strength == 2) std::swap(in, out);
+#endif
         uint64_t const n = 1u << cfg.k;
         CHECK(launch_xs_gen(cfg.plot_id.data(), cfg.k, false, in, in + cap, stream));
         cub::DoubleBuffer<uint32_t> keys(in, out), values(in + cap, out + cap);
         size_t space = bytes;
         CHECK(radix_sort_pairs(scratch, space, keys, values, n, 0, cfg.k, stream));
         CHECK(launch_xs_pack(keys.Current(), values.Current(), reinterpret_cast<XsCandidateGpu*>(keys.Alternate()), n, stream));
-        if (keys.Alternate() != in) copy(b, a, n * sizeof(uint64_t));
+        if (keys.Alternate() != reinterpret_cast<uint32_t*>(b)) copy(b, a, n * sizeof(uint64_t));
+#ifdef XCHPLOT2_CUDA_AJ
+        // Xs used only the pair buffers and scratch. T1 will reuse storage.
+        if (storage_ready) CHECK(cudaStreamWaitEvent(stream, storage_ready, 0));
+#endif
     }
     uint64_t first(uint64_t* b, uint64_t* a, uint32_t* k, uint32_t cap)
     {
@@ -1006,6 +1017,11 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         ResidentDevice<decltype(begin_phase), decltype(end_phase)> device{
             cfg, stream, begin_phase, end_phase, d_count, d_sort_scratch, index_size, prefix};
         auto* counts = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(d_sort_scratch) + index_size);
+#ifdef XCHPLOT2_CUDA_AJ
+        // Waiting on an event before its first record is a no-op.
+        // A non-dedicated stream is provisioned only by the opted-in group producer.
+        if (!pool.overlap_d2h && pool.copy_stream) device.storage_ready = static_cast<cudaEvent_t>(pool.e_d2h_done);
+#endif
         auto const rows = resident::match(device, d_frags_out, reinterpret_cast<uint64_t*>(pair_a),
                                           storage, cap, 1u << cfg.strength,
                                           static_cast<uint64_t*>(d_sort_scratch), counts);
@@ -1256,6 +1272,34 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg, GpuBufferP
         }
     }
     if (!output && !sink && t3_count > 0) {
+#ifdef XCHPLOT2_CUDA_AJ
+        if (!pool.overlap_d2h && pool.copy_stream && acquire_pinned && !cfg.profile && t3_count <= cap &&
+            t3_count > pool.storage_bytes / sizeof(uint64_t)) {
+            // CUB returned a pair buffer. The key column is dead until the
+            // next T1. Stage only the suffix there, concurrently downloading
+            // the disjoint prefix directly into the existing pinned slot.
+            auto cs = static_cast<cudaStream_t>(pool.copy_stream);
+            auto sorted = static_cast<cudaEvent_t>(pool.e_t3_sorted);
+            auto staged = static_cast<cudaEvent_t>(pool.e_evacuated);
+            auto done = static_cast<cudaEvent_t>(pool.e_d2h_done);
+            size_t const suffix = pool.storage_bytes / sizeof(uint64_t);
+            size_t const prefix = t3_count - suffix;
+            CHECK(cudaEventRecord(sorted, stream));
+            CHECK(cudaStreamWaitEvent(cs, sorted, 0));
+            CHECK(cudaMemcpyAsync(storage, d_frags_sorted + prefix, suffix * sizeof(uint64_t),
+                                  cudaMemcpyDeviceToDevice, cs));
+            CHECK(cudaEventRecord(staged, cs));
+            CHECK(cudaMemcpyAsync(h_pinned_t3, d_frags_sorted, prefix * sizeof(uint64_t),
+                                  cudaMemcpyDeviceToHost, stream));
+            // Both readers of the pair must finish before the next Xs.
+            CHECK(cudaStreamWaitEvent(stream, staged, 0));
+            CHECK(cudaStreamSynchronize(stream));
+            CHECK(cudaMemcpyAsync(h_pinned_t3 + prefix, storage, suffix * sizeof(uint64_t),
+                                  cudaMemcpyDeviceToHost, cs));
+            CHECK(cudaEventRecord(done, cs));
+            result.d2h_done_event = done;
+        } else
+#endif
         if (pool.overlap_d2h && pool.copy_stream && pool.e_t3_sorted &&
             pool.e_evacuated && pool.e_d2h_done)
         {

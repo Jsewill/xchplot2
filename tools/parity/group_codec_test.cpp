@@ -858,6 +858,34 @@ void compact_regions()
                     copy(codec.output()) == combined,
                     "compact bounds changed combined bytes, append bytes, or size-only output");
         }
+        if (k == 28)
+        {
+            // Exercise a zero first delta, duplicates, non-word-aligned
+            // regions and cross-word tails with typical K28 chunk sizes.
+            std::vector<uint64_t> rows;
+            for (auto chunk : samples)
+            {
+                for (uint64_t i = 0; i < 64; ++i)
+                {
+                    rows.push_back(chunk * range + i * ((range - 1) / 63));
+                    if (i == 0 || i == 31 || i == 63) rows.push_back(rows.back());
+                }
+            }
+            CompactMemberBuilder ten_builder(k, rows.size());
+            ten_builder.append(rows);
+            auto const member = ten_builder.finish();
+            for (size_t i = 0; i < samples.size(); ++i)
+            {
+                std::array<std::span<uint64_t const>, 10> raw_ten;
+                std::array<FragmentRegion, 10> packed_ten;
+                raw_ten.fill(std::span<uint64_t const>(rows).subspan(i * 67, 67));
+                packed_ten.fill(member.view().region(samples[i]));
+                auto const reference = copy(codec.encode(samples[i], {}, 0, raw_ten));
+                require(copy(codec.encode(samples[i], {}, 0, packed_ten)) == reference &&
+                        codec.encoded_size(samples[i], {}, 0, packed_ten) == reference.size(),
+                        "fresh ten-member compact chunk differs from raw input");
+            }
+        }
         rejects([&] { packed.view().region(chunks); });
         rejects([&] { packed.view().region(0, 1, 1); });
         rejects([&] { borrowed.view().region(0, raw.size(), 1); });
