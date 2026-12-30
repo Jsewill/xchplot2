@@ -43,7 +43,7 @@ T1MatchParams make_t1_params(int k, int strength)
 namespace {
 
 template<bool SeparateLeft, class Offset>
-__global__ __launch_bounds__(256, 4) void match_all_buckets(
+__global__ __launch_bounds__(match_threads<Offset>, 4) void match_all_buckets(
     AesHashKeys keys,
     XsCandidateGpu const* __restrict__ sorted_xs,
     uint32_t const* __restrict__ left_xs,
@@ -146,11 +146,11 @@ cudaError_t launch_t1_match_range(
     auto const keys = make_keys(plot_id_bytes);
     return launch_match_batches(params, d_sorted_xs, 0, d_temp_storage,
         bucket_begin, bucket_end, stream,
-        [&](dim3 grid, auto* offsets, auto* index, uint32_t first, uint32_t) {
+        [&](dim3 grid, unsigned threads, auto* offsets, auto* index, uint32_t first, uint32_t) {
             // Select the input format once per launch. Testing the buffer
             // inside the row loop also slows full-table matches.
             auto launch = [&]<bool SeparateLeft>() {
-                match_all_buckets<SeparateLeft><<<grid, 256, 0, stream>>>(
+                match_all_buckets<SeparateLeft><<<grid, threads, 0, stream>>>(
                     keys, d_sorted_xs, d_left_xs, offsets, index, 1u << params.num_match_key_bits, first,
                     params.k, params.num_section_bits, params.num_match_target_bits, params.fine_bits,
                     params.strength - 2, (1u << params.num_match_target_bits) - 1,
