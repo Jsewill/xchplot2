@@ -15,6 +15,7 @@
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeWorker.hpp"
 #endif
+#include "bench_stats.hpp"
 #include "doctor.hpp"
 #include "size_options.hpp"
 #include "host/ShellArgument.hpp"
@@ -974,7 +975,7 @@ char const* unmeasured_reason(pos2gpu::Unmeasured why)
 // batch of 4 plots across 4 workers reported three of them as unmeasurable and
 // printed no sizing at all: every worker finished exactly one plot, the window
 // shut at the earliest of those four completions, and the other three landed
-// 0.3 s past it. See RateWindow in BenchStats.hpp.
+// 0.3 s past it. See RateWindow in bench_stats.hpp.
 void print_run_workers(char const* prefix, pos2gpu::BatchResult const& res)
 {
     if (res.workers.size() < 2) return;  // nothing to compare or balance
@@ -1211,7 +1212,7 @@ struct BenchMeasurement {
     pos2gpu::BatchResult result;
     std::map<std::string, BenchFile> files;
     std::vector<std::uint64_t> plot_sizes;
-    pos2gpu::BenchStats stats;   // per-worker + aggregate; see BenchStats.hpp
+    pos2gpu::BenchStats stats;   // per-worker + aggregate; see bench_stats.hpp
     double rate_tib_s = 0.0;
     double s_per_plot = 0.0;
     double gib_per_plot = 0.0;

@@ -302,7 +302,7 @@ foreach(target plot_file_parity cuda_cooperative_parity)
 endforeach()
 
 # bench_stats_test — the multi-worker bench arithmetic (per-worker warmup
-# exclusion, drain-tail truncation, sum-of-rates aggregate). BenchStats.hpp is
+# exclusion, drain-tail truncation, sum-of-rates aggregate). bench_stats.hpp is
 # header-only and free of CUDA/GPU deps precisely so this can be built and run
 # anywhere, with no device present: it is pure arithmetic over synthetic
 # timelines, and it is the only thing standing between a plausible-looking

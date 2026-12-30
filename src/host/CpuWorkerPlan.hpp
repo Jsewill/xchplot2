@@ -2,7 +2,7 @@
 #pragma once
 
 #include "host/CpuPlotMemory.hpp"
-#include "host/BenchStats.hpp"
+#include "host/BatchTiming.hpp"
 #include "host/NumaTopology.hpp"
 
 #include <compare>

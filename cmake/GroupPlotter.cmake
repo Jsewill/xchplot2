@@ -31,7 +31,7 @@ function(pos2_grow_identity target upstream_dir)
                  CpuPlotTuning.hpp CpuReplay.hpp SortedBin.hpp NumaTopology.hpp NumaTopology.cpp HostCgroup.hpp
                  HostMemory.hpp JoiningThread.hpp FileReservation.hpp ShellArgument.hpp
                  PlotParameters.hpp PlotNames.hpp GroupOutputIndex.hpp PlotFileWriterParallel.hpp PlotOutputTemp.hpp
-                 BatchPlotter.hpp BatchGpuSelection.hpp BenchStats.hpp GpuPlotter.hpp GpuPipeline.hpp GpuFragmentOutput.hpp GpuReplay.hpp
+                 BatchPlotter.hpp BatchGpuSelection.hpp BatchTiming.hpp GpuPlotter.hpp GpuPipeline.hpp GpuFragmentOutput.hpp GpuReplay.hpp
                  MultiGpuPipelineParallel.hpp VramBudget.hpp PoolSizing.hpp ResidentSizing.hpp MatchSizing.hpp
                  GroupStaging.hpp GroupStorage.hpp GroupStorageTopology.hpp GroupVolumeCapacity.hpp GroupFilePlacement.hpp
                  GroupMergerfsFile.hpp GroupMounts.hpp GroupMergeState.hpp GroupMerge.hpp GroupExternal.hpp

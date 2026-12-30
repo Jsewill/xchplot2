@@ -72,7 +72,7 @@ set_target_properties(host_spill_policy_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tools/parity")
 
 # bench_stats_test — the multi-worker bench arithmetic (per-worker warmup
-# exclusion, drain-tail truncation, sum-of-rates aggregate). BenchStats.hpp is
+# exclusion, drain-tail truncation, sum-of-rates aggregate). bench_stats.hpp is
 # header-only and free of SYCL/GPU deps precisely so this can be built and run
 # anywhere, with no device present: it is pure arithmetic over synthetic
 # timelines, and it is the only thing standing between a plausible-looking

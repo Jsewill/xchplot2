@@ -767,15 +767,6 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     }
     int const pool_k = entries[0].k, pool_strength = entries[0].strength;
 
-    // Resolve the target device list (see resolve_batch_devices):
-    //   use_all_devices  → enumerate at runtime, one worker per GPU
-    //   device_ids       → use these explicit ids
-    //   (neither)        → empty list → single-device default selector
-    //   cpu_workers      → orthogonal: append that many kCpuDeviceId
-    //                      entries so the CPU runs as N more workers.
-    //                      Mixes with the above (--cpu alone → CPU only;
-    //                      --cpu --devices all → all GPUs + CPU; etc.).
-    //                      The count is capped at what host RAM holds.
     std::string gate_note;
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
