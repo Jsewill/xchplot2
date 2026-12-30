@@ -315,7 +315,7 @@ auto paired_match_lookup(Offset const* index, Row const* rows, uint64_t row_star
 }
 
 template<uint32_t Table, class Lookup, class Left, class Right, class LeftMeta, class RightMeta, class Emit>
-void submit_fixsliced_matches(sycl::handler& h, uint32_t buckets, PairedMatchRange range, Lookup lookup,
+void submit_fixsliced_matches(sycl::queue const& q, sycl::handler& h, uint32_t buckets, PairedMatchRange range, Lookup lookup,
                               AesHashKeys const& keys, int extra_rounds_bits, Left left, Right right,
                               LeftMeta left_meta, RightMeta right_meta, Emit emit)
 {
@@ -325,7 +325,10 @@ void submit_fixsliced_matches(sycl::handler& h, uint32_t buckets, PairedMatchRan
     constexpr unsigned lanes = match_threads / 4;
     constexpr uint32_t batch = 2 * lanes;
     constexpr uint32_t capacity = 2 * batch;
-    constexpr uint32_t tile = 4 * match_threads;
+    // Amortize partial drains over twice as many rows on Radeon. The
+    // ring size and the bounded Level Zero dispatches stay unchanged.
+    uint32_t const tile = q.get_device().get_backend() == sycl::backend::hip
+        ? 8 * match_threads : 4 * match_threads;
     static_assert(2 * lanes <= (UINT32_MAX - batch) / (capacity + 1));
     size_t const tiles = (size_t{range.groups} * match_threads + tile - 1) / tile;
     auto const expanded = fixslice::prepare(keys);

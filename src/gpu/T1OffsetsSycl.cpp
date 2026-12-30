@@ -146,7 +146,7 @@ void launch_t1_match_all_buckets(
                 PairedMatchRange const range{d_offsets, first, num_match_keys, left_group, groups,
                                              num_match_target_bits, target_mask};
                 auto const lookup = paired_match_lookup(index, d_sorted_xs, 0, num_section_bits, fine_bits);
-                submit_fixsliced_matches<1>(h, count, range, lookup, keys, extra_rounds_bits,
+                submit_fixsliced_matches<1>(q, h, count, range, lookup, keys, extra_rounds_bits,
                     left,
                     [=](uint32_t r) { return d_sorted_xs[r].x; },
                     [](uint64_t x) { return x; }, [](uint64_t x) { return x; }, store);
