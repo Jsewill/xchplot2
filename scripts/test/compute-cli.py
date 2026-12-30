@@ -3235,13 +3235,14 @@ def check(binary, root, service_manager=False):
         # Only the fake systemctl needs this socket. Keep it out of TCP
         # discovery and independent of the length of the scratch path.
         manager_dir = manager_cleanup.enter_context(tempfile.TemporaryDirectory(prefix="xchplot2-manager-"))
-        manager_socket = str(Path(manager_dir) / "systemctl.sock")
+        manager_socket = manager_cleanup.enter_context(fixtures["unix_listener_path"](manager_dir, "systemctl.sock"))
         manager_server = manager_cleanup.enter_context(socketserver.UnixStreamServer(manager_socket, ManagerRequest))
         threading.Thread(target=manager_server.serve_forever, daemon=True).start()
         manager_cleanup.callback(manager_server.shutdown)
         manager.write_text("#!" + sys.executable + "\nimport json, os, socket, sys\n"
                            "with socket.socket(socket.AF_UNIX) as client:\n"
-                           f"    client.connect({manager_socket!r})\n"
+                           f"    os.chdir({manager_dir!r})\n"
+                           "    client.connect('systemctl.sock')\n"
                            "    client.sendall((json.dumps([sys.argv[1:], os.getenv('SERVICE_START')]) + '\\n').encode())\n"
                            "    sys.exit(int(client.recv(64)))\n")
         manager.chmod(0o700)
