@@ -5,6 +5,7 @@
 #include <iostream>
 #include <random>
 #include <sys/wait.h>
+#include <thread>
 
 using namespace group_grow;
 using group_tools::require;
@@ -1855,6 +1856,33 @@ void indexed_members()
         builder.append(members[i]);
         moved[i] = builder.finish();
     }
+    hash.truncate(1);
+    // Only the digest can run off-thread with one encoding lane. Cancel it
+    // before the first checkpoint, then retry on the very same engine.
+    {
+        auto local = config;
+        local.workers = 1;
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(2);
+        auto const caller = std::this_thread::get_id();
+        bool interrupt = true;
+        local.cancelled = [&] { return interrupt && std::this_thread::get_id() != caller; };
+        auto const path = name + "/unfinished-prefix.gplot";
+        {
+            Engine engine(path, local, false, identity);
+            engine.confirm_identity();
+            auto const initial = std::filesystem::file_size(path);
+            bool stopped = false;
+            try { engine.append(moved, &hash); }
+            catch (ConstructionInterrupted const&) { stopped = true; }
+            require(stopped, "deferred digest did not observe cancellation on the codec worker");
+            require(!engine.identity().pending && std::filesystem::file_size(path) == initial,
+                    "incomplete member digest left a checkpoint or output allocation");
+            interrupt = false;
+            auto const result = engine.append(moved, &hash);
+            require(result.accepted && result.fresh_single_pass, "cannot retry unfinished digest");
+        }
+        require(contents(path) == canonical, "digest retry changed canonical bytes");
+    }
     pid_t const child = ::fork();
     require(child >= 0, "cannot fork immutable digest recovery check");
     if (!child)
@@ -1862,7 +1890,9 @@ void indexed_members()
         ::setenv("XCHPLOT2_GROW_FAILPOINT", "direct-committed", 1);
         try
         {
-            Engine engine(name + "/cached-recovery.gplot", config, false, identity);
+            auto local = config;
+            local.cpu_scheduler = std::make_shared<CodecScheduler>(local.workers);
+            Engine engine(name + "/cached-recovery.gplot", local, false, identity);
             engine.confirm_identity();
             engine.append(moved, &hash);
         }
@@ -1873,6 +1903,9 @@ void indexed_members()
     int status = 0;
     require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 86,
             "immutable digest recovery did not reach a committed checkpoint");
+    for (size_t i = hash.size(); i < moved.size(); ++i) hash.append(moved[i].view(), [] {});
+    require(hash.digest_for(moved) == std::optional(expected_digest),
+            "deferred recovery input changed the complete cached digest");
     {
         Engine engine(name + "/cached-recovery.gplot", config, true);
         engine.confirm_identity();

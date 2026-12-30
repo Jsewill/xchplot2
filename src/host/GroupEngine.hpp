@@ -774,12 +774,13 @@ private:
     void rewrite(Plan const& plan, Members members, Record& record);
     Result finish(Plan const& plan);
     Result create(Plan& plan, Members members, Record& record, uint64_t compact_work = 0);
-    Result apply_prepared(Plan& plan, Members members, uint64_t compact_work = 0);
+    std::optional<Plan> size_fresh(Members members, uint64_t* rejected_minimum);
+    Result apply_prepared(Plan& plan, Members members, uint64_t compact_work = 0, std::future<void>* digest = nullptr);
     template <typename Receive>
     std::optional<AppendResult> write_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
     struct FreshSpaceLimit { char const* reason = nullptr; uint64_t required = 0, available = 0; };
     bool admit_fresh_space(Plan& plan, uint64_t payload_end, FreshSpaceLimit* limit = nullptr);
-    void initialize_prepared(Plan& plan);
+    void initialize_prepared(Plan& plan, std::future<void>* digest = nullptr);
     Result finish_fresh(Plan& plan, Record const& record);
     std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin,
                                          Members members, uint64_t compact_work = 0);
@@ -1822,6 +1823,13 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
 
 inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash const* hash, uint64_t* rejected_minimum)
 {
+    auto result = size_fresh(members, rejected_minimum);
+    if (result) result->members_digest = digest_members(members, hash);
+    return result;
+}
+
+inline std::optional<Plan> Engine::size_fresh(Members members, uint64_t* rejected_minimum)
+{
     if (rejected_minimum) *rejected_minimum = 0;
     config_.check_running();
     require(confirmed_, "caller must confirm requested identity and budgets before planning");
@@ -1836,7 +1844,6 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     result.new_members = uint16_t(members.size());
     result.header = identity_.header;
     result.header.group_size = result.new_members;
-    result.members_digest = digest_members(members, hash);
     size_t const chunks = old_sizes_.size();
     result.sizes.resize(chunks);
     ConstructionTiming sizing;
@@ -2122,7 +2129,7 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     try
     {
         uint64_t minimum = 0;
-        plan = plan_fresh(members, hash, &minimum);
+        plan = size_fresh(members, &minimum);
         if (minimum) return {false, false, minimum, minimum, "final output exceeds capacity", {}};
         if (!plan) plan = this->plan(members, hash);
     }
@@ -2141,7 +2148,7 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     }
     AppendResult result{plan->accepted, plan->fresh_single_pass,
         plan->final_bytes, plan->peak_file_bytes, plan->reason, {}};
-    // plan_fresh already admitted every chunk before any encoder output
+    // size_fresh already admitted every chunk before any encoder output
     // was borrowed. No caller can change the workers or members between
     // phases here. Public apply and resume repeat admission independently.
     if (plan->accepted)
@@ -2151,22 +2158,39 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
         uint64_t work = plan->fresh_single_pass && !config_.remote_encoder ? plan->largest_fresh_work : 0;
         for (size_t i = 0; work && i < members.size(); ++i)
             if (!members[i].compact() || !members[i].immutable_id()) work = 0;
-        result.result = apply_prepared(*plan, members, work);
+        // Only fresh, immutable inputs can overlap the remaining digest
+        // with allocation. No recovery record may precede its completion.
+        std::future<void> digest;
+        struct Drain
+        {
+            std::future<void>& task;
+            ~Drain() { if (task.valid()) task.wait(); }
+        } drain{digest};
+        if (plan->fresh_single_pass)
+        {
+            auto bind = [this, members, hash, &target = plan->members_digest]
+            { target = digest_members(members, hash); };
+            if (work && hash && hash->size() < members.size() &&
+                config_.cpu_scheduler && config_.cpu_scheduler->can_overlap())
+                digest = config_.cpu_scheduler->submit(bind);
+            else bind();
+        }
+        result.result = apply_prepared(*plan, members, work, digest.valid() ? &digest : nullptr);
     }
     return result;
 }
 
-inline Result Engine::apply_prepared(Plan& plan, Members members, uint64_t compact_work)
+inline Result Engine::apply_prepared(Plan& plan, Members members, uint64_t compact_work, std::future<void>* digest)
 {
     config_.check_running();
     PhaseTimer timing(stats_, WorkPhase::encode, config_.progress);
-    initialize_prepared(plan);
+    initialize_prepared(plan, digest);
     if (plan.fresh_single_pass) return create(plan, members, *record_, compact_work);
     rewrite(plan, members, *record_);
     return finish(plan);
 }
 
-inline void Engine::initialize_prepared(Plan& plan)
+inline void Engine::initialize_prepared(Plan& plan, std::future<void>* digest)
 {
     auto saved = std::make_unique<Record>();
     std::memcpy(saved->magic.data(), "XCHPLOT2GROWv1\0\0\0", saved->magic.size());
@@ -2189,7 +2213,6 @@ inline void Engine::initialize_prepared(Plan& plan)
         saved->new_frontier = saved->old_frontier;
     }
     std::copy(identity_.memo.begin(), identity_.memo.end(), saved->memo.begin());
-    saved->members_digest = plan.members_digest;
     auto const build = std::string_view(GROW_IDENTITY);
     std::copy_n(build.begin(), std::min(build.size(), saved->build.size()), saved->build.begin());
     if (!identity_.old_members)
@@ -2212,6 +2235,8 @@ inline void Engine::initialize_prepared(Plan& plan)
     try
     {
         require(file_io::resize_file(fd_, file_io::Offset(plan.peak_file_bytes)) == 0, "cannot extend allocated construction file");
+        if (digest) digest->get();
+        saved->members_digest = plan.members_digest;
         checkpoint(*saved);
     }
     catch (...)

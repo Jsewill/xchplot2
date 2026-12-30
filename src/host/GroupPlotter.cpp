@@ -4184,6 +4184,14 @@ struct Producer
             if (borrow) break;
         }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        // Hand the writer a sealed prefix. Finish any hash already in
+        // progress, but let the remaining suffix overlap file allocation.
+        if (resident_input && first == 0 && pending_unhashed && pending && values.size() + 1 == wanted)
+        {
+            std::lock_guard lock(digest.mutex);
+            digest.queued.clear();
+            pending_unhashed = false;
+        }
         finish_pending();
         digest.finish();
         borrowed.release();
@@ -8365,7 +8373,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             }
             if (incoming.size() == 1) break;
             incoming.pop_back();
-            if (hash) hash->truncate(incoming.size());
+            if (hash) hash->truncate(std::min(hash->size(), incoming.size()));
             borrowed.reset(); // A borrowed member is always the final candidate.
         }
         require(appended.has_value(), "empty batch plan");
