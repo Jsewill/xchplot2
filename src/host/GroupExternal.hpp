@@ -605,16 +605,17 @@ inline bool independent_packing_io(StorageDevice const& target, std::span<Storag
     if (target.drives.empty() && target.remote_endpoint.empty()) return false;
     return std::none_of(sources.begin(), sources.end(), [&](auto const& source) { return storage_may_overlap(source, target); });
 }
-// One in-flight output window can share an NVMe queue with the scratch
+// One in-flight output window can share an SSD queue with the scratch
 // reader. This is still one device for bandwidth, leases and farm protection.
-inline bool shared_packing_nvme(StorageDevice const& target, StorageDevice const& source)
+inline bool shared_packing_ssd(StorageDevice const& target, StorageDevice const& source)
 {
-    return target.nvme && source.nvme && !target.zoned && !source.zoned &&
-        target.drives.size() == 1 && target.drives == source.drives;
+    if (target.drives.size() != 1 || target.drives != source.drives || target.zoned || source.zoned) return false;
+    if (target.nvme || source.nvme) return target.nvme && source.nvme;
+    return target.nonrotating && source.nonrotating && !target.thin && !source.thin;
 }
 inline bool packing_io_overlap(StorageDevice const& target, StorageDevice const& source, bool governed)
 {
-    return independent_packing_io(target, {&source, 1}) || (!governed && shared_packing_nvme(target, source));
+    return independent_packing_io(target, {&source, 1}) || (!governed && shared_packing_ssd(target, source));
 }
 struct Descriptor
 {
@@ -3956,14 +3957,16 @@ inline void ExternalEngine::pack(Members members)
     if (output_overlap)
     {
         auto const target = storage_device(file_io::native_path(path_).parent_path());
+        bool shared_ssd = false;
         for (auto const& root : roots_)
         {
             auto const source = storage_device(file_io::native_path(root.path));
             if (!external_detail::packing_io_overlap(target, source, io_limit() != nullptr)) { output_overlap = false; break; }
+            shared_ssd = shared_ssd || external_detail::shared_packing_ssd(target, source);
             // Refill the single scratch device while the codec and output
             // run. Pay for the queue out of the existing read cache.
             if (roots_.size() == 1 && runs_.size() > 1 && disk_workers_.empty() &&
-                !io_limit() && ((source.rotating && target.rotating) || external_detail::shared_packing_nvme(target, source)))
+                !io_limit() && ((source.rotating && target.rotating) || shared_ssd))
             {
                 auto const queues = scratch_queue_bytes(external_);
                 if (queues <= config_.window_bytes / 2 &&
@@ -3972,7 +3975,7 @@ inline void ExternalEngine::pack(Members members)
             }
         }
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
-        if (output_overlap && target.rotating && !io_limit())
+        if (output_overlap && (target.rotating || (shared_ssd && !target.nvme)) && !io_limit())
         {
             if (page > 0) writeback_window = size_t(config_.window_bytes) / size_t(page) * size_t(page);
         }
@@ -4060,7 +4063,7 @@ inline void ExternalEngine::pack(Members members)
                 {
                     ThreadCpuTimer cpu(output_cpu);
                     auto target_guard = target_lock(); external_detail::write(fd_, offset, writing_window, &output_stats, io_context("final_output", &output_service));
-                    // Keep the output spindle writing while the next chunks
+                    // Keep the destination writing while the next chunks
                     // are packed. The checkpoint still syncs data and index.
                     if (writeback_window && !io_limit() && (offset + writing_window.size()) % writeback_window == 0)
                         file_io::start_writeback(fd_, offset, writing_window.size());

@@ -555,6 +555,22 @@ void packing_io_policy()
         require(!external_detail::packing_io_overlap(nvme, source, false) &&
             !external_detail::packing_io_overlap(source, nvme, false),
             "uncertain or unsuitable shared media admitted concurrent packing");
+
+    auto sata_partition = ssd; sata_partition.filesystem = "other-partition";
+    require(external_detail::packing_io_overlap(ssd, ssd, false) &&
+        external_detail::packing_io_overlap(ssd, sata_partition, false) &&
+        !external_detail::packing_io_overlap(ssd, sata_partition, true),
+        "a shared SSD can overlap packing only without an I/O governor");
+    auto unclassified = ssd; unclassified.nonrotating = false;
+    auto thin = ssd; thin.thin = true;
+    auto zoned_ssd = ssd; zoned_ssd.zoned = true;
+    for (auto const& source : {unclassified, thin, zoned_ssd, ssd_alias, shared, unknown})
+        require(!external_detail::packing_io_overlap(ssd, source, false) &&
+            !external_detail::packing_io_overlap(source, ssd, false),
+            "a partial or uncertain SSD match enabled concurrent packing");
+    require(!external_detail::packing_io_overlap(hdd, hdd, false) &&
+        !external_detail::packing_io_overlap(ssd_alias, ssd_alias, false),
+        "shared rotating or composite storage must serialize packing");
 }
 
 Identity initial_identity(uint8_t k = 18)
@@ -1733,7 +1749,7 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
         auto single = ext; single.scratch.resize(1);
         auto const source = storage_device(single.scratch.front().directory), target = storage_device(root);
         bool const read_ahead = (source.rotating && target.rotating &&
-            external_detail::independent_packing_io(target, {&source, 1})) || external_detail::shared_packing_nvme(target, source);
+            external_detail::independent_packing_io(target, {&source, 1})) || external_detail::shared_packing_ssd(target, source);
         for (uint64_t window : {cfg.window_bytes, uint64_t(8 * 1024 * 1024)})
         {
             auto options = cfg; options.window_bytes = window;
