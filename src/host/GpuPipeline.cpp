@@ -1352,7 +1352,7 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
     }
 
     // The final sort and handoff have finished using the match columns.
-    pool.release_pair_a();
+    if (!cfg.reuse_match_columns) pool.release_pair_a();
 
     phases.report();
     return result;

@@ -51,6 +51,9 @@ struct GpuPipelineConfig {
     // candidates. The caller grants at most (free - peak - safety margin).
     // With a zero grant, the matcher uses only the tier's own workspace.
     uint64_t twophase_budget_bytes = 0;
+
+    // A batch with another row ready may reuse the pool's match columns.
+    bool reuse_match_columns = false;
 };
 
 // T3 fragment ownership depends on which overload produced this result.

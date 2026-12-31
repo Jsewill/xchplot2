@@ -941,8 +941,12 @@ BatchResult BatchSlice::run_once(GpuDrainTrial& trial)
             num_pinned_slots == 1 ? "" : "s", writer_window_bytes >> 20);
     }
     bool const pinned_pool = pool_ptr && !writer_window;
+    bool reuse_match_columns = false;
     if (pool_ptr && entries.size() > 1) {
         auto const backend = sycl_backend::queue().get_device().get_backend();
+        // On HIP the previous allocation can still count against VRAM
+        // when the next row asks for the same two columns (2080 MiB at k28).
+        reuse_match_columns = backend == sycl::backend::hip;
         if (writer_window || (pool_k == 28 && backend == sycl::backend::cuda)) {
             copying.emplace(sycl_backend::backend_name(backend));
             if (pinned_pool) writer_window.emplace(0);
@@ -1172,6 +1176,7 @@ BatchResult BatchSlice::run_once(GpuDrainTrial& trial)
                 // Pool path reads the two-phase grant from cfg; the streaming path
                 // reads it from stream_scratch. Both are set above.
                 cfg.twophase_budget_bytes = twophase_budget_bytes;
+                cfg.reuse_match_columns = reuse_match_columns && pending() != 0;
 
                 item.entry  = entries[i];
                 item.index  = index;
@@ -1279,6 +1284,8 @@ BatchResult BatchSlice::run_once(GpuDrainTrial& trial)
             }
             slot_gate.pushed(slot);
         }
+        // A peer can claim the tail, or all remaining rows can be skipped.
+        if (reuse_match_columns && !device_lost) pool_ptr->release_pair_a();
     } catch (...) {
         chan.close();
         consumer.join();

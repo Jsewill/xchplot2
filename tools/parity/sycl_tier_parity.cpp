@@ -185,7 +185,9 @@ bool pooled_writer_slots(size_t window_bytes)
     // columns. The synchronous fallback also has to preserve each slot.
     for (int i = 0; i < 2; ++i) {
         derive_plot_id(cfg.plot_id, i + 1);
+        cfg.reuse_match_columns = i == 0;
         auto const result = writer.generate_pooled(cfg, pool, [i] { return i; }, slots, copies[i]);
+        if ((pool.d_pair_a != nullptr) != cfg.reuse_match_columns) return false;
         if (!copies[i].valid() && !std::ranges::equal(result.fragments(), expected[i])) return false;
     }
     for (int i = 0; i < 2; ++i)
