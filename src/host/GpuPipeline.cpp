@@ -927,8 +927,34 @@ struct ResidentDevice {
         launch_t1_match(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b), 1u << cfg.k,
                         a, k, counter, cap, scratch, &space, q, targets());
         auto const count = read_match_count(q, counter, "T1 match count");
-        validate_t1_count(count, cfg.k, q);
+        validate_first(count);
         return count;
+    }
+    void validate_first(uint64_t n) const { validate_t1_count(n, cfg.k, q); }
+    bool first_sections(uint64_t* b, uint64_t* a, uint32_t* k, uint32_t stride, uint64_t* counters)
+    {
+        auto p = make_t1_params(cfg.k, cfg.strength);
+        if (p.k != 28 || p.strength != 2 || !targets() || q.get_device().get_backend() != sycl::backend::hip)
+            return false;
+        configure_index(p);
+        auto const bits = p.k - p.num_section_bits;
+        size_t space = 0;
+        launch_sort_pairs_u32_u64(nullptr, space, nullptr, nullptr, nullptr, nullptr, stride, 0, bits, q);
+        if (space > bytes) return false;
+        prepare_first(b, 1u << p.k);
+        zero(counters, plot_format::sections * sizeof(*counters));
+        launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b),
+                              1u << p.k, a, k, counters, stride, scratch, 0,
+                              1u << (p.num_section_bits + p.num_match_key_bits),
+                              q, targets(), nullptr, false, T1Output::by_section);
+        return true;
+    }
+    void sort_first(uint32_t* in, uint32_t* dest, uint64_t* meta, uint64_t* temp, uint64_t n)
+    {
+        size_t space = bytes;
+        auto const bits = cfg.k - plot_format::section_bits;
+        launch_sort_pairs_u32_u64(scratch, space, in, dest, meta, temp, n, 0, bits, q);
+        copy(meta, temp, n * sizeof(uint64_t));
     }
     bool indexed(uint32_t* k, uint64_t* b, uint64_t n, std::span<uint64_t> alternate = {})
     {

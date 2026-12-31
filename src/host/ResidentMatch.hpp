@@ -3,6 +3,7 @@
 #pragma once
 
 #include "gpu/PortableAttrs.hpp"
+#include "host/PlotParameters.hpp"
 #include "host/ResidentSizing.hpp"
 
 #include <array>
@@ -300,6 +301,40 @@ uint64_t indexed_first(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint3
 }
 
 template<class Device>
+uint64_t sectioned_first(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap, uint32_t* counts)
+{
+    // T2 reads T1 metadata in four fixed sections. Sort the low bits
+    // in each section instead of building a global permutation.
+    constexpr uint32_t sections = plot_format::sections;
+    auto const stride = cap / sections;
+    auto* counters = reinterpret_cast<uint64_t*>(counts);
+    std::array<uint64_t, sections> sizes;
+    if (!gpu.first_sections(b, a, k, stride, counters)) return 0;
+    gpu.read(sizes.data(), counters, sizeof(sizes));
+    uint64_t total = 0;
+    for (auto n : sizes) {
+        // The sorted Xs in B must survive until all four sizes are
+        // known. A skewed section can then retry the ordinary index.
+        if (n > stride) return 0;
+        total += n;
+    }
+    gpu.validate_first(total);
+    gpu.begin("T1 sort");
+    // Reuse the first half of B as temporary metadata and the second
+    // as one contiguous key stream. T2 will clear the scatter counters.
+    auto* packed = reinterpret_cast<uint32_t*>(b) + cap;
+    auto* dest = packed;
+    for (uint32_t i = 0; i < sections; ++i) {
+        auto const n = sizes[i];
+        if (!n) continue;
+        gpu.sort_first(k + i * stride, dest, a + i * stride, b, n);
+        dest += n;
+    }
+    gpu.copy(k, packed, total * sizeof(uint32_t));
+    return total;
+}
+
+template<class Device>
 Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
              uint32_t keys, uint64_t* offsets, uint32_t* counts,
              uint32_t* cache = nullptr, uint64_t* backup = nullptr)
@@ -315,10 +350,7 @@ Tables match(Device& gpu, uint64_t* a, uint64_t* b, uint32_t* k, uint32_t cap,
     gpu.begin("Xs gen+sort");
     gpu.xs(b, a, cap);
     gpu.begin("T1 match");
-    uint64_t t1 = 0;
-    if constexpr (requires { gpu.first_by_section(b, a, k, cap, counts); }) {
-        if (!cache) t1 = gpu.first_by_section(b, a, k, cap, counts);
-    }
+    uint64_t t1 = cache ? 0 : sectioned_first(gpu, a, b, k, cap, counts);
     bool const sectioned = t1 != 0;
     if (!sectioned) t1 = indexed_first(gpu, a, b, k, cap, cache, backup);
     gpu.prepare(k, t1);

@@ -876,62 +876,38 @@ struct ResidentDevice {
         CHECK(launch_t1_match(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b), 1u << cfg.k,
                               a, k, counter, cap, scratch, &space, stream));
         auto const count = read_match_count(counter, stream);
-        validate_t1_count(count, cfg.k);
+        validate_first(count);
         return count;
     }
-    uint64_t first_by_section(uint64_t* b, uint64_t* a, uint32_t* k, uint32_t cap, uint32_t* counts)
+    void validate_first(uint64_t n) const { validate_t1_count(n, cfg.k); }
+    bool first_sections(uint64_t* b, uint64_t* a, uint32_t* k, uint32_t stride, uint64_t* counters)
     {
-        // T2 already reads its metadata in four fixed sections. Emit T1
-        // there and sort the low bits locally, avoiding a table-wide gather.
         auto p = make_t1_params(cfg.k, cfg.strength);
         select_match_index(p, bytes);
-        if (p.k != 28 || p.strength != 2 || !p.exact_index) return 0;
-        constexpr uint32_t sections = 4;
-        auto const stride = cap / sections;
+        if (p.k != 28 || p.strength != 2 || !p.exact_index) return false;
         auto const bits = p.k - p.num_section_bits;
         cub::DoubleBuffer<uint32_t> probe_keys(nullptr, nullptr);
         cub::DoubleBuffer<uint64_t> probe_values(nullptr, nullptr);
         size_t space = 0;
         CHECK(radix_sort_pairs(nullptr, space, probe_keys, probe_values, stride, 0, bits, stream));
-        if (space > bytes) return 0;
-
+        if (space > bytes) return false;
         prepare_first(b, 1u << p.k);
-        // T2 will clear its scatter counters after this sort. Xs in B
-        // remain intact for an ordinary retry if a section is too large.
-        auto* counters = reinterpret_cast<uint64_t*>(counts);
-        std::array<uint64_t, sections> sizes;
-        zero(counters, sizeof(sizes));
+        zero(counters, plot_format::sections * sizeof(*counters));
         CHECK(launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b),
                                     1u << p.k, a, k, counters, stride, scratch, 0,
                                     1u << (p.num_section_bits + p.num_match_key_bits),
                                     stream, nullptr, false, T1Output::by_section));
-        read(sizes.data(), counters, sizeof(sizes));
-        uint64_t total = 0;
-        for (auto n : sizes) {
-            if (n > stride) return 0;
-            total += n;
-        }
-        validate_t1_count(total, cfg.k);
-
-        begin("T1 sort");
-        // B now holds a temporary section of metadata in the first
-        // half and the contiguous key stream for T2 in the second.
-        auto* packed = reinterpret_cast<uint32_t*>(b) + cap;
-        auto* dest = packed;
-        for (uint32_t i = 0; i < sections; ++i) {
-            auto const n = sizes[i];
-            if (!n) continue;
-            auto* meta = a + i * stride;
-            cub::DoubleBuffer<uint32_t> keys(k + i * stride, dest);
-            cub::DoubleBuffer<uint64_t> values(meta, b);
-            space = bytes;
-            CHECK(radix_sort_pairs(scratch, space, keys, values, n, 0, bits, stream));
-            if (keys.Current() != dest) copy(dest, keys.Current(), n * sizeof(uint32_t));
-            if (values.Current() != meta) copy(meta, values.Current(), n * sizeof(uint64_t));
-            dest += n;
-        }
-        copy(k, packed, total * sizeof(uint32_t));
-        return total;
+        return true;
+    }
+    void sort_first(uint32_t* in, uint32_t* dest, uint64_t* meta, uint64_t* temp, uint64_t n)
+    {
+        size_t space = bytes;
+        auto const bits = cfg.k - plot_format::section_bits;
+        cub::DoubleBuffer<uint32_t> keys(in, dest);
+        cub::DoubleBuffer<uint64_t> values(meta, temp);
+        CHECK(radix_sort_pairs(scratch, space, keys, values, n, 0, bits, stream));
+        if (keys.Current() != dest) copy(dest, keys.Current(), n * sizeof(uint32_t));
+        if (values.Current() != meta) copy(meta, values.Current(), n * sizeof(uint64_t));
     }
     bool indexed(uint32_t* k, uint64_t* b, uint64_t n, std::span<uint64_t> alternate = {})
     {

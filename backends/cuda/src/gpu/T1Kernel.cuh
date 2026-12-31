@@ -7,6 +7,7 @@
 #pragma once
 
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/XsKernel.cuh"
 
 #include <cuda_runtime.h>
@@ -83,8 +84,6 @@ cudaError_t launch_t1_match_prepare(
     void* d_temp_storage,
     size_t* temp_bytes,
     cudaStream_t stream = nullptr);
-
-enum class T1Output { contiguous, by_section };
 
 // A single bucket can supply its left X values separately, beginning
 // at row zero. In that case d_sorted_xs holds only the right rows.

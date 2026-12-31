@@ -202,24 +202,16 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
         CHECK(cudaMemcpy(h_mi.data(),   d_t1_mi,   sizeof(uint32_t) * gpu_count, cudaMemcpyDeviceToHost));
     }
     if (skewed && exact) {
-        // Deliberately undersize every section. Even a full section must
-        // count all rows without spilling into the next section's storage.
-        constexpr uint32_t stride = 7;
-        std::vector<uint64_t> counts(num_sections), expected(num_sections);
-        for (auto const& pair : cpu_keys) ++expected[pair.mi >> (k - t1p.num_section_bits)];
-        CHECK(cudaMemset(d_t1_count, 0, counts.size() * sizeof(uint64_t)));
-        CHECK(cudaMemset(d_t1_mi, 0xff, (num_sections * stride + 1) * sizeof(uint32_t)));
+        pos2gpu::parity::T1SectionCheck sections;
+        CHECK(cudaMemset(d_t1_count, 0, sizeof(sections.counts)));
+        CHECK(cudaMemset(d_t1_mi, 0xff, sizeof(sections.info)));
         CHECK(pos2gpu::launch_t1_match_range(plot_id.data(), t1p, d_xs, total,
-              d_t1_meta, d_t1_mi, d_t1_count, stride, d_t1_temp, 0,
+              d_t1_meta, d_t1_mi, d_t1_count, sections.stride, d_t1_temp, 0,
               1u << (t1p.num_section_bits + t1p.num_match_key_bits), nullptr, nullptr,
               false, pos2gpu::T1Output::by_section));
-        std::vector<uint32_t> info(num_sections * stride + 1);
-        CHECK(cudaMemcpy(counts.data(), d_t1_count, counts.size() * sizeof(uint64_t), cudaMemcpyDeviceToHost));
-        CHECK(cudaMemcpy(info.data(), d_t1_mi, info.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        bool ok = counts == expected && info.back() == UINT32_MAX;
-        for (size_t i = 0; i < num_sections * stride; ++i)
-            ok &= (info[i] >> (k - t1p.num_section_bits)) == i / stride;
-        if (!ok) {
+        CHECK(cudaMemcpy(sections.counts.data(), d_t1_count, sizeof(sections.counts), cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(sections.info.data(), d_t1_mi, sizeof(sections.info), cudaMemcpyDeviceToHost));
+        if (!sections.matches(cpu_keys, k - t1p.num_section_bits)) {
             std::fprintf(stderr, "T1 section count or row boundary mismatch\n");
             free_all();
             return false;
