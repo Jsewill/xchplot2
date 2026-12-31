@@ -3297,7 +3297,8 @@ struct Producer
             bool hired;
         };
         std::vector<Pending> pending;
-        pending.reserve(size_t(std::min<uint64_t>(args.pool_inflight, input.size())));
+        auto const limit = unsigned(std::min<uint64_t>(args.pool_inflight, input.size()));
+        pending.reserve(limit);
         struct Drain
         {
             std::atomic<bool>& cancelled;
@@ -3334,7 +3335,6 @@ struct Producer
                 }
                 pending.erase(pending.begin() + slot); made_progress = true;
             }
-            auto const limit = unsigned(std::min<uint64_t>(args.pool_inflight, input.size()));
             auto const width = client->independent_contribution_width(k, strength, input.size(), destinations);
             // Start a cold pool with single members. Once a route has delivered,
             // keep its pipeline fed. A newly selected GPU's first lease is split
@@ -3552,8 +3552,11 @@ struct Producer
                                 local(); break;
                             }
                         }
+                        // A slow fsync under the receive lock can time out a
+                        // different worker's socket. Close each stream now
+                        // and sync it at seal once competing receivers retire.
                         with_io(cancel, [&] { for (uint16_t i = 0; i < members; i += per_chunk)
-                            input.finish_member(uint16_t(slot + i), per_chunk); });
+                            input.finish_member(uint16_t(slot + i), per_chunk, limit > 1); });
                         progress_generated(backend.progress, members);
                         return 0;
                     };
@@ -3582,7 +3585,12 @@ struct Producer
             }
             if (!made_progress && !pending.empty()) pending.front().ready.wait_for(std::chrono::milliseconds(10));
         }
-        input.seal();
+        if (limit > 1)
+        {
+            auto io = receive_io(acquire_io, {stopped, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms)});
+            input.seal();
+        }
+        else input.seal();
         other_work.receipt.received(input.size());
         if (trial) client->completed_contribution_trial(trial);
         backend.pool_contribution_members.fetch_add(input.size());

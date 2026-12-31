@@ -2233,9 +2233,17 @@ public:
     }
     template<class T> void value(T const& value)
     { write({reinterpret_cast<uint8_t const*>(&value), sizeof(value)}); }
-    void finish()
+    // A completed network stream can surrender its descriptor and buffer
+    // while other streams are still delivering chunks. The run is private
+    // and must pass finish() before it can enter a checkpoint.
+    void close_stream()
     {
         flush(); file_.reset();
+        std::vector<uint8_t>().swap(buffer_);
+    }
+    void finish()
+    {
+        close_stream();
         uint64_t remaining = run_.bytes;
         for (auto& segment : run_.segments)
         { segment.bytes = std::min(remaining, segment.bytes); remaining -= segment.bytes; }
@@ -2498,7 +2506,7 @@ public:
         claim(member, count);
         auto& entry = members_[member];
         auto const total = PlotGroupFile::getChunkCountForK(engine_->identity_.header.k);
-        require(!entry.failed && !entry.finished && chunk == entry.next && chunk < total &&
+        require(!entry.failed && entry.state == State::receiving && chunk == entry.next && chunk < total &&
             !chunks.empty() && chunks.size() <= total - chunk,
             "contribution input chunks must arrive once in order");
         entry.failed = true;
@@ -2566,14 +2574,19 @@ public:
         entry.next += chunks.size(); entry.failed = false;
         return true;
     }
-    void finish_member(uint16_t member, uint16_t count = 1)
+    void finish_member(uint16_t member, uint16_t count = 1, bool defer_sync = false)
     {
         std::lock_guard lock(mutex_);
         require(engine_ && !sealed_ && member < size(), "invalid contribution member completion");
         auto& entry = members_[member];
-        require(entry.owner == member && entry.count == count && !entry.failed && !entry.finished && entry.writer && entry.next == PlotGroupFile::getChunkCountForK(engine_->identity_.header.k),
+        require(entry.owner == member && entry.count == count && !entry.failed && entry.state == State::receiving &&
+            entry.writer && entry.next == PlotGroupFile::getChunkCountForK(engine_->identity_.header.k),
             "contribution member has missing chunks");
-        entry.failed = true; entry.writer->finish(); entry.writer.reset(); entry.finished = true; entry.failed = false;
+        if (defer_sync)
+        {
+            entry.failed = true; entry.writer->close_stream(); entry.state = State::staged; entry.failed = false;
+        }
+        else entry.sync();
     }
     // Only the controller of these members may restart them, after the prior
     // producer has stopped. Restore their original singleton reservations so
@@ -2600,7 +2613,7 @@ public:
         for (uint16_t i = member; i < member + count; ++i)
         {
             auto& slot = members_[i]; slot.writer.reset();
-            engine_->discard_input(slot.run, !slot.finished);
+            engine_->discard_input(slot.run, !slot.synced());
             slot = {}; slot.owner = i; slot.failed = true;
         }
         for (uint16_t i = member; i < member + count; ++i) reserve_group(i, 1);
@@ -2610,12 +2623,19 @@ public:
         std::lock_guard lock(mutex_);
         require(engine_ && !sealed_ &&
             std::all_of(members_.begin(), members_.end(), [&](auto const& member)
-            { auto const& owner = members_.at(member.owner); return owner.count && owner.finished && !owner.failed; }),
+            { auto const& owner = members_.at(member.owner); return owner.count && owner.state != State::receiving && !owner.failed; }),
             "contribution input is incomplete");
+        for (auto& member : members_)
+            if (member.state == State::staged)
+            {
+                engine_->config_.check_running();
+                member.sync();
+            }
         release_parallel_validator(); validator_.reset(); sealed_ = true; grow_failpoint("external-contribution-input-sealed");
     }
 private:
     friend class ExternalEngine;
+    enum class State { receiving, staged, synced };
     struct MemberRecord
     {
         Run run;
@@ -2623,7 +2643,13 @@ private:
         uint64_t next = 0, symbols = 0, summary_chunks = 0, summary_bytes = 0;
         uint64_t smallest_symbols = UINT64_MAX, largest_symbols = 0, largest_packet = 0;
         uint16_t owner = 0, count = 0;
-        bool finished = false, failed = false;
+        State state = State::receiving;
+        bool failed = false;
+        bool synced() const { return state == State::synced; }
+        void sync()
+        {
+            failed = true; writer->finish(); writer.reset(); state = State::synced; failed = false;
+        }
     };
     ContributionInput(ExternalEngine& engine, uint16_t count, uint64_t bound, uint64_t final_capacity)
         : engine_(&engine), frontier_(engine.members_), fragment_bound_(bound), final_capacity_(final_capacity), members_(count),
@@ -2714,8 +2740,8 @@ private:
         for (uint16_t i = member; i < member + count; ++i)
         {
             auto& slot = members_[i]; slot.writer.reset();
-            engine_->discard_input(slot.run, !slot.finished);
-            slot.next = 0; slot.symbols = 0; slot.finished = false;
+            engine_->discard_input(slot.run, !slot.synced());
+            slot.next = 0; slot.symbols = 0; slot.state = State::receiving;
         }
         entry.run.id = engine_->next_id_; entry.run.first = uint16_t(frontier_ + member); entry.run.count = count;
         uint64_t const bytes = contribution_input_scratch_bytes(engine_->identity_.header.k, count, fragment_bound_) -
@@ -2968,7 +2994,7 @@ inline void ExternalEngine::release_contributions() noexcept
     for (auto& member : input->members_) member.writer.reset();
     try
     {
-        for (auto& member : input->members_) discard_input(member.run, !member.finished);
+        for (auto& member : input->members_) discard_input(member.run, !member.synced());
         discard_input(input->summary_);
     }
     catch (...) { confirmed_ = false; input_cleanup_failed_ = true; }
@@ -3273,7 +3299,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
     for (uint16_t member = 0; member < count; member += input.members_[member].count)
     {
         auto const& entry = input.members_[member];
-        require(entry.owner == member && entry.count && entry.finished, "invalid sealed contribution batch");
+        require(entry.owner == member && entry.count && entry.synced(), "invalid sealed contribution batch");
         // A remote batch is one canonical run. Preserve its source until
         // acceptance; the caller can regenerate an exact fitting member via
         // the existing ordinary fallback instead of reserving a second run.
