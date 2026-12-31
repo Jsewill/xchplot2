@@ -95,7 +95,7 @@ struct GpuHostReservations {
         if (opts.has_max_host_ram && opts.max_host_ram) room = std::min(room, opts.max_host_ram);
         return room - std::min(room, assigned);
     }
-    std::map<int, uint64_t> shares(std::vector<int> const& devices, uint64_t budget) const {
+    std::map<int, uint64_t> shares(std::span<int const> devices, uint64_t budget) const {
         std::map<int, uint64_t> result;
         auto remaining = budget;
         for (int id : devices) {
@@ -520,15 +520,30 @@ private:
 
 // Bind the placement used to divide RAM before starting any worker.
 // The gate holds CPUs to their planned share while GPUs own the rest.
-inline std::unique_ptr<CpuMemoryGate> bind_cpu_workers(BatchOptions const& opts, int k, int strength,
+inline std::unique_ptr<CpuMemoryGate> bind_batch_workers(BatchOptions const& opts, int k, int strength, size_t jobs,
     GpuHostReservations const& gpus, cpu::BatchTeam& cpus, std::span<int const> devices, std::span<LiveWorker> workers,
     CpuMemoryGate::AvailableMemory available_now = host_free_bytes_now)
 {
+    if (workers.size() == 1 && cpus.workers.empty()) {
+        // A lone GPU can skip tier probing. It still shares physical RAM
+        // with the output, including files retained after a team shrinks.
+        if (opts.benchmark_output.ram_per_file)
+            workers.front().gpu_host_share = gpus.budget(opts, 1, jobs, 0, available_now());
+        return nullptr;
+    }
+    auto const available = available_now();
+    if (!gpus.floors.empty()) {
+        // Reserve each GPU's selected tier before dividing spare RAM.
+        auto const shares = gpus.shares(devices, gpus.budget(opts, workers.size(), jobs, cpus.bytes, available));
+        for (size_t i = 0; i < devices.size(); ++i) {
+            auto const it = shares.find(devices[i]);
+            if (it != shares.end()) workers[i].gpu_host_share = it->second;
+        }
+    }
     if (cpus.workers.empty()) return nullptr;
     // Do not let the first worker spend memory set aside for future files.
     auto const ceiling = std::min<uint64_t>(opts.benchmark_output.ram_per_file ? cpus.bytes : INT64_MAX,
                                             cpu_budget_ceiling(opts, k, strength, {}));
-    auto const available = available_now();
     auto const physical = cpu_budget_bytes(available, INT64_MAX, gpus);
     size_t index = 0;
     for (size_t i = 0; i < devices.size(); ++i)

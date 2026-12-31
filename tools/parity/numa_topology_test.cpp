@@ -126,6 +126,31 @@ int main()
     }
 
     {
+        using namespace pos2gpu;
+        constexpr uint64_t gib = uint64_t{1} << 30;
+        GpuHostReservations gpus;
+        gpus.host_reserve = gib;
+        BatchOptions opts;
+        opts.benchmark_output = {3, gib, true};
+        cpu::BatchTeam team;
+        auto bind = [&](size_t jobs, std::span<int const> devices) {
+            std::vector<LiveWorker> workers(1);
+            bind_batch_workers(opts, 28, 2, jobs, gpus, team, devices, workers, [] { return 13 * gib; });
+            return workers.front().gpu_host_share;
+        };
+        std::array devices{0};
+        all_ok = check(bind(3, devices) == 9 * gib && bind(3, {}) == 9 * gib,
+                       "one GPU reserves retained RAM-disk files even without a tier probe") && all_ok;
+        gpus.admit(0, 3 * gib, 28);
+        all_ok = check(bind(7, devices) == 5 * gib && bind(12, devices) == 0,
+                       "the last GPU leaves space for the actual retained queue on retry") && all_ok;
+        opts.benchmark_output.keep = false;
+        all_ok = check(bind(7, devices) == 11 * gib, "a lone writer reuses one temporary file slot") && all_ok;
+        opts.benchmark_output = {};
+        all_ok = check(!bind(7, devices), "ordinary single-GPU jobs still use live memory readings") && all_ok;
+    }
+
+    {
         using namespace pos2gpu::cpu;
         std::vector<pos2gpu::NumaNode> nodes{{3, {2, 4, 6, 8}}};
         std::vector<unsigned> limits{2};
@@ -515,7 +540,7 @@ int main()
         std::array devices{cpu_device_id(0)};
         std::vector<LiveWorker> workers(devices.size());
         std::optional<uint64_t> available = 0;
-        auto gate = bind_cpu_workers({}, 18, 2, {}, team, devices, workers, [&] { return available; });
+        auto gate = bind_batch_workers({}, 18, 2, 1, {}, team, devices, workers, [&] { return available; });
         auto acquire = [&] {
             auto const& worker = workers.front().cpu_worker;
             auto const grant = gate->acquire(worker, "", true, [] { return false; });
@@ -544,7 +569,7 @@ int main()
         // A measured shortfall at binding must retain the GPU reservation
         // just as a missing startup reading does.
         if (observed) available = gpus.host_reserve;
-        auto gate = bind_cpu_workers({}, 28, 2, gpus, team, devices, workers, [&] { return available; });
+        auto gate = bind_batch_workers({}, 28, 2, 2, gpus, team, devices, workers, [&] { return available; });
         auto acquire = [&] {
             auto const& worker = workers[1].cpu_worker;
             auto const grant = gate->acquire(worker, "", true, [] { return false; });
@@ -572,7 +597,10 @@ int main()
         std::array devices{0, cpu_device_id(0), cpu_device_id(1)};
         std::vector<LiveWorker> workers(devices.size());
         std::optional<uint64_t> available = uint64_t{16} << 30;
-        auto gate = bind_cpu_workers(opts, 28, 2, gpus, team, devices, workers, [&] { return available; });
+        auto gate = bind_batch_workers(opts, 28, 2, 3, gpus, team, devices, workers, [&] { return available; });
+        all_ok = check(workers[0].gpu_host_share == higher - low &&
+                       !workers[1].gpu_host_share && !workers[2].gpu_host_share,
+                       "a mixed team binds only the remaining host allowance to its GPU") && all_ok;
         auto const& worker = workers[1].cpu_worker;
         auto acquire = [&] { return gate->acquire(worker, "", true, [] { return false; }); };
         gate->retire_gpu();

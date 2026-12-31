@@ -889,10 +889,11 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     }
 
     std::atomic<std::size_t> next_idx{0};
-    if (device_ids.size() <= 1) {
+    size_t const N = std::max<size_t>(1, device_ids.size());
+    BatchProgress live(N, total, prior, entries.size());
+    live.cpu_gate = bind_batch_workers(opts, pool_k, pool_strength, entries.size(), gpus, cpus, device_ids, live.workers);
+    if (N == 1) {
         int const dev = device_ids.empty() ? kDefaultGpuId : device_ids[0];
-        BatchProgress live(1, total, prior, entries.size());
-        live.cpu_gate = bind_cpu_workers(opts, pool_k, pool_strength, gpus, cpus, device_ids, live.workers);
         // Track untouched rows across replay and drain layout changes even
         // when there is no CPU to take over after GPU loss.
         auto* cursor = is_cpu_device(dev) ? nullptr : &next_idx;
@@ -927,7 +928,6 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     // producer-consumer channel / writer thread on its target device —
     // zero cross-worker shared state beyond `next_idx`, stderr, and
     // the filesystem.
-    size_t const N = device_ids.size();
     auto const labels = worker_labels(device_ids);
     if (opts.verbose) {
         std::string devs;
@@ -946,17 +946,10 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     // otherwise reflect — and the ETA reads each worker's OWN rate and in-flight
     // count out of here, because a work-queue's last plots are held by specific
     // workers and no batch-wide mean can price that drain.
-    BatchProgress live(N, total, prior, entries.size());
     for (size_t i = 0; i < N; ++i) live.workers[i].label = labels[i];
 
-    live.cpu_gate = bind_cpu_workers(opts, pool_k, pool_strength, gpus, cpus, device_ids, live.workers);
     seed_worker_rates(live.workers, live.worker_prior_s, pool_k, pool_strength, opts.cpu_workers == kCpuWorkersAuto);
-    // Reserve each GPU's selected tier before dividing spare RAM. Equal total
-    // shares can starve one tier while its lighter peer has unused headroom.
-    auto const shares = gpus.shares(device_ids, gpus.budget(opts, N, entries.size(), cpus.bytes));
     for (size_t i = 0; i < N; ++i) {
-        auto it = shares.find(device_ids[i]);
-        if (it != shares.end()) live.workers[i].gpu_host_share = it->second;
         auto const temp = gpus.temp_limits.find(device_ids[i]);
         if (temp != gpus.temp_limits.end()) live.workers[i].gpu_temp_share = temp->second;
     }
