@@ -427,11 +427,18 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     require(!choose(true, 1, true) && refusal == ScratchRefusal::write_limit &&
         !choose(true, 1) && refusal == ScratchRefusal::write_limit && config.capacity_bytes == full,
         "automatic scratch ignored repeated merge writes or shrank the destination to bypass the allowance");
+    // Four resident batches need one set of writes, even when the grant
+    // leaves room to hold the source and destination of a possible merge.
+    config.scratch_writes = std::make_shared<ScratchWriteBudget>(full);
+    require(choose(true, 32, true).has_value(), "preview charged a merge the final readers avoid");
     auto first = choose(true, 32);
-    require(first && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == 2 * full,
+    require(first && refusal == ScratchRefusal::none && config.scratch_writes->remaining() == full,
         "four runs that pack directly were refused or a preview charged the write allowance");
-    auto const wide = external_staging_writes(id, config, *first, 0, 128, 32, 0);
-    auto const narrow = external_staging_writes(id, config, *first, 0, 128, 1, 0);
+    auto const wide = external_staging_writes(id, config, *first, 0, 128, 32, 0, true);
+    auto const narrow = external_staging_writes(id, config, *first, 0, 128, 1, 0, true);
+    require(wide > 4 * external_run_bound(id, 32) && wide <= full &&
+        external_staging_writes(id, config, *first, 0, 128, 32, 0, false) > full,
+        "direct scratch estimate lost the checkpoint overhead or discounted incoming worker runs");
     require(limited.admit_writes(0, wide, true) && !limited.admit_writes(0, narrow, true) &&
         first->write_forecast->remaining() == wide && narrow > 2 * full,
         "RAM pressure changed the batch without repricing its scratch traffic");
@@ -443,7 +450,7 @@ void temporary_admission(std::filesystem::path const& root, group_grow::Identity
     };
     require(!second(true, true) && refusal == ScratchRefusal::write_limit &&
         !second(true) && refusal == ScratchRefusal::write_limit &&
-        !second(false) && refusal == ScratchRefusal::write_limit && config.scratch_writes->remaining() == 2 * full,
+        !second(false) && refusal == ScratchRefusal::write_limit && config.scratch_writes->remaining() == full,
         "concurrent outputs spent the same scratch allowance");
     limited.release_scratch_after_cleanup(0);
     require(second(true).has_value(), "unused write forecast survived scratch cleanup");
@@ -10756,11 +10763,12 @@ int main(int argc, char** argv) try
         require(::mkdtemp(name.data()), "cannot create migration scratch projection test directory");
         Cleanup projection_cleanup{fs::path(name)};
         replot_external_projection(projection_cleanup.root, identity());
+        temporary_admission(projection_cleanup.root, identity());
     }
     if (argc == 1) { replot_legacy_destination_metadata(root); replot_execution_resource_bindings(root); }
     if (argc == 2 && std::string(argv[1]) == "--replot-capacity-only")
     {
-        temporary_admission(root, identity()); replot_capacity_prefix();
+        replot_capacity_prefix();
         replot_status_protocol(root);
         construction_inspection_recovery(root, input, cfg);
         replot_bootstrap_inspection(root, input, cfg);
@@ -10816,7 +10824,7 @@ int main(int argc, char** argv) try
     }
     writers(root); group_prefetch(root, input); destination_admission(); execution_planning();
     if (prefetch_only) { std::cout << "next-group prefetch and receiver admission checks passed\n"; return 0; }
-    construction_selection(); construction_histories(); cache_frontiers(root, cfg); temporary_admission(root, identity());
+    construction_selection(); construction_histories(); cache_frontiers(root, cfg);
     {
         // External scratch needs physical allocation, while the existing
         // same-file cases may keep using a RAM-backed temporary directory.

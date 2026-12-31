@@ -122,8 +122,8 @@ void launch_t2_match_range(
 //   d_mi_r_slice    : section_r's mi rows  (size = section_r_count)
 //   section_l_row_start, section_r_row_start : global row indices
 //
-// Used by tiny tier so d_t1_meta_sorted and d_t1_keys_merged stay
-// parked on host pinned memory across T2 match.
+// Tiny parks T1 on the host. A resident table may instead pass both
+// complete inputs and one output counter and capacity per section.
 void launch_t2_match_section_pair_split_range(
     uint8_t const* plot_id_bytes,
     T2MatchParams const& params,
@@ -140,6 +140,7 @@ void launch_t2_match_section_pair_split_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets = nullptr, bool reuse_targets = false);
+    sycl::queue& q, uint32_t* d_targets = nullptr, bool reuse_targets = false,
+    MatchOutput output = MatchOutput::contiguous);
 
 } // namespace pos2gpu

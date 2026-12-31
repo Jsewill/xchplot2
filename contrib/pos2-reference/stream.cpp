@@ -589,7 +589,7 @@ void append_record(std::span<uint8_t const> payload, Record record, uint64_t sta
     require(!high.empty(), "empty temporary chunk");
     auto const count = POS2_FSE_decompress_usingDTable(high.data(), high.size(), payload.data(), ans, table);
     require(!POS2_FSE_isError(count) && count > 0, "cannot decode temporary chunk");
-    std::vector<uint64_t> fields((low_size + 7) / 8);
+    std::vector<uint64_t> fields(low_size / 8 + (low_size % 8 != 0));
     std::memcpy(fields.data(), payload.data() + ans, low_size);
     BitReader bits(fields, low_size * 8);
     uint64_t previous = start, last_member = 0;

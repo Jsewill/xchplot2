@@ -28,6 +28,10 @@ uint64_t reserve_narrow_match_slot(Atomic low, Atomic high, Fence fence)
     return UINT64_MAX;
 }
 
+// The sectioned layout reserves one counter and one capacity-sized slice
+// per output section. Contiguous output uses one counter for the whole table.
+enum class MatchOutput { contiguous, by_section };
+
 enum class MatchRoute { unmeasured, two_phase, fused };
 
 constexpr char const* match_route_name(MatchRoute route)

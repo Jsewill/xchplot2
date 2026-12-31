@@ -941,8 +941,12 @@ BatchResult BatchSlice::run_once(GpuDrainTrial& trial)
             num_pinned_slots == 1 ? "" : "s", writer_window_bytes >> 20);
     }
     bool const pinned_pool = pool_ptr && !writer_window;
+    bool reuse_match_columns = false;
     if (pool_ptr && entries.size() > 1) {
         auto const backend = sycl_backend::queue().get_device().get_backend();
+        // On HIP the previous allocation can still count against VRAM
+        // when the next row asks for the same two columns (2080 MiB at k28).
+        reuse_match_columns = backend == sycl::backend::hip;
         if (writer_window || (pool_k == 28 && backend == sycl::backend::cuda)) {
             copying.emplace(sycl_backend::backend_name(backend));
             if (pinned_pool) writer_window.emplace(0);
@@ -1172,6 +1176,7 @@ BatchResult BatchSlice::run_once(GpuDrainTrial& trial)
                 // Pool path reads the two-phase grant from cfg; the streaming path
                 // reads it from stream_scratch. Both are set above.
                 cfg.twophase_budget_bytes = twophase_budget_bytes;
+                cfg.reuse_match_columns = reuse_match_columns && pending() != 0;
 
                 item.entry  = entries[i];
                 item.index  = index;
@@ -1279,6 +1284,8 @@ BatchResult BatchSlice::run_once(GpuDrainTrial& trial)
             }
             slot_gate.pushed(slot);
         }
+        // A peer can claim the tail, or all remaining rows can be skipped.
+        if (reuse_match_columns && !device_lost) pool_ptr->release_pair_a();
     } catch (...) {
         chan.close();
         consumer.join();
@@ -1573,42 +1580,6 @@ BatchResult run_batch_sharded(PendingPlots entries, BatchOptions const& opts, st
     return res;
 }
 
-uint64_t gpu_worker_budget(BatchOptions const& opts, uint64_t cpu_bytes)
-{
-    auto const available = host_free_bytes_now();
-    uint64_t budget = available ? *available - std::min<uint64_t>(*available, host_memory_reserve()) : UINT64_MAX;
-    if (opts.has_max_host_ram && opts.max_host_ram) budget = std::min(budget, opts.max_host_ram);
-    return budget - std::min(budget, cpu_bytes);
-}
-
-static std::vector<int> admit_gpu_host_floors(std::vector<int> const& device_ids,
-    std::map<int, uint64_t> const& host_floors, std::map<int, uint64_t> const& device_ram, BatchOptions const& opts, int k,
-    GpuHostReservations& gpus, std::vector<std::string>* rejected)
-{
-    if (host_floors.empty()) return device_ids;
-    auto budget = gpu_worker_budget(opts);
-    bool const minimum = opts.has_max_host_ram && !opts.max_host_ram;
-    std::vector<int> admitted;
-    bool const fallback = !opts.cpu_selected() && std::none_of(device_ids.begin(), device_ids.end(),
-        [&](int id) { return !host_floors.contains(id) || host_floors.at(id) <= budget; });
-    for (int id : device_ids) {
-        auto it = host_floors.find(id);
-        if (it == host_floors.end()) { admitted.push_back(id); continue; }
-        // A GPU-only request with no fit runs its first device alone for
-        // the detailed allocation error.
-        if ((fallback && id == device_ids.front()) || (it->second <= budget && (!minimum || gpus.floors.empty()))) {
-            gpus.admit(id, it->second, k, device_ram.at(id));
-            budget -= std::min(budget, it->second);
-            admitted.push_back(id);
-        } else if (rejected) {
-            rejected->push_back(device_label(id) + ": selected tier needs at least " +
-                std::to_string(it->second) + " host bytes; remaining budget " + std::to_string(budget) +
-                (minimum ? " (--max-host-ram min admits one GPU)" : ""));
-        }
-    }
-    return admitted;
-}
-
 std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int strength,
     std::string* gate_note, std::vector<std::string>* rejected,
     GpuHostReservations& gpus, cpu::BatchTeam& cpus, size_t jobs,
@@ -1768,7 +1739,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
         gpus.host_reserve = host_memory_reserve();
         if (rejected) rejected->resize(hardware_rejections);
         if (gate_note) *gate_note = node_note;
-        device_ids = admit_gpu_host_floors(candidates, host_floors, device_ram, opts, k, gpus, rejected);
+        device_ids = admit_gpu_host_floors(candidates, host_floors, opts, k, jobs, gpus, rejected, device_ram);
         return cpu_workers_that_fit(opts, k, strength, gpus, cpu_nodes, jobs, cpus, gate_note);
     };
     int cpu_count = place_workers();
@@ -1778,7 +1749,7 @@ std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int streng
     std::map<int, uint64_t> temp_limits;
     for (auto const& [id, input] : disk_floor_inputs) temp_limits.emplace(id, UINT64_MAX);
     if (!disk_floor_inputs.empty() && gpus.floors.size() + cpu_count > 1) {
-        auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpus.bytes));
+        auto const shares = gpus.shares(device_ids, gpus.budget(opts, device_ids.size() + cpus.workers.size(), jobs, cpus.bytes));
         std::vector<int> users;
         std::vector<SpillSpaceRequest> requests;
         bool check_mapping = false;

@@ -111,6 +111,43 @@ int main()
         all_ok = check(!cpu_budget_ceiling(opts, 28, 2, gpus) &&
                        cpu_budget_ceiling(opts, 28, 2, {}) == cpu::minimum_streaming_bytes(28, 2),
                        "the minimum setting funds a single producer") && all_ok;
+        opts.benchmark_output = {3, gib};
+        auto const free = gpus.host_reserve + 12 * gib;
+        all_ok = check(gpus.budget(opts, 3, SIZE_MAX, 2 * gib, free) == 7 * gib &&
+                       gpus.budget(opts, 3, 9, 2 * gib, free) == 7 * gib,
+                       "GPU shares leave room for all three writers and the CPU working set") && all_ok;
+        opts.benchmark_output.keep = true;
+        all_ok = check(gpus.budget(opts, 3, SIZE_MAX, 2 * gib, free) == gib &&
+                       gpus.budget(opts, 3, 10, 2 * gib, free) == 0,
+                       "GPU shares honor the actual retained queue after a worker leaves") && all_ok;
+        opts.max_host_ram = 3 * gib;
+        all_ok = check(gpus.budget(opts, 3, 9, 2 * gib, free) == gib,
+                       "the process cap excludes RAM-disk files even on a mixed team") && all_ok;
+    }
+
+    {
+        using namespace pos2gpu;
+        constexpr uint64_t gib = uint64_t{1} << 30;
+        GpuHostReservations gpus;
+        gpus.host_reserve = gib;
+        BatchOptions opts;
+        opts.benchmark_output = {3, gib, true};
+        cpu::BatchTeam team;
+        auto bind = [&](size_t jobs, std::span<int const> devices) {
+            std::vector<LiveWorker> workers(1);
+            bind_batch_workers(opts, 28, 2, jobs, gpus, team, devices, workers, [] { return 13 * gib; });
+            return workers.front().gpu_host_share;
+        };
+        std::array devices{0};
+        all_ok = check(bind(3, devices) == 9 * gib && bind(3, {}) == 9 * gib,
+                       "one GPU reserves retained RAM-disk files even without a tier probe") && all_ok;
+        gpus.admit(0, 3 * gib, 28);
+        all_ok = check(bind(7, devices) == 5 * gib && bind(12, devices) == 0,
+                       "the last GPU leaves space for the actual retained queue on retry") && all_ok;
+        opts.benchmark_output.keep = false;
+        all_ok = check(bind(7, devices) == 11 * gib, "a lone writer reuses one temporary file slot") && all_ok;
+        opts.benchmark_output = {};
+        all_ok = check(!bind(7, devices), "ordinary single-GPU jobs still use live memory readings") && all_ok;
     }
 
     {
@@ -181,7 +218,7 @@ int main()
         auto bench = [&](unsigned threads, size_t per_worker, size_t gpus, size_t expected) {
             std::array limits{automatic_workers(18, threads, gpus != 0, true)};
             auto plan = [&](size_t jobs) {
-                return plan_benchmark_workers(18, 2, nodes, limits, threads, jobs, UINT64_MAX, per_worker, gpus);
+                return plan_benchmark_workers(18, 2, nodes, limits, threads, jobs, UINT64_MAX, {per_worker}, gpus);
             };
             auto const preview = plan(SIZE_MAX);
             auto const run = plan((preview.workers.size() + gpus) * per_worker);
@@ -199,12 +236,12 @@ int main()
                        "bench keeps its previewed worker limit without capping ordinary batches") && all_ok;
         auto const floor = minimum_streaming_bytes(28, 2);
         for (size_t jobs : {SIZE_MAX, size_t{11}, size_t{2}}) {
-            auto const team = plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, jobs, floor, 11, 0);
+            auto const team = plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, jobs, floor, {11}, 0);
             all_ok = check(team.workers.size() == 1 && team.bytes == floor && team.lanes == 8,
                            "a RAM-limited benchmark retains one worker even for a short CPU retry") && all_ok;
         }
-        all_ok = check(plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, 2, floor, 11, 1).workers.empty() &&
-                       plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, 2, floor - 1, 11, 0).workers.empty(),
+        all_ok = check(plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, 2, floor, {11}, 1).workers.empty() &&
+                       plan_benchmark_workers(28, 2, nodes, std::array{2u}, 8, 2, floor - 1, {11}, 0).workers.empty(),
                        "a short retry still respects the GPU slot and the CPU memory minimum") && all_ok;
         auto explicit_team = [&](size_t jobs, uint64_t budget, size_t gpus = 0) {
             return plan_batch_workers(28, 2, nodes, std::array{2u}, 8, jobs, budget, false,
@@ -220,6 +257,37 @@ int main()
                        explicit_team(1, UINT64_MAX, 1).workers.empty() &&
                        explicit_team(1, UINT64_MAX).workers.size() == 1,
                        "explicit and max counts keep the available benchmark slots including CPU-only retries") && all_ok;
+
+        constexpr uint64_t file = uint64_t{1} << 30;
+        auto ram_team = [&](uint64_t physical, size_t jobs = SIZE_MAX, bool keep = false, size_t gpus = 0,
+                            uint64_t cap = UINT64_MAX, bool automatic = false) {
+            return plan_benchmark_workers(28, 2, nodes, std::array{64u}, 64, jobs, std::min(cap, physical),
+                                           {2, file, keep}, gpus, automatic, physical);
+        };
+        auto const physical = (2144 * file) / 10;
+        auto const directory = plan_benchmark_workers(28, 2, nodes, std::array{64u}, 64, SIZE_MAX, physical,
+                                                       {2, file, false, 25}, 1, false, physical);
+        all_ok = check(directory.workers.size() == 24,
+                       "a smaller RAM disk limits the team even when host RAM is plentiful") && all_ok;
+        auto const retry = plan_benchmark_workers(28, 2, nodes, std::array{4u}, 4, 8, floor + 8 * file,
+                                                  {2, file, true, 1}, 0, false, floor + 8 * file);
+        all_ok = check(retry.workers.size() == 1 && retry.bytes == floor,
+                       "a one-worker retry still budgets all eight retained files") && all_ok;
+        auto const writers = ram_team(physical);
+        auto const count = writers.workers.size();
+        all_ok = check(count == physical / (floor + file) && writers.bytes + count * file <= physical &&
+                       ram_team(physical, 2 * count).workers.size() == count,
+                       "concurrent output on a RAM disk fits beside all active workers") && all_ok;
+        all_ok = check(ram_team(floor + file, SIZE_MAX, false, 0, floor).bytes == floor &&
+                       ram_team(floor + file - 1, SIZE_MAX, false, 0, floor).workers.empty() &&
+                       ram_team(floor + file, SIZE_MAX, false, 0, floor, true).bytes == floor,
+                       "RAM-disk space comes from physical RAM, outside the user worker cap") && all_ok;
+        all_ok = check(ram_team(floor + file, SIZE_MAX, true).workers.empty() &&
+                       ram_team(floor + 2 * file, SIZE_MAX, true).bytes == floor &&
+                       ram_team(floor + 2 * file, 4, true).workers.empty() &&
+                       ram_team(floor + 2 * file, 4, false, 1).bytes == floor &&
+                       ram_team(floor + 2 * file - 1, 4, false, 1).workers.empty(),
+                       "keep charges the entire queue and each live GPU also writes a file") && all_ok;
     }
 
     {
@@ -472,7 +540,7 @@ int main()
         std::array devices{cpu_device_id(0)};
         std::vector<LiveWorker> workers(devices.size());
         std::optional<uint64_t> available = 0;
-        auto gate = bind_cpu_workers({}, 18, 2, {}, team, devices, workers, [&] { return available; });
+        auto gate = bind_batch_workers({}, 18, 2, 1, {}, team, devices, workers, [&] { return available; });
         auto acquire = [&] {
             auto const& worker = workers.front().cpu_worker;
             auto const grant = gate->acquire(worker, "", true, [] { return false; });
@@ -501,7 +569,7 @@ int main()
         // A measured shortfall at binding must retain the GPU reservation
         // just as a missing startup reading does.
         if (observed) available = gpus.host_reserve;
-        auto gate = bind_cpu_workers({}, 28, 2, gpus, team, devices, workers, [&] { return available; });
+        auto gate = bind_batch_workers({}, 28, 2, 2, gpus, team, devices, workers, [&] { return available; });
         auto acquire = [&] {
             auto const& worker = workers[1].cpu_worker;
             auto const grant = gate->acquire(worker, "", true, [] { return false; });
@@ -529,7 +597,10 @@ int main()
         std::array devices{0, cpu_device_id(0), cpu_device_id(1)};
         std::vector<LiveWorker> workers(devices.size());
         std::optional<uint64_t> available = uint64_t{16} << 30;
-        auto gate = bind_cpu_workers(opts, 28, 2, gpus, team, devices, workers, [&] { return available; });
+        auto gate = bind_batch_workers(opts, 28, 2, 3, gpus, team, devices, workers, [&] { return available; });
+        all_ok = check(workers[0].gpu_host_share == higher - low &&
+                       !workers[1].gpu_host_share && !workers[2].gpu_host_share,
+                       "a mixed team binds only the remaining host allowance to its GPU") && all_ok;
         auto const& worker = workers[1].cpu_worker;
         auto acquire = [&] { return gate->acquire(worker, "", true, [] { return false; }); };
         gate->retire_gpu();
@@ -714,6 +785,7 @@ int main()
     {
         using namespace pos2gpu::cpu;
         using Ms = std::chrono::milliseconds;
+        using pos2gpu::large_pages_available;
         std::istringstream fragmented("Node 0, zone DMA32 0 0 5000\nNode 0, zone Normal 7000 5000 1\n");
         std::istringstream ready("Node 0, zone Normal 0 0 1\nNode 1, zone Movable 0 0 0 1\n");
         std::istringstream unavailable;

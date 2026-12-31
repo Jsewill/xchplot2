@@ -688,6 +688,13 @@ def check_window_lifecycle(binaries, root):
             app.expect("This label is for monitoring")
             assert app.js("return !document.querySelector('dialog').innerText.includes('Pause drive')")
             app.click("Close dialog")
+            # Check the live feed while the paced job is still running. Its
+            # final farm summary can be correct even if the first reading stuck.
+            app.wait(lambda: app.js("""
+                const meter = document.querySelector('[aria-label="Published work"]');
+                const percent = Number(meter?.getAttribute('aria-valuenow'));
+                return percent > 50 && percent < 100;
+            """), timeout=60)
             app.wait(lambda: len(list(directory.glob("*.gplot"))) == 3, timeout=75)
             app.wait(lambda: app.js("return document.body.innerText.toLowerCase().includes('fill complete')"))
             report = snapshot()

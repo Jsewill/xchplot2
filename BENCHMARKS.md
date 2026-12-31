@@ -10,6 +10,13 @@ member**. That includes group assembly, transfers and the wait for the
 destination drive. See [timings through group publication](guides/measurements/gpus.md#time-to-publish-a-plot-group)
 and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting).
 
+**Publishing a group of ten?** Compared with 0.19.0, the development
+build cut time per member from **4.46 to 3.70 s** on an RTX 3070 and
+from **4.61 to 4.11 s** on an RX 6700 XT.
+[Compare RAM-drive results and memory use](guides/measurements/gpus.md#december-30-ram-drive-groups).
+With [only six cores of a Ryzen 7 5800X](guides/measurements/processors.md#december-30-cpu-only-groups),
+the same group took **14.05 s per member**, down from 15.13 s.
+
 **Plotting while farming?** With a 512 MiB plotting VRAM limit, an
 RTX 3070 that was also farming published a two-member group at
 **21.47 s/member**. The GPU runtime needs additional memory.
@@ -23,6 +30,10 @@ and about 1 GiB of host RAM, a change to Tiny reduced time per plot by
 ## Single-GPU plotting
 
 ### December 30, 2026
+
+For ten separate files, the development build averaged **3.24 s/plot**
+on an RTX 3070 and **3.74 s/plot** on an RX 6700 XT.
+[Compare the same machines on 0.19.0](guides/measurements/gpus.md#december-30-single-plots).
 
 On an EPYC 7542, an **RTX 5090** averaged **0.90 to 0.98 s/plot** and
 an RTX 3070 Ti 3.22 to 3.26 s/plot with the 0.19.0 native CUDA
@@ -187,6 +198,9 @@ Choose a device from `xchplot2 devices -v` and an output directory on the storag
 ```bash
 xchplot2 bench --devices gpu0 -k 28 -s 2 -n 10 --warmup 1 -o /mnt/plots
 ```
+
+For **one file with ten members**, [run the grouped comparison](guides/verify-and-bench.md#time-a-group-of-ten).
+It includes startup, assembly and publication and checks the finished file.
 
 Record whether the farm was running, the output filesystem, available memory and the chosen tier. For an actual `fill`, use the Operations view or the final summary. Record the members newly published, elapsed time and any members inherited on resume. [Benchmark controls and output](guides/verify-and-bench.md#benchmark-a-device)
 

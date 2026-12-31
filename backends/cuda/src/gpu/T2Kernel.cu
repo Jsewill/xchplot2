@@ -42,7 +42,7 @@ T2MatchParams make_t2_params(int k, int strength)
 namespace {
 
 template<class Offset>
-__global__ __launch_bounds__(256, 4) void match_all_buckets(
+__global__ __launch_bounds__(match_threads<Offset>, 4) void match_all_buckets(
     AesHashKeys keys,
     uint64_t const* __restrict__ meta_l_slice,
     uint64_t section_l_row_start,
@@ -181,8 +181,8 @@ cudaError_t launch_t2_match_section_pair_split_range(
     auto const keys = make_keys(plot_id_bytes);
     return launch_match_batches(params, d_mi_r_slice, section_r_row_start, d_temp_storage,
         bucket_begin, bucket_end, stream,
-        [&](dim3 grid, auto* offsets, auto* index, uint32_t first, uint32_t last) {
-            match_all_buckets<<<grid, 256, 0, stream>>>(
+        [&](dim3 grid, unsigned threads, auto* offsets, auto* index, uint32_t first, uint32_t last) {
+            match_all_buckets<<<grid, threads, 0, stream>>>(
                 keys, d_meta_l_slice, section_l_row_start,
                 d_meta_r_slice, d_mi_r_slice, section_r_row_start,
                 offsets, index, 1u << params.num_match_key_bits,

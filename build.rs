@@ -102,103 +102,24 @@ fn find_nvcc() -> Option<PathBuf> {
     candidates.into_iter().find(|c| nvcc_runs(c))
 }
 
-/// Probe /sys/class/drm for a display-class PCI device with Intel's
-/// vendor ID (0x8086). Used as a heuristic to default
-/// XCHPLOT2_BUILD_CUDA=OFF on Intel hosts, mirroring what rocminfo
-/// already does for AMD. Returns false on non-Linux or when the sysfs
-/// path isn't accessible — callers fall back to the next signal.
-fn detect_intel_gpu() -> bool {
-    let entries = match std::fs::read_dir("/sys/class/drm") {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
+/// One PCI inventory for all fallback checks. Toolchains installed under
+/// /opt may be missing from the PATH used by cargo install.
+fn drm_vendors() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return Vec::new() };
+    let mut vendors = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        // Skip connector nodes like card0-DP-1; we only want the card itself.
+        // Skip connector nodes like card0-DP-1.
         if !name.starts_with("card") || name.contains('-') {
             continue;
         }
         let vendor = entry.path().join("device/vendor");
-        if let Ok(v) = std::fs::read_to_string(&vendor) {
-            if v.trim() == "0x8086" {
-                return true;
-            }
+        if let Ok(id) = std::fs::read_to_string(&vendor) {
+            vendors.push(id);
         }
     }
-    false
-}
-
-/// PCI fallback when nvidia-smi cannot report compute capabilities.
-fn nvidia_gpu_present() -> bool {
-    let entries = match std::fs::read_dir("/sys/class/drm") {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("card") || name.contains('-') {
-            continue;
-        }
-        let vendor = entry.path().join("device/vendor");
-        if let Ok(v) = std::fs::read_to_string(&vendor) {
-            if v.trim() == "0x10de" {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Does the host have any AMD GPU detectable by rocminfo? Independent
-/// of which ACPP_TARGETS string we pick (including RDNA1 generic SSCP).
-/// The GPU is still present and BUILD_CUDA detection
-/// should still see it as "AMD host, skip CUDA TUs".
-///
-/// Falls back to /sys/class/drm vendor-ID probe (0x1002) when rocminfo
-/// isn't on $PATH at build time. That happens reliably when users
-/// install ROCm via /opt/rocm/bin without sourcing /etc/profile.d/rocm.sh
-/// in the shell that runs `cargo install`, or run `cargo install` under
-/// systemd / sudo / chroot where the parent shell's PATH is stripped.
-/// Without the fallback the BUILD_CUDA selector falls through to the
-/// `nvcc present → ON, "CI fallback"` arm, the build links CUB, and the
-/// streaming pipeline dies on first sort dispatch against the AMD card.
-fn amd_gpu_present() -> bool {
-    if let Ok(out) = Command::new("rocminfo").output() {
-        if out.status.success() {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                if s.lines().any(|l| {
-                    l.trim().strip_prefix("Name:")
-                        .map(|rest| rest.trim().starts_with("gfx"))
-                        .unwrap_or(false)
-                }) {
-                    return true;
-                }
-            }
-        }
-    }
-    // PCI fallback — same pattern as detect_intel_gpu(). Doesn't need any
-    // user-space tools, only readable sysfs (true on every Linux host
-    // with the amdgpu / radeon kernel module loaded).
-    let entries = match std::fs::read_dir("/sys/class/drm") {
-        Ok(d) => d,
-        Err(_) => return false,
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("card") || name.contains('-') {
-            continue;
-        }
-        let vendor = entry.path().join("device/vendor");
-        if let Ok(v) = std::fs::read_to_string(&vendor) {
-            if v.trim() == "0x1002" {
-                return true;
-            }
-        }
-    }
-    false
+    vendors
 }
 
 /// Supply each AMD architecture so TargetSelection.cmake can select a
@@ -278,9 +199,12 @@ fn main() {
     // resolves automatic targets against the selected nvcc, including PTX.
     let cuda_arch = env::var("CUDA_ARCHITECTURES").ok().filter(|v| !v.is_empty())
         .or_else(|| env::var("CUDAARCHS").ok().filter(|v| !v.is_empty()));
-    let amd_gpu = !native && amd_gpu_present();
-    let intel_gpu = !native && detect_intel_gpu();
-    let nvidia_gpu = nvidia_gpu_present();
+    let vendors = drm_vendors();
+    let present = |vendor: &str| vendors.iter().any(|id| id.trim() == vendor);
+    let amd_gfx = if native { String::new() } else { detect_amd_gfx().unwrap_or_default() };
+    let amd_gpu = !native && (!amd_gfx.is_empty() || present("0x1002"));
+    let intel_gpu = !native && present("0x8086");
+    let nvidia_gpu = present("0x10de");
     let capabilities = cuda_capabilities();
     let reported_capability = capabilities.lines().any(|line| line.trim().parse::<f64>().is_ok());
     // Keep a headless build and its recovery instructions on the same
@@ -413,7 +337,7 @@ fn main() {
         .arg(format!("-DX2_CARGO_NVCC={}", fallback.as_deref().unwrap_or(Path::new("")).display()))
         .arg(format!("-DX2_HAVE_AMD={amd_gpu}"))
         .arg(format!("-DX2_HAVE_INTEL={intel_gpu}"))
-        .arg(format!("-DX2_AMD_GFX={}", if native { String::new() } else { detect_amd_gfx().unwrap_or_default() }))
+        .arg(format!("-DX2_AMD_GFX={amd_gfx}"))
         .arg(format!("-DX2_SELECTION_OUTPUT={}", selection.display()));
     if let Some(arch) = &cuda_arch {
         select.arg(format!("-DCMAKE_CUDA_ARCHITECTURES={arch}"));

@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <system_error>
@@ -237,23 +238,7 @@ public:
         auto contains = [&](uint32_t target) {
             return (present[target / 64] >> (target % 64)) & 1;
         };
-        while (rows.size() >= width) {
-            uint32_t targets[width];
-#ifdef XCHPLOT2_CPU_VAES
-            if constexpr (width == 16) {
-                target_pairs<Stage>(rows.data(), match_key, rounds, mask, targets);
-            } else
-#endif
-            {
-                States states;
-                for (unsigned i = 0; i < width; ++i) {
-                    const uint64_t value = meta(rows[i]);
-                    states[i] = rx_set_int_vec_i128(int32_t(value >> 32), int32_t(value), int32_t(match_key), Stage);
-                }
-                hash(states, rounds);
-                for (unsigned i = 0; i < width; ++i)
-                    targets[i] = uint32_t(rx_vec_i128_x(states[i])) & mask;
-            }
+        auto consume = [&](uint32_t const* targets) {
             if (present.empty()) {
                 for (unsigned i = 0; i < width; ++i)
                     emit(rows[i], targets[i]);
@@ -275,6 +260,31 @@ public:
                 }
             }
             rows = rows.subspan(width);
+        };
+        while (rows.size() >= width) {
+#ifdef XCHPLOT2_CPU_VAES
+            if constexpr (width == 16) {
+                // Amortize the VAES call across four independent batches. Finish
+                // their lookups in row order before consuming the scalar tail.
+                constexpr unsigned batch = 4 * width;
+                alignas(64) uint32_t targets[batch];
+                const auto count = std::min<size_t>(batch, rows.size() / width * width);
+                target_pairs<Stage>(rows.first(count), match_key, rounds, mask, targets);
+                for (size_t i = 0; i < count; i += width) consume(targets + i);
+            } else
+#endif
+            {
+                uint32_t targets[width];
+                States states;
+                for (unsigned i = 0; i < width; ++i) {
+                    const uint64_t value = meta(rows[i]);
+                    states[i] = rx_set_int_vec_i128(int32_t(value >> 32), int32_t(value), int32_t(match_key), Stage);
+                }
+                hash(states, rounds);
+                for (unsigned i = 0; i < width; ++i)
+                    targets[i] = uint32_t(rx_vec_i128_x(states[i])) & mask;
+                consume(targets);
+            }
         }
         for (auto row : rows) {
             const auto target = proof.matching_target(Stage, meta(row), match_key);
@@ -329,16 +339,20 @@ private:
     // from the packed metadata and leave the other three words in registers.
     template<unsigned Stage, class Row>
     __attribute__((target("avx2,vaes")))
-    void target_pairs(Row const* rows, unsigned key, unsigned rounds, uint32_t mask, uint32_t* out) const
+    void target_pairs(std::span<const Row> rows, unsigned key, unsigned rounds, uint32_t mask, uint32_t* out) const
     {
         const uint64_t fixed = (uint64_t(key) << 32) | Stage;
-        Pairs pairs;
-        for (unsigned i = 0; i < width / 2; ++i)
-            pairs[i] = _mm256_set_epi64x(meta(rows[2 * i + 1]), fixed, meta(rows[2 * i]), fixed);
-        hash_lanes(pairs, rounds);
-        for (unsigned i = 0; i < width / 2; i += 4) {
-            const auto targets = _mm256_and_si256(words<false>(pairs + i), _mm256_set1_epi32(mask));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2 * i), targets);
+        while (!rows.empty()) {
+            Pairs pairs;
+            for (unsigned i = 0; i < width / 2; ++i)
+                pairs[i] = _mm256_set_epi64x(meta(rows[2 * i + 1]), fixed, meta(rows[2 * i]), fixed);
+            hash_lanes(pairs, rounds);
+            for (unsigned i = 0; i < width / 2; i += 4) {
+                const auto targets = _mm256_and_si256(words<false>(pairs + i), _mm256_set1_epi32(mask));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 2 * i), targets);
+            }
+            rows = rows.subspan(width);
+            out += width;
         }
     }
 
@@ -482,10 +496,11 @@ public:
     {
         for (unsigned i = bin * split_; i < (bin + 1) * split_; ++i)
             rows_.visit(i, [&](auto block) {
-                std::array<Row, Layout::max_block> rows;
-                unsigned count = 0;
-                for (auto const& data : block) rows[count++] = data.unpack(data.match_value(i << shift_));
-                f(std::span<const Row>(rows.data(), count));
+                // The presence scan and prefetch need only the match value.
+                // Decode on access instead of materializing a second block.
+                f(std::views::transform(block, [high = i << shift_](Stored const& data) {
+                    return data.unpack(data.match_value(high));
+                }));
             });
     }
 };
@@ -826,28 +841,28 @@ public:
     // Probe independent targets together. Walk one link per query per
     // pass, retaining only queries with more matches in this tile.
     template<class F>
-    void probe(std::span<const Row> rows, bool direct, F&& emit) const
+    void probe(auto rows, bool direct, F&& emit) const
     {
         struct Match { unsigned left; uint32_t right; };
         constexpr unsigned width = 128;
         Match pending[width];
         const auto mask = head_count_ - 1;
-        while (!rows.empty()) {
-            const auto count = std::min<size_t>(width, rows.size());
+        for (size_t offset = 0; offset < rows.size(); offset += width) {
+            const auto count = std::min<size_t>(width, rows.size() - offset);
             unsigned live = 0;
             if (direct) {
                 for (unsigned i = 0; i < count; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-                    if (i + 8 < count) __builtin_prefetch(&nodes_[rows[i + 8].info & mask]);
+                    if (i + 8 < count) __builtin_prefetch(&nodes_[rows[offset + i + 8].info & mask]);
 #endif
-                    const auto& row = nodes_[rows[i].info & mask];
+                    const auto& row = nodes_[rows[offset + i].info & mask];
                     pending[live] = {i, row.info};
                     live += row.info != 0;
-                    emit(rows[i], row);
+                    emit(rows[offset + i], row);
                 }
             } else {
                 for (unsigned i = 0; i < count; ++i) {
-                    const auto id = heads_[rows[i].info & mask];
+                    const auto id = heads_[rows[offset + i].info & mask];
                     pending[live] = {i, id};
                     live += id != 0;
                 }
@@ -859,11 +874,10 @@ public:
                     const auto& row = nodes_[entry.right - 1];
                     pending[next] = {entry.left, row.info};
                     next += row.info != 0;
-                    emit(rows[entry.left], row);
+                    emit(rows[offset + entry.left], row);
                 }
                 live = next;
             }
-            rows = rows.subspan(count);
         }
     }
 

@@ -347,17 +347,13 @@ int main()
                        "preallocate: reserves blocks, or is a clean no-op")
                  && all_ok;
 
-        // Whatever it did, the file must still behave: preallocate must not
-        // make a range count as written. A sparse read still returns zeros,
-        // which is exactly why SpillCoverage cannot be retired.
-        std::uint64_t v = 0xDEADBEEFu;
-        f.pread_at(1u << 20, &v, sizeof(v));
-        all_ok = check(v == 0, "preallocate: unwritten range still reads zeros")
-                 && all_ok;
-
-        // And it must not disturb real I/O.
+        // Write first so the hole precedes EOF even on filesystems
+        // without native reservation.
         std::uint64_t const w = 0x0123456789ABCDEFull;
         f.pwrite_at(1u << 20, &w, sizeof(w));
+        std::uint64_t v = 0xDEADBEEFu;
+        f.pread_at((1u << 20) - sizeof(v), &v, sizeof(v));
+        all_ok = check(v == 0, "preallocate: unwritten range still reads zeros") && all_ok;
         std::uint64_t r = 0;
         f.pread_at(1u << 20, &r, sizeof(r));
         all_ok = check(r == w, "preallocate: round-trip still works") && all_ok;
@@ -367,9 +363,11 @@ int main()
         f.pread_at(1u << 20, &r, sizeof(r));
         all_ok = check(r == w, "preallocate: smaller reservation preserves existing data") && all_ok;
 
-        // Zero is a no-op, not an error.
+        auto const size = f.size();
         f.preallocate(0);
-        all_ok = check(true, "preallocate: zero bytes is a no-op") && all_ok;
+        r = 0;
+        f.pread_at(1u << 20, &r, sizeof(r));
+        all_ok = check(f.size() == size && r == w, "preallocate: zero bytes preserves size and contents") && all_ok;
     }
     {
         // free_space answers for a real dir, and returns the documented 0 for

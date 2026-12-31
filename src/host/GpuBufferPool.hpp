@@ -129,8 +129,8 @@ struct GpuBufferPool {
     // Both operations serialize access to the allocation with pair_a_mu_.
     void* ensure_pair_a();
 
-    // The pipeline releases the columns after each member's final sort and
-    // output handoff, making that VRAM available while the writer drains.
+    // Release after the final sort and output handoff, or before draining
+    // the writer if a batch kept the columns for its next member.
     void release_pair_a();
 
 private:

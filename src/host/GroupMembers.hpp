@@ -3,6 +3,7 @@
 #include "host/PlotParameters.hpp"
 #include "host/GroupFormat.hpp"
 #include "host/GroupPacked.hpp"
+#include "host/HostPages.hpp"
 #include "pos2_keygen.h"
 
 #include <algorithm>
@@ -14,6 +15,9 @@
 #include <iterator>
 #include <optional>
 #include <utility>
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+#include <immintrin.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -144,6 +148,13 @@ public:
     }
     void copy_to(size_t first, std::span<uint64_t> output) const
     {
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+        if ((packed_base_ & 63) == 34 && output.size() >= 8 && __builtin_cpu_supports("avx2"))
+        {
+            group_tools::require(first <= count_ && output.size() <= count_ - first, "fragment read outside region");
+            return copy_compact_28(first, output);
+        }
+#endif
         auto* next = output.data();
         visit(first, output.size(), [&](uint64_t value) { *next++ = value; });
     }
@@ -191,6 +202,45 @@ public:
     Iterator end() const { return {this, count_}; }
 private:
     friend class MemberView;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+    friend class ChunkCodec;
+    // Four 34-bit fields span exactly 17 bytes, preserving the bit offset
+    // within the first byte. Eight remaining fields guarantee a safe load.
+    struct Reader28
+    {
+        uint8_t const* bytes;
+        __m256i prefix, shifts;
+
+        __attribute__((target("avx2")))
+        Reader28(FragmentRegion const& region, size_t first, uint64_t offset = 0)
+        {
+            size_t const bit = size_t((region.packed_base_ >> 6) & 63) + first * 34;
+            bytes = reinterpret_cast<uint8_t const*>(region.data_) + (bit >> 3);
+            prefix = _mm256_set1_epi64x((region.packed_base_ & ~uint64_t(8191)) + offset);
+            shifts = _mm256_add_epi64(_mm256_set1_epi64x(bit & 7), _mm256_setr_epi64x(0, 2, 4, 6));
+        }
+        __attribute__((target("avx2")))
+        __m256i next()
+        {
+            auto const block = _mm256_loadu_si256(reinterpret_cast<__m256i const*>(bytes));
+            bytes += 17;
+            auto const words = _mm256_permutevar8x32_epi32(block, _mm256_setr_epi32(0, 1, 1, 2, 2, 3, 3, 4));
+            auto const mask = _mm256_set1_epi64x((1ull << 34) - 1);
+            return _mm256_or_si256(prefix, _mm256_and_si256(mask, _mm256_srlv_epi64(words, shifts)));
+        }
+    };
+
+    __attribute__((target("avx2")))
+    void copy_compact_28(size_t first, std::span<uint64_t> output) const
+    {
+        Reader28 reader(*this, first);
+        size_t i = 0;
+        for (; i + 8 <= output.size(); i += 4)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output.data() + i), reader.next());
+        auto* next = output.data() + i;
+        visit<34>(first + i, output.size() - i, [&](uint64_t value) { *next++ = value; });
+    }
+#endif
     uint64_t const* data_ = nullptr;
     size_t count_ = 0;
     // Chunk bases have k + PROOFS_PER_CHUNK_BITS trailing zeroes. Reuse only
@@ -287,8 +337,16 @@ public:
         void* data = ::VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!data) throw std::bad_alloc();
 #else
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        // Avoid asking for compaction on a fragmented host. The mapping
+        // and its independently releasable prefix keep base-page alignment.
+        bool const large = bytes >= (2u << 20) && pos2gpu::large_pages_available(page_bytes(), bytes);
+#endif
         void* data = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (data == MAP_FAILED) throw std::bad_alloc();
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (large) (void)::madvise(data, bytes, MADV_HUGEPAGE);
+#endif
 #endif
         data_ = static_cast<uint64_t*>(data);
         bytes_.store(bytes);

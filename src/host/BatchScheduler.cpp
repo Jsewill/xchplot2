@@ -767,22 +767,20 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     }
     int const pool_k = entries[0].k, pool_strength = entries[0].strength;
 
-    // Resolve the target device list (see resolve_batch_devices):
-    //   use_all_devices  → enumerate at runtime, one worker per GPU
-    //   device_ids       → use these explicit ids
-    //   (neither)        → empty list → single-device default selector
-    //   cpu_workers      → orthogonal: append that many kCpuDeviceId
-    //                      entries so the CPU runs as N more workers.
-    //                      Mixes with the above (--cpu alone → CPU only;
-    //                      --cpu --devices all → all GPUs + CPU; etc.).
-    //                      The count is capped at what host RAM holds.
     std::string gate_note;
     std::vector<std::string> rejected;
     GpuHostReservations gpus;
     cpu::BatchTeam cpus;
+    // A single-worker retry changes concurrency, not the number of
+    // files retained by a RAM-disk benchmark with --keep.
+    size_t admission_count = entries.size();
+    if (attempt.single_worker) {
+        if (opts.benchmark_output.ram_per_file) opts.benchmark_output.writer_limit = 1;
+        else admission_count = 1;
+    }
     std::vector<int> device_ids =
         admit_batch_devices(opts, pool_k, pool_strength, &gate_note, &rejected, gpus, cpus,
-                            attempt.single_worker ? 1 : entries.size(), selection);
+                            admission_count, selection);
     if (device_ids.empty() && !prior.lost_gpu_devices.empty() && !opts.cpu_selected())
         throw BatchGpuUnavailable("No selected GPU remains after a device failure. Check devices -v and resume with a working device.");
     for (auto const& reason : rejected)
@@ -891,10 +889,11 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     }
 
     std::atomic<std::size_t> next_idx{0};
-    if (device_ids.size() <= 1) {
+    size_t const N = std::max<size_t>(1, device_ids.size());
+    BatchProgress live(N, total, prior, entries.size());
+    live.cpu_gate = bind_batch_workers(opts, pool_k, pool_strength, entries.size(), gpus, cpus, device_ids, live.workers);
+    if (N == 1) {
         int const dev = device_ids.empty() ? kDefaultGpuId : device_ids[0];
-        BatchProgress live(1, total, prior, entries.size());
-        live.cpu_gate = bind_cpu_workers(opts, pool_k, pool_strength, gpus, cpus, device_ids, live.workers);
         // Track untouched rows across replay and drain layout changes even
         // when there is no CPU to take over after GPU loss.
         auto* cursor = is_cpu_device(dev) ? nullptr : &next_idx;
@@ -929,7 +928,6 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     // producer-consumer channel / writer thread on its target device —
     // zero cross-worker shared state beyond `next_idx`, stderr, and
     // the filesystem.
-    size_t const N = device_ids.size();
     auto const labels = worker_labels(device_ids);
     if (opts.verbose) {
         std::string devs;
@@ -948,18 +946,10 @@ static BatchResult run_batch_shape(PendingPlots entries, BatchOptions const& req
     // otherwise reflect — and the ETA reads each worker's OWN rate and in-flight
     // count out of here, because a work-queue's last plots are held by specific
     // workers and no batch-wide mean can price that drain.
-    BatchProgress live(N, total, prior, entries.size());
     for (size_t i = 0; i < N; ++i) live.workers[i].label = labels[i];
 
-    live.cpu_gate = bind_cpu_workers(opts, pool_k, pool_strength, gpus, cpus, device_ids, live.workers);
     seed_worker_rates(live.workers, live.worker_prior_s, pool_k, pool_strength, opts.cpu_workers == kCpuWorkersAuto);
-    // Reserve each GPU's selected tier before dividing spare RAM. Equal total
-    // shares can starve one tier while its lighter peer has unused headroom.
-    auto const cpu_bytes = cpus.bytes;
-    auto const shares = gpus.shares(device_ids, gpu_worker_budget(opts, cpu_bytes));
     for (size_t i = 0; i < N; ++i) {
-        auto it = shares.find(device_ids[i]);
-        if (it != shares.end()) live.workers[i].gpu_host_share = it->second;
         auto const temp = gpus.temp_limits.find(device_ids[i]);
         if (temp != gpus.temp_limits.end()) live.workers[i].gpu_temp_share = temp->second;
     }

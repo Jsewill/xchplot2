@@ -89,6 +89,8 @@ struct RadixTile {
 using StandardTile = RadixTile<RADIX_BITS, WG_SIZE, ITEMS_PER_THREAD>;
 using WideTile = RadixTile<6, 512, 8>;
 using CoalescedTile = RadixTile<6, 512, 8, true>;
+using WideCoalescedTile = RadixTile<6, 1024, 4, true>;
+static_assert(WideCoalescedTile::rows == WideTile::rows);
 // Both layouts budget one histogram entry per 64 rows of a full tile.
 static_assert(WideTile::digits * StandardTile::rows == StandardTile::digits * WideTile::rows);
 
@@ -99,18 +101,24 @@ static_assert(FragmentTile::rows >= WideTile::rows && FragmentTile::digits <= 2 
 // and at most one scan sum per digit in the unused 64-bit key buffer.
 static_assert(2 * FragmentTile::digits <= FragmentTile::rows);
 
-bool supports_wide_tile(sycl::device const& device)
+template<class Tile>
+bool supports_tile(sycl::device const& device)
 {
-    return device.get_info<sycl::info::device::max_work_group_size>() >= WideTile::threads &&
-           device.get_info<sycl::info::device::local_mem_size>() >= WideTile::local_bytes;
+    return device.get_info<sycl::info::device::max_work_group_size>() >= Tile::threads &&
+           device.get_info<sycl::info::device::local_mem_size>() >= Tile::local_bytes;
 }
 
 // On discrete Radeon devices adjacent writes save more time than the
-// extra local exchanges cost. Keep the direct scatter on other backends.
-bool coalesce_wide_tile(sycl::device const& device)
+// extra local exchanges cost. Spread the same rows over more lanes if
+// the device can also hold their counters. Both sort paths use this choice.
+template<class Sort>
+auto sort_wide(sycl::device const& device, Sort sort)
 {
-    return device.get_backend() == sycl::backend::hip &&
-           device.get_info<sycl::info::device::local_mem_size>() >= CoalescedTile::local_bytes;
+    if (device.get_backend() == sycl::backend::hip) {
+        if (supports_tile<WideCoalescedTile>(device)) return sort.template operator()<WideCoalescedTile>();
+        if (supports_tile<CoalescedTile>(device)) return sort.template operator()<CoalescedTile>();
+    }
+    return sort.template operator()<WideTile>();
 }
 
 using local_atomic_u32 = sycl::atomic_ref<
@@ -700,22 +708,20 @@ void sort_radix(void* storage, size_t& temp_bytes,
 {
     auto const device = q.get_device();
     bool const banded = supports_direct_match_sort(device);
-    if (banded && supports_wide_tile(device)) {
+    if (banded && supports_tile<WideTile>(device)) {
         if constexpr (std::is_same_v<Key, uint64_t> && !Xbits) {
             // Eight passes for k28. Keep the wide-tile size query so a
             // capacity allocation also serves smaller runs and short tails.
             if (storage && begin_bit == 0 && end_bit == 56 && count >= FragmentTile::rows &&
                 device.get_backend() == sycl::backend::level_zero &&
-                device.get_info<sycl::info::device::max_work_group_size>() >= FragmentTile::threads &&
-                device.get_info<sycl::info::device::local_mem_size>() >= FragmentTile::local_bytes)
+                supports_tile<FragmentTile>(device))
                 return sort_tiles<FragmentTile, false>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
                                                        count, begin_bit, end_bit, q, true, nullptr, nullptr, false, selected, alternate);
         }
-        if (coalesce_wide_tile(device))
-            return sort_tiles<CoalescedTile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
-                                                     count, begin_bit, end_bit, q, true, xbits_in, xbits_out, false, selected, alternate);
-        sort_tiles<WideTile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
+        sort_wide(device, [&]<class Tile> {
+            sort_tiles<Tile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
                                     count, begin_bit, end_bit, q, true, xbits_in, xbits_out, false, selected, alternate);
+        });
     } else {
         sort_tiles<StandardTile, Xbits>(storage, temp_bytes, keys_in, keys_out, values_in, values_out,
                                         count, begin_bit, end_bit, q, banded, xbits_in, xbits_out, false, selected, alternate);
@@ -732,11 +738,10 @@ bool try_sort_indexed_k28_sycl(void* storage, size_t bytes, uint32_t* keys,
     auto const device = q.get_device();
     if (!supports_indexed_match_sort(device) || count > UINT32_MAX ||
         reinterpret_cast<uintptr_t>(keys) % alignof(uint64_t) != 0) return false;
-    if (supports_wide_tile(device)) {
-        if (coalesce_wide_tile(device))
-            return sort_indexed_k28<CoalescedTile>(storage, bytes, keys, rows, count, q, alternate);
-        return sort_indexed_k28<WideTile>(storage, bytes, keys, rows, count, q, alternate);
-    }
+    if (supports_tile<WideTile>(device))
+        return sort_wide(device, [&]<class Tile> {
+            return sort_indexed_k28<Tile>(storage, bytes, keys, rows, count, q, alternate);
+        });
     return sort_indexed_k28<StandardTile>(storage, bytes, keys, rows, count, q, alternate);
 }
 

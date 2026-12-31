@@ -1,5 +1,6 @@
 """Shared grouped-plot fixtures and the local Chia RPC test executable."""
 import codecs
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -22,6 +23,22 @@ FARMING_PLOT_KEY = "8c31b3cca1d31b09bb0172b7654cb2ad9beaef7ae15d59a5e7131aa9162d
 # The same pinned derivation after compute_owner_seed for the fixture's
 # protected-migration-owner namespace; both public keys are checked by group ID.
 COMPUTE_FARMING_PLOT_KEY = "88485b2103714b3791ae725a4d3049de6cbf83fb6b56c5c788801fd5a4405a8e3b29e057024d59691cb755be061edd93"
+
+
+@contextmanager
+def unix_listener_path(folder, name):
+    """Bind inside the private fixture directory, even under a long TMPDIR."""
+    path = os.path.join(folder, name)
+    if sys.platform != "linux" or len(os.fsencode(path)) < 108:
+        yield path
+        return
+    # Only the server needs this alias. The one-shot client opens the socket
+    # relative to the same directory without inheriting a file descriptor.
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield f"/proc/self/fd/{fd}/{name}"
+    finally:
+        os.close(fd)
 
 
 class DashboardScreen:

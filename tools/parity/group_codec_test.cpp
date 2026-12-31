@@ -5,6 +5,7 @@
 #include <iostream>
 #include <random>
 #include <sys/wait.h>
+#include <thread>
 
 using namespace group_grow;
 using group_tools::require;
@@ -942,8 +943,64 @@ void compact_regions()
     }
 }
 
+void compact_28_codes()
+{
+    // Bracket the symbol divisor, the paired-word cutoff and the longest
+    // encodable delta. Vary the tail and the start of the following chunk.
+    constexpr uint64_t range = 1ull << 34;
+    constexpr unsigned edges[] = {0, 1, 177, 178, 179, 15 * 178 - 1, 15 * 178, 44 * 178 - 1};
+    std::vector<uint64_t> rows;
+    std::array<size_t, 65> starts{};
+    for (size_t chunk = 0; chunk + 1 < starts.size(); ++chunk)
+    {
+        auto const first = chunk * range + (uint64_t(edges[chunk % std::size(edges)]) << 20);
+        auto const last = (chunk + 1) * range - 1;
+        rows.push_back(first);
+        rows.push_back(first + 1);
+        size_t const rest = 6 + chunk % 31;
+        for (size_t i = 1; i <= rest; ++i)
+            rows.push_back(first + 1 + (last - first - 1) * i / rest);
+        if (rest > 16 && chunk % 3 == 0) rows[starts[chunk] + 9] = rows[starts[chunk] + 8];
+        starts[chunk + 1] = rows.size();
+    }
+    CompactMemberBuilder builder(28, rows.size());
+    builder.append(rows);
+    auto const member = builder.finish();
+    ChunkCodec codec(28, 1 << 20);
+    for (size_t chunk = 0; chunk + 1 < starts.size(); ++chunk)
+    {
+        auto const raw = std::span<uint64_t const>(rows).subspan(starts[chunk], starts[chunk + 1] - starts[chunk]);
+        auto const packed = member.view().region(chunk);
+        std::array<FragmentRegion, 3> const reference{raw, raw, raw}, compact{packed, packed, packed};
+        auto const bytes = copy(codec.encode(chunk, {}, 0, reference));
+        require(copy(codec.encode(chunk, {}, 0, compact)) == bytes, "compact k28 code boundary changed group bytes");
+    }
+}
+
 void compact_word_tails()
 {
+    // Digest reads can begin partway through a chunk and end on any field.
+    // Exercise the vector boundary and compare with individual row reads.
+    std::mt19937_64 random(17);
+    for (unsigned shift = 0; shift < 64; ++shift)
+    {
+        constexpr size_t count = 37;
+        std::vector<uint64_t> words((shift + count * 34 + 63) / 64);
+        for (auto& word : words) word = random();
+        auto const region = FragmentRegion::packed(words, 28, 83, shift, count, false);
+        std::array<uint64_t, count + 2> rows{};
+        for (size_t first = 0; first <= count; ++first)
+        {
+            rows.fill(UINT64_MAX);
+            auto output = std::span(rows).subspan(1, count - first);
+            region.copy_to(first, output);
+            for (size_t i = 0; i < output.size(); ++i)
+                require(output[i] == region[first + i], "packed digest changed a fragment");
+            require(rows.front() == UINT64_MAX && rows[1 + output.size()] == UINT64_MAX,
+                    "packed digest wrote outside its slice");
+        }
+        rejects([&] { region.copy_to(count - 7, std::span(rows).first(8)); });
+    }
     for (uint8_t k = 18; k <= 28; k += 2)
     {
         uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
@@ -1803,6 +1860,46 @@ void indexed_members()
         }
         require(contents(path) == canonical, "worker-local compact encoding changed canonical bytes");
     }
+#ifdef __linux__
+    // A private tmpfs reservation buys pages, never bytes visible to the
+    // reader. Ordinary disks and jobs with no spare RAM keep the serial path.
+    for (std::string const mode : {"overlap", "no-room", "serial", "lost-pages", "reopen"})
+    {
+        auto local = config;
+        local.private_output = true;
+        local.io_overlap = mode != "serial";
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(local.workers);
+        auto const path = name + "/reserve-" + mode + ".gplot";
+        constexpr uint64_t prefix = 128 * 1024;
+        // Simulate interruption between allocation and the first checkpoint.
+        if (mode == "reopen")
+        {
+            int const fd = create_group_target(path, local, identity, 0);
+            require(fd >= 0, "cannot create the interrupted private group");
+            if (growth_filesystem(fd) == TMPFS_MAGIC)
+                require(!file_io::allocate_file(fd, file_io::keep_size, 0, prefix), "cannot prepare the interrupted group");
+            file_io::close_file(fd);
+        }
+        Engine engine(path, local, mode == "reopen", identity);
+        engine.confirm_identity();
+        int const fd = engine.publication_handle();
+        file_io::Stat before{};
+        require(!file_io::inspect_fd(fd, &before), "cannot inspect the private group");
+        bool const room = mode != "no-room";
+        engine.prepare_ram_output(prefix, room ? 0 : UINT64_MAX, uint16_t(moved.size()));
+        auto plan = engine.plan_fresh(moved);
+        file_io::Stat info{};
+        require(plan && !file_io::inspect_fd(fd, &info) && !info.st_size,
+            "output preparation changed the fresh group before commit");
+        if (growth_filesystem(fd) == TMPFS_MAGIC && room && local.io_overlap && mode != "reopen")
+            require(uint64_t(info.st_blocks) * 512 >= prefix, "idle tmpfs output was not prepared");
+        else require(info.st_blocks == before.st_blocks, "output preparation ignored storage, overlap or memory limits");
+        if (mode == "lost-pages")
+            require(!file_io::resize_file(fd, 0), "cannot release the test reservation");
+        engine.apply(*plan, moved);
+        require(contents(publication::path(path)) == canonical, "output preparation changed the group's bytes");
+    }
+#endif
     auto compact_suffix = [&]
     {
         std::vector<Member> result;
@@ -1895,6 +1992,46 @@ void indexed_members()
         builder.append(members[i]);
         moved[i] = builder.finish();
     }
+    hash.truncate(1);
+    // With room for the exact encoding but not the conservative fresh
+    // bound, the second planner must take back the digest cache first.
+    {
+        auto local = config;
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(local.workers);
+        local.capacity_bytes = canonical.size() + 2 * local.window_bytes;
+        auto const path = name + "/prefix-exact.gplot";
+        Engine engine(path, local, false, identity);
+        engine.confirm_identity();
+        auto const result = engine.append(moved, &hash);
+        require(result.accepted && !result.fresh_single_pass && contents(path) == canonical,
+                "fresh sizing fallback with a partial digest changed canonical bytes");
+    }
+    // Only the digest can run off-thread with one encoding lane. Cancel it
+    // before the first checkpoint, then retry on the very same engine.
+    {
+        auto local = config;
+        local.workers = 1;
+        local.cpu_scheduler = std::make_shared<CodecScheduler>(2);
+        auto const caller = std::this_thread::get_id();
+        bool interrupt = true;
+        local.cancelled = [&] { return interrupt && std::this_thread::get_id() != caller; };
+        auto const path = name + "/unfinished-prefix.gplot";
+        {
+            Engine engine(path, local, false, identity);
+            engine.confirm_identity();
+            auto const initial = std::filesystem::file_size(path);
+            bool stopped = false;
+            try { engine.append(moved, &hash); }
+            catch (ConstructionInterrupted const&) { stopped = true; }
+            require(stopped, "deferred digest did not observe cancellation on the codec worker");
+            require(!engine.identity().pending && std::filesystem::file_size(path) == initial,
+                    "incomplete member digest left a checkpoint or output allocation");
+            interrupt = false;
+            auto const result = engine.append(moved, &hash);
+            require(result.accepted && result.fresh_single_pass, "cannot retry unfinished digest");
+        }
+        require(contents(path) == canonical, "digest retry changed canonical bytes");
+    }
     pid_t const child = ::fork();
     require(child >= 0, "cannot fork immutable digest recovery check");
     if (!child)
@@ -1902,7 +2039,9 @@ void indexed_members()
         ::setenv("XCHPLOT2_GROW_FAILPOINT", "direct-committed", 1);
         try
         {
-            Engine engine(name + "/cached-recovery.gplot", config, false, identity);
+            auto local = config;
+            local.cpu_scheduler = std::make_shared<CodecScheduler>(local.workers);
+            Engine engine(name + "/cached-recovery.gplot", local, false, identity);
             engine.confirm_identity();
             engine.append(moved, &hash);
         }
@@ -1913,6 +2052,9 @@ void indexed_members()
     int status = 0;
     require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 86,
             "immutable digest recovery did not reach a committed checkpoint");
+    for (size_t i = hash.size(); i < moved.size(); ++i) hash.append(moved[i].view(), [] {});
+    require(hash.digest_for(moved) == std::optional(expected_digest),
+            "deferred recovery input changed the complete cached digest");
     {
         Engine engine(name + "/cached-recovery.gplot", config, true);
         engine.confirm_identity();
@@ -2398,6 +2540,7 @@ int main(int argc, char** argv) try
     large_joined_chunks();
     segmented_sha();
     compact_regions();
+    compact_28_codes();
     compact_word_tails();
     compact_received_tiles();
     compact_bound_fallback();

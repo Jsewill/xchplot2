@@ -34,7 +34,6 @@ bool skip_batch_output(BatchEntry const& entry, size_t index, BatchOptions const
     BatchProgress& live, std::chrono::steady_clock::time_point start, std::string const& prefix,
     int slot = 0, char const* worker_prefix = nullptr);
 
-uint64_t gpu_worker_budget(BatchOptions const& opts, uint64_t cpu_bytes = 0);
 std::vector<int> admit_batch_devices(BatchOptions const& opts, int k, int strength,
     std::string* gate_note, std::vector<std::string>* rejected,
     GpuHostReservations& gpus, cpu::BatchTeam& cpus, size_t jobs,

@@ -927,6 +927,67 @@ private:
         return finish_encode(uint16_t(old_members + new_members.size()), bit_count, previous, size_only);
     }
 
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+    // The scalar writer handles duplicates, unusually long codes and tails.
+    // Stop before consuming any part of a group that needs its checks.
+    __attribute__((target("avx2")))
+    static size_t encode_quads_28(FragmentRegion region, uint64_t offset, uint64_t& previous,
+                                  uint8_t*& high, uint8_t*& low, uint64_t& pending, unsigned& used)
+    {
+        FragmentRegion::Reader28 reader(region, 0, offset);
+        auto prior = _mm256_set1_epi64x(previous);
+        // Carry fewer than eight bits between writes. Eight rows remaining
+        // reserve at least 168 low bits, enough for a full 16-byte store.
+        std::memcpy(low, &pending, used / 8);
+        low += used / 8;
+        pending >>= used & ~7u;
+        used &= 7;
+        size_t i = 0;
+        for (; i + 8 <= region.size(); i += 4)
+        {
+            auto const values = reader.next();
+            auto const left = _mm256_blend_epi32(_mm256_permute4x64_epi64(values, _MM_SHUFFLE(2, 1, 0, 0)), prior, 3);
+            auto const delta = _mm256_sub_epi64(values, left);
+            auto const upper = _mm256_srli_epi64(delta, 20);
+            // Each pair occupies 42 bits plus its two unary quotients.
+            // Limiting their sum to 14 leaves room for the incoming bits.
+            auto const sums = _mm256_add_epi64(upper, _mm256_srli_si256(upper, 8));
+            auto const wide = _mm256_cmpgt_epi64(sums, _mm256_set1_epi64x(15 * 178 - 1));
+            auto const zero = _mm256_cmpeq_epi64(delta, _mm256_setzero_si256());
+            if (_mm256_movemask_epi8(_mm256_or_si256(wide, zero))) break;
+
+            // For upper < 15*178 the reciprocal error is below 1/178.
+            constexpr unsigned reciprocal = ((1u << 21) + 177) / 178;
+            auto const quotient = _mm256_srli_epi64(_mm256_mul_epu32(upper, _mm256_set1_epi64x(reciprocal)), 21);
+            auto const remainder = _mm256_sub_epi32(upper, _mm256_mul_epu32(quotient, _mm256_set1_epi64x(178)));
+            auto const lanes = _mm256_permutevar8x32_epi32(remainder, _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0));
+            auto const symbols = _mm_shuffle_epi8(_mm256_castsi256_si128(lanes), _mm_setr_epi32(0x0c080400, 0, 0, 0));
+            auto const bytes = _mm_cvtsi128_si32(symbols);
+            std::memcpy(high, &bytes, sizeof(bytes));
+            high += sizeof(bytes);
+
+            auto const upper_mask = _mm256_set1_epi64x(-(1ll << 20));
+            auto const unary = _mm256_xor_si256(upper_mask, _mm256_sllv_epi64(upper_mask, quotient));
+            auto const code = _mm256_or_si256(unary, _mm256_andnot_si256(upper_mask, delta));
+            auto const widths = _mm256_add_epi64(quotient, _mm256_set1_epi64x(21));
+            auto const pairs = _mm256_or_si256(code, _mm256_sllv_epi64(_mm256_srli_si256(code, 8), widths));
+            auto const lengths = _mm256_add_epi64(widths, _mm256_srli_si256(widths, 8));
+            auto const first = uint64_t(_mm256_extract_epi64(pairs, 0));
+            auto const second = uint64_t(_mm256_extract_epi64(pairs, 2));
+            unsigned const split = used + unsigned(_mm256_extract_epi64(lengths, 0));
+            unsigned const end = split + unsigned(_mm256_extract_epi64(lengths, 2));
+            uint64_t const words[] = {pending | (first << used) | (second << split), second >> (64 - split)};
+            std::memcpy(low, words, sizeof(words));
+            low += end / 8;
+            pending = words[1] >> ((end & ~7u) - 64);
+            used = end & 7;
+            prior = _mm256_permute4x64_epi64(values, _MM_SHUFFLE(3, 3, 3, 3));
+        }
+        previous = uint64_t(_mm256_extract_epi64(prior, 0));
+        return i;
+    }
+#endif
+
     // Fresh compact k28 chunks can pack complete words from bit zero.
     // compact_bounds checked every region and encode_impl reserved both arrays.
     uint64_t encode_compact_28(MemberRegions members, uint64_t previous, size_t& bit_count)
@@ -943,8 +1004,13 @@ private:
         {
             auto const region = members[m];
             uint64_t const offset = uint64_t(m) << field_bits;
-            bool first = true;
-            region.visit<field_bits>(0, region.size(), [&](uint64_t fragment)
+            size_t cursor = 0;
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
+            if (region.size() >= 8 && __builtin_cpu_supports("avx2"))
+                cursor = encode_quads_28(region, offset, previous, high, low, pending, used);
+#endif
+            bool first = cursor == 0;
+            region.visit<field_bits>(cursor, region.size() - cursor, [&](uint64_t fragment)
             {
                 uint64_t const current = fragment + offset;
                 uint64_t const delta = current - previous;

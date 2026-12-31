@@ -4,6 +4,7 @@
 #pragma once
 
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/XsCandidateGpu.hpp"
 
 #include <cstdint>
@@ -75,6 +76,6 @@ void launch_t1_match_all_buckets(
     uint32_t bucket_begin,
     uint32_t bucket_end,
     sycl::queue& q, uint32_t* d_targets = nullptr, uint32_t const* d_left_xs = nullptr,
-    bool reuse_targets = false);
+    bool reuse_targets = false, MatchOutput output = MatchOutput::contiguous);
 
 } // namespace pos2gpu

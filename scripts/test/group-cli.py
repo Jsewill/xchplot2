@@ -1591,6 +1591,17 @@ def check_farm_guided_plans(run, command, verify, root):
     assert "--scratch-write-limit" in result["construction_choice_reason"], result
     verify(next(without_scratch.glob("*.gplot")))
 
+    # This allowance covers the staged runs, but not an unnecessary second
+    # copy. The final batch stays in RAM and the packer reads each run once.
+    direct_pack = root / "direct pack"
+    direct_pack.mkdir()
+    result = json.loads(run("fill", "--directory-only", direct_pack, *runtime, "-k", 18, "-f", FARMER, "--pool-ph", POOL,
+                            "-S", SEED, "--group-members", 6, "--max-total-members", 6, "--batch-members", 2,
+                            "--temp-dir", root, "--scratch-write-limit", "9MiB", "--json").stdout.splitlines()[-1])
+    assert result["members"] == 6 and result["staged_batches"] == 2 and result["merge_passes"] == 0, result
+    assert 0 < result["read_bytes"] < result["final_bytes"], result
+    verify(next(direct_pack.glob("*.gplot")))
+
     scratch_job, scratch = root / "scratch-restricted farm", root / "separate scratch"
     scratch_job.mkdir()
     scratch.mkdir()
@@ -5569,6 +5580,8 @@ printf '%s\n' "${COMPREPLY[@]}"
     short = bench.copy()
     short[short.index("--cpu-workers") + 1] = 2
     comparison = run(*short, "--compute-only", "-v")
+    if "[tmpfs]" in comparison.stderr or "[ramdisk]" in comparison.stderr:
+        assert " MiB estimated for RAM-disk output" in comparison.stderr, comparison.stderr
     first, second = json.loads(comparison.stdout)["passes"]
     assert "LOWER BOUND" not in comparison.stderr and "every worker busy" not in comparison.stderr
     for label, summary in (("[bench] steady-state:", first), ("[bench] end-to-end:", first),

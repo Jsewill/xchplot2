@@ -7,6 +7,7 @@
 #pragma once
 
 #include "gpu/AesHashGpu.cuh"
+#include "gpu/MatchDispatch.hpp"
 #include "gpu/XsKernel.cuh"
 
 #include <cuda_runtime.h>
@@ -86,6 +87,8 @@ cudaError_t launch_t1_match_prepare(
 
 // A single bucket can supply its left X values separately, beginning
 // at row zero. In that case d_sorted_xs holds only the right rows.
+// by_section uses one counter and capacity rows per output section.
+// The caller clears all four counters before launching the first range.
 cudaError_t launch_t1_match_range(
     uint8_t const* plot_id_bytes,
     T1MatchParams const& params,
@@ -99,6 +102,6 @@ cudaError_t launch_t1_match_range(
     uint32_t bucket_begin,
     uint32_t bucket_end,
     cudaStream_t stream = nullptr, uint32_t const* d_left_xs = nullptr,
-    bool reuse_targets = false);
+    bool reuse_targets = false, MatchOutput output = MatchOutput::contiguous);
 
 } // namespace pos2gpu

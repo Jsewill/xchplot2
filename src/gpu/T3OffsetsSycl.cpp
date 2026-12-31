@@ -593,7 +593,7 @@ void launch_t3_match_section_pair_split(
             PairedMatchRange const range{d_offsets, first, num_match_keys, 0, blocks,
                                          num_match_target_bits, target_mask};
             auto const lookup = paired_match_lookup(index, d_mi_r_slice, section_r_row_start, num_section_bits, fine_bits);
-            submit_fixsliced_matches<3>(h, count, range, lookup, keys, 0,
+            submit_fixsliced_matches<3>(q, h, count, range, lookup, keys, 0,
                 [=](uint64_t l) { return l - section_l_row_start; },
                 [](uint32_t r) { return r; },
                 [=](uint64_t l) { return d_meta_l_slice[l]; },

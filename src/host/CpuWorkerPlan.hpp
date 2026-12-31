@@ -2,7 +2,7 @@
 #pragma once
 
 #include "host/CpuPlotMemory.hpp"
-#include "host/BenchStats.hpp"
+#include "host/BatchTiming.hpp"
 #include "host/NumaTopology.hpp"
 
 #include <compare>
@@ -334,19 +334,23 @@ inline size_t benchmark_cpu_limit(size_t jobs, size_t plots_per_worker, size_t g
 // more workers. A change in available RAM can still narrow the team.
 inline BatchTeam plan_benchmark_workers(unsigned k, unsigned strength, std::span<NumaNode const> nodes,
     std::span<unsigned const> limits, unsigned threads, size_t jobs, uint64_t budget,
-    size_t plots_per_worker, size_t gpu_count)
+    BenchmarkOutput output, size_t gpu_count, bool automatic = true, uint64_t physical = UINT64_MAX)
 {
-    auto plan = [&](size_t count, size_t queue) {
-        return plan_batch_workers(k, strength, nodes, limits, threads, queue, budget, true, count);
-    };
-    if (jobs != SIZE_MAX) return plan(benchmark_cpu_limit(jobs, plots_per_worker, gpu_count), jobs);
+    auto const slots = benchmark_cpu_limit(jobs, output.plots_per_worker, gpu_count);
+    if (!output.ram_per_file && (!automatic || jobs != SIZE_MAX))
+        return plan_batch_workers(k, strength, nodes, limits, threads, jobs, budget, automatic, slots);
     auto const requested = std::accumulate(limits.begin(), limits.end(), uint64_t{});
-    auto const maximum = std::min<uint64_t>({requested, threads, budget / minimum_streaming_bytes(k, strength)});
+    auto const minimum = minimum_streaming_bytes(k, strength);
+    auto const room = output.writer_limit - std::min(output.writer_limit, gpu_count);
+    auto const maximum = std::min<uint64_t>({requested, threads, slots, room, budget / minimum});
     for (size_t count = maximum; count; --count) {
-        if (count + gpu_count > SIZE_MAX / plots_per_worker)
-            throw std::invalid_argument("benchmark queue size exceeds the supported range");
-        auto team = plan(count, (count + gpu_count) * plots_per_worker);
-        if (team.workers.size() == count) return team;
+        auto const writers = count + gpu_count;
+        auto const queue = output.queue_size(writers, jobs);
+        auto const files = output.bytes(writers, queue);
+        auto const usable = std::min(budget, physical - std::min(physical, files));
+        if (count > usable / minimum) continue;
+        auto team = plan_batch_workers(k, strength, nodes, limits, threads, queue, usable, automatic, count);
+        if (jobs != SIZE_MAX || team.workers.size() == count) return team;
     }
     return {};
 }
