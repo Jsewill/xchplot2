@@ -945,6 +945,28 @@ void compact_regions()
 
 void compact_word_tails()
 {
+    // Digest reads can begin partway through a chunk and end on any field.
+    // Exercise the vector boundary and compare with individual row reads.
+    std::mt19937_64 random(17);
+    for (unsigned shift = 0; shift < 64; ++shift)
+    {
+        constexpr size_t count = 37;
+        std::vector<uint64_t> words((shift + count * 34 + 63) / 64);
+        for (auto& word : words) word = random();
+        auto const region = FragmentRegion::packed(words, 28, 83, shift, count, false);
+        std::array<uint64_t, count + 2> rows{};
+        for (size_t first = 0; first <= count; ++first)
+        {
+            rows.fill(UINT64_MAX);
+            auto output = std::span(rows).subspan(1, count - first);
+            region.copy_to(first, output);
+            for (size_t i = 0; i < output.size(); ++i)
+                require(output[i] == region[first + i], "packed digest changed a fragment");
+            require(rows.front() == UINT64_MAX && rows[1 + output.size()] == UINT64_MAX,
+                    "packed digest wrote outside its slice");
+        }
+        rejects([&] { region.copy_to(count - 7, std::span(rows).first(8)); });
+    }
     for (uint8_t k = 18; k <= 28; k += 2)
     {
         uint64_t const range = 1ull << (k + PlotGroupFile::PROOFS_PER_CHUNK_BITS);
