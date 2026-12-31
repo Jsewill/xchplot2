@@ -111,7 +111,7 @@ void launch_t1_match_all_buckets(
     uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets, T1Output output)
+    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets, MatchOutput output)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
@@ -132,13 +132,11 @@ void launch_t1_match_all_buckets(
             auto store = [=](auto pair, Result128 const& hash) {
                 if (hash.r[3] & test_mask) return;
                 auto const info = hash.r[0] & info_mask;
-                auto const section = output == T1Output::by_section ? info >> (num_match_info_bits - num_section_bits) : 0u;
-                auto const row = reserve_match_slot(d_out_count + section, out_capacity);
-                if (row < out_capacity) {
-                    auto const idx = section * out_capacity + row;
-                    d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
-                    d_out_mi[idx] = info;
-                }
+                auto const idx = reserve_match_row(d_out_count, out_capacity, output, info,
+                                                   num_match_info_bits - num_section_bits);
+                if (idx == UINT64_MAX) return;
+                d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
+                d_out_mi[idx] = info;
             };
             auto left = [=](uint64_t l) {
                 if constexpr (SeparateLeft)

@@ -29,8 +29,8 @@ uint64_t reserve_narrow_match_slot(Atomic low, Atomic high, Fence fence)
 }
 
 // The sectioned layout reserves one counter and one capacity-sized slice
-// per T1 output section. Both backends feed the same resident sorter.
-enum class T1Output { contiguous, by_section };
+// per output section. Contiguous output uses one counter for the whole table.
+enum class MatchOutput { contiguous, by_section };
 
 enum class MatchRoute { unmeasured, two_phase, fused };
 

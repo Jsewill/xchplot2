@@ -102,6 +102,6 @@ cudaError_t launch_t1_match_range(
     uint32_t bucket_begin,
     uint32_t bucket_end,
     cudaStream_t stream = nullptr, uint32_t const* d_left_xs = nullptr,
-    bool reuse_targets = false, T1Output output = T1Output::contiguous);
+    bool reuse_targets = false, MatchOutput output = MatchOutput::contiguous);
 
 } // namespace pos2gpu

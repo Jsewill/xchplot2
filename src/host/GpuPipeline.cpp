@@ -946,7 +946,7 @@ struct ResidentDevice {
         launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b),
                               1u << p.k, a, k, counters, stride, scratch, 0,
                               1u << (p.num_section_bits + p.num_match_key_bits),
-                              q, targets(), nullptr, false, T1Output::by_section);
+                              q, targets(), nullptr, false, MatchOutput::by_section);
         return true;
     }
     void sort_first(uint32_t* in, uint32_t* dest, uint64_t* meta, uint64_t* temp, uint64_t n)
@@ -994,6 +994,71 @@ struct ResidentDevice {
         configure_index(p);
         launch_t3_match_section_pair_split_range(cfg.plot_id.data(), p, l, lx, lo, r, rx, keys, ro,
             reinterpret_cast<T3PairingGpu*>(out), counter, cap, scratch, first, last, q, targets(), reuse_targets);
+    }
+};
+
+// Without a spare full-size key column, a direct T2 radix pass would
+// overwrite live input. Partition on the two high bits at emission so
+// each smaller pass can borrow storage consumed by the preceding one.
+struct T2Sections {
+    sycl::queue& q;
+    void* scratch;
+    size_t bytes;
+    uint64_t stride;
+    uint64_t* meta;
+    uint32_t* keys;
+    uint32_t* xbits;
+    std::array<uint64_t, plot_format::sections> counts{};
+
+    bool try_match(uint8_t const* id, T2MatchParams const& params, uint64_t const* t1_meta,
+                   uint32_t const* t1_keys, uint64_t rows, uint32_t* targets, uint64_t& total)
+    {
+        auto const layout = match_layout(params, params.strength);
+        if (layout.temp_needed + sizeof(counts) > bytes) return false;
+        auto const bits = params.k - params.num_section_bits;
+        size_t space = 0;
+        launch_sort_match_columns_sycl(nullptr, space, nullptr, nullptr, nullptr, nullptr,
+                                       nullptr, nullptr, stride, 0, bits, q);
+        if (space > bytes) return false;
+
+        auto* counters = static_cast<uint64_t*>(scratch) + layout.temp_needed / sizeof(uint64_t);
+        q.memset(counters, 0, sizeof(counts));
+        space = layout.temp_needed;
+        launch_t2_match_prepare(id, params, t1_keys, rows, counters, scratch, &space, q);
+        launch_t2_match_section_pair_split_range(id, params, t1_meta, 0, t1_meta, t1_keys, 0,
+            meta, keys, xbits, counters, stride, scratch, 0, layout.num_buckets,
+            q, targets, false, MatchOutput::by_section);
+        finish_match_readback("T2 section counts", [&] {
+            auto copy = q.memcpy(counts.data(), counters, sizeof(counts));
+            sycl_backend::finish_copy(q, copy);
+        });
+        // T1 remains intact until the first sort. A skewed distribution
+        // can still use the full table through the ordinary matcher.
+        total = 0;
+        for (auto count : counts) {
+            if (count > stride) return false;
+            total += count;
+        }
+        return true;
+    }
+
+    void sort(int bits, uint64_t* out_meta, uint32_t* out_keys, uint32_t* out_xbits) const
+    {
+        uint64_t offset = 0;
+        for (size_t section = 0; section < counts.size(); ++section) {
+            auto const count = counts[section];
+            if (!count) continue;
+            auto const base = section * stride;
+            // First borrow the unused tail of the key output. Later the
+            // first input metadata slice is dead. Compact Xbits over the
+            // consumed input keys only after this section has been sorted.
+            auto* temp = section ? reinterpret_cast<uint32_t*>(meta) : out_keys + stride;
+            size_t space = bytes;
+            launch_sort_match_columns_sycl(scratch, space, keys + base, out_keys + offset,
+                meta + base, out_meta + offset, xbits + base, temp, count, 0, bits, q);
+            q.memcpy(out_xbits + offset, temp, count * sizeof(uint32_t));
+            offset += count;
+        }
     }
 };
 
@@ -1137,17 +1202,28 @@ GpuPipelineResult run_gpu_pipeline_impl(GpuPipelineConfig const& cfg,
         bool const comparing_routes = adaptive && (pool.t2_route == MatchRoute::unmeasured ||
                                                     pool.t3_route == MatchRoute::unmeasured);
         int p_t2 = phases.begin("T2 match");
-        launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
-                        d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
-                        d_sort_scratch, &match_bytes, q, adaptive ? &pool.t2_route : nullptr, d_targets);
+        T2Sections sections{q, d_sort_scratch, match_bytes, cap / plot_format::sections, d_meta, d_t2_mi, d_t2_xbits};
+        bool const sectioned = direct_sort && d_targets && !staged_keys && cfg.k == 28 && cfg.strength == 2 &&
+            q.get_device().get_backend() == sycl::backend::hip &&
+            sections.try_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count, d_targets, t2_count);
+        if (!sectioned) {
+            launch_t2_match(cfg.plot_id.data(), t2p, d_t1_meta_sorted, d_t1_mi_sorted, t1_count,
+                            d_meta, d_t2_mi, d_t2_xbits, d_count, cap,
+                            d_sort_scratch, &match_bytes, q, adaptive ? &pool.t2_route : nullptr, d_targets);
+        }
         phases.end(p_t2);
 
-        t2_count = read_match_count(q, d_count, "T2 match count");
+        if (!sectioned) t2_count = read_match_count(q, d_count, "T2 match count");
         if (t2_count > cap) throw std::runtime_error("T2 overflow");
         if (device_output && device_output->try_release) device_output->try_release(device_output->context);
 
         int p_t2_sort = phases.begin("T2 sort");
-        if (staged_keys) {
+        if (sectioned) {
+            d_t2_mi_sorted = storage;
+            d_t2_xbits_sorted = storage + cap;
+            d_t2_meta_sorted = reinterpret_cast<uint64_t*>(pair_b);
+            sections.sort(cfg.k - t2p.num_section_bits, d_t2_meta_sorted, d_t2_mi_sorted, d_t2_xbits_sorted);
+        } else if (staged_keys) {
             size_t sort_bytes = pool.sort_scratch_bytes;
             launch_sort_match_columns_sycl(d_sort_scratch, sort_bytes, d_t2_mi, d_t2_mi_sorted,
                                            d_meta, d_t2_meta_sorted, d_t2_xbits, d_t2_xbits_sorted,

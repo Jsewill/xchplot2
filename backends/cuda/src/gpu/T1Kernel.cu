@@ -142,11 +142,11 @@ cudaError_t launch_t1_match_range(
     void* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    cudaStream_t stream, uint32_t const* d_left_xs, bool reuse_targets, T1Output output)
+    cudaStream_t stream, uint32_t const* d_left_xs, bool reuse_targets, MatchOutput output)
 {
     if (!plot_id_bytes || !d_sorted_xs || !d_out_meta || !d_out_mi || !d_out_count ||
         bucket_begin >= bucket_end || (d_left_xs && bucket_end - bucket_begin != 1)) return cudaErrorInvalidValue;
-    if (output == T1Output::by_section && (d_left_xs || params.num_section_bits != 2))
+    if (output == MatchOutput::by_section && (d_left_xs || params.num_section_bits != 2))
         return cudaErrorInvalidValue;
     auto const keys = make_keys(plot_id_bytes);
     return launch_match_batches(params, d_sorted_xs, 0, d_temp_storage,
@@ -163,7 +163,7 @@ cudaError_t launch_t1_match_range(
                     reinterpret_cast<unsigned long long*>(d_out_count), capacity);
             };
             if (d_left_xs) launch.template operator()<true>();
-            else if (output == T1Output::by_section) launch.template operator()<false, true>();
+            else if (output == MatchOutput::by_section) launch.template operator()<false, true>();
             else launch.template operator()<false>();
         }, reuse_targets);
 }

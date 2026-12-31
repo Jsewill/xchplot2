@@ -896,7 +896,7 @@ struct ResidentDevice {
         CHECK(launch_t1_match_range(cfg.plot_id.data(), p, reinterpret_cast<XsCandidateGpu*>(b),
                                     1u << p.k, a, k, counters, stride, scratch, 0,
                                     1u << (p.num_section_bits + p.num_match_key_bits),
-                                    stream, nullptr, false, T1Output::by_section));
+                                    stream, nullptr, false, MatchOutput::by_section));
         return true;
     }
     void sort_first(uint32_t* in, uint32_t* dest, uint64_t* meta, uint64_t* temp, uint64_t n)

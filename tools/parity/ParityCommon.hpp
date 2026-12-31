@@ -53,16 +53,16 @@ inline std::array<uint8_t, 32> derive_plot_id(uint32_t seed)
 
 // An undersized section must count every match but only write its own
 // rows. Check both ownership and the sentinel after the last section.
-struct T1SectionCheck {
+struct MatchSectionCheck {
     static constexpr uint32_t stride = 7;
     std::array<uint64_t, 4> counts{};
     std::array<uint32_t, 4 * stride + 1> info{};
 
-    template<class Pairs>
-    bool matches(Pairs const& pairs, unsigned shift) const
+    template<class Rows, class Key>
+    bool matches(Rows const& rows, unsigned shift, Key key) const
     {
         std::array<uint64_t, 4> expected{};
-        for (auto const& pair : pairs) ++expected.at(pair.mi >> shift);
+        for (auto const& row : rows) ++expected.at(key(row) >> shift);
         if (counts != expected || info.back() != UINT32_MAX) return false;
         for (unsigned i = 0; i < counts.size() * stride; ++i)
             if ((info[i] >> shift) != i / stride) return false;

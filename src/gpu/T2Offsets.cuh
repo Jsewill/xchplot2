@@ -110,6 +110,7 @@ void launch_t2_match_section_pair_split(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets = nullptr, bool reuse_targets = false);
+    sycl::queue& q, uint32_t* d_targets = nullptr, bool reuse_targets = false,
+    MatchOutput output = MatchOutput::contiguous);
 
 } // namespace pos2gpu

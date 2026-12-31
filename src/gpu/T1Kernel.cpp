@@ -90,7 +90,7 @@ void launch_t1_match_range(
     void const* d_temp_storage,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets, T1Output output)
+    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets, MatchOutput output)
 {
     (void)total;
     if (!plot_id_bytes) throw std::invalid_argument("invalid argument to launch wrapper");
@@ -103,7 +103,7 @@ void launch_t1_match_range(
     if (bucket_end <= bucket_begin) return;
     if (d_left_xs && bucket_end - bucket_begin != 1)
         throw std::invalid_argument("separate left X values require a single match bucket");
-    if (output == T1Output::by_section && (d_left_xs || params.num_section_bits != plot_format::section_bits))
+    if (output == MatchOutput::by_section && (d_left_xs || params.num_section_bits != plot_format::section_bits))
         throw std::invalid_argument("sectioned T1 output requires the full four-section input");
 
     constexpr int kThreads = 256;

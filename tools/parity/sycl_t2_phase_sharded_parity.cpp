@@ -12,10 +12,12 @@
 // tie order isn't deterministic; comparison sorts both arrays by the
 // full (mi, meta, xbits) tuple before memcmp.
 
+#include "gpu/MatchCandidatesSycl.hpp"
 #include "gpu/SyclBackend.hpp"
 #include "host/BatchPlotter.hpp"
 #include "host/MultiGpuPlotPipeline.hpp"
 
+#include "ParityCommon.hpp"
 #include "sycl_sharded_reference.hpp"
 
 #include <sycl/sycl.hpp>
@@ -70,6 +72,38 @@ T2Sorted sharded_t2_phase(pos2gpu::BatchEntry const& entry)
     return out;
 }
 
+bool check_section_overflow(pos2gpu::BatchEntry const& entry, T2Sorted const& ref)
+{
+    using namespace pos2gpu;
+    using namespace pos2gpu::parity;
+    auto& q = sycl_backend::queue();
+    if (!supports_match_targets(q.get_device(), 28)) return true;
+    auto xs = run_xs_on_device(entry, q);
+    auto t1 = run_t1_on_device(entry, xs.get(), uint64_t{1} << entry.k, q);
+    auto params = make_t2_params(entry.k, entry.strength);
+    params.fine_bits = 0;
+    auto const layout = match_layout(params, params.strength);
+    auto bytes = layout.temp_needed;
+    auto scratch = alloc_dev<uint64_t>(bytes / sizeof(uint64_t), q);
+    auto targets = alloc_dev<uint32_t>(match_target_bytes(entry.k) / sizeof(uint32_t), q);
+    MatchSectionCheck sections;
+    auto counters = alloc_dev<uint64_t>(sections.counts.size(), q);
+    auto info = alloc_dev<uint32_t>(sections.info.size(), q);
+    auto meta = alloc_dev<uint64_t>(sections.info.size(), q);
+    auto xbits = alloc_dev<uint32_t>(sections.info.size(), q);
+    q.memset(counters.get(), 0, sizeof(sections.counts)).wait_and_throw();
+    q.memset(info.get(), 0xff, sizeof(sections.info)).wait_and_throw();
+    launch_t2_match_prepare(entry.plot_id.data(), params, t1.d_mi.get(), t1.count,
+                            counters.get(), scratch.get(), &bytes, q);
+    launch_t2_match_section_pair_split_range(entry.plot_id.data(), params, t1.d_meta.get(), 0,
+        t1.d_meta.get(), t1.d_mi.get(), 0, meta.get(), info.get(), xbits.get(),
+        counters.get(), sections.stride, scratch.get(), 0, layout.num_buckets,
+        q, targets.get(), false, MatchOutput::by_section);
+    q.memcpy(sections.counts.data(), counters.get(), sizeof(sections.counts)).wait_and_throw();
+    q.memcpy(sections.info.data(), info.get(), sizeof(sections.info)).wait_and_throw();
+    return sections.matches(ref.mi, entry.k - params.num_section_bits, [](auto mi) { return mi; });
+}
+
 bool run_one(int k, bool testnet, std::uint8_t plot_id_seed)
 {
     pos2gpu::BatchEntry entry{};
@@ -84,6 +118,10 @@ bool run_one(int k, bool testnet, std::uint8_t plot_id_seed)
     }
 
     auto ref     = pos2gpu::parity::single_gpu_t2(entry);
+    if (k == 18 && !check_section_overflow(entry, ref)) {
+        std::fprintf(stderr, "T2 section count or row boundary mismatch\n");
+        return false;
+    }
     auto sharded = sharded_t2_phase  (entry);
 
     // SET comparison: sort both by the full (mi, meta, xbits) tuple

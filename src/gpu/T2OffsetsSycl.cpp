@@ -398,7 +398,7 @@ void launch_t2_match_section_pair_split(
     uint64_t l_count_max,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets, bool reuse_targets)
+    sycl::queue& q, uint32_t* d_targets, bool reuse_targets, MatchOutput output)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
@@ -418,11 +418,13 @@ void launch_t2_match_section_pair_split(
         constexpr bool Replicated = Kernel == MatchKernel::Replicated;
         auto store = [=](Pair pair, Result128 const& hash) {
             if (hash.r[3] & test_mask) return;
-            auto const idx = reserve_match_slot(d_out_count, out_capacity);
-            if (idx >= out_capacity) return;
+            auto const info = hash.r[0] & info_mask;
+            auto const idx = reserve_match_row(d_out_count, out_capacity, output, info,
+                                               num_match_info_bits - num_section_bits);
+            if (idx == UINT64_MAX) return;
             uint64_t const meta = uint64_t(hash.r[1]) | (uint64_t(hash.r[2]) << 32);
             d_out_meta[idx] = meta & meta_mask;
-            d_out_mi[idx] = hash.r[0] & info_mask;
+            d_out_mi[idx] = info;
             auto const left = uint32_t((pair.left >> k) >> half_k);
             auto const right = uint32_t((pair.right >> k) >> half_k);
             d_out_xbits[idx] = (left << half_k) | right;

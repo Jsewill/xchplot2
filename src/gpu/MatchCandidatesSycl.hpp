@@ -37,6 +37,14 @@ inline uint64_t reserve_match_slot(uint64_t* count, [[maybe_unused]] uint64_t ca
     return wide.fetch_add(1);
 }
 
+inline uint64_t reserve_match_row(uint64_t* counts, uint64_t capacity, MatchOutput output,
+                                  uint32_t info, unsigned section_shift)
+{
+    auto const section = output == MatchOutput::by_section ? info >> section_shift : 0u;
+    auto const row = reserve_match_slot(counts + section, capacity);
+    return row < capacity ? section * capacity + row : UINT64_MAX;
+}
+
 inline constexpr unsigned match_threads = 256;
 inline constexpr uint32_t match_pair_capacity = 2 * match_threads;
 
