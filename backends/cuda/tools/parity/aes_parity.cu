@@ -43,6 +43,21 @@ using pos2gpu::parity::compare;
     } \
 } while (0)
 
+// Both implementations produce the same bytes. Also check which one the
+// SM120 device pass actually selects for exact and prefix matching.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+#if defined(XCHPLOT2_AES_FORCE_TTABLE4)
+static_assert(pos2gpu::match_aes_banks<true> == 0);
+#else
+static_assert(pos2gpu::match_aes_banks<true> == XCHPLOT2_AES_TEZCAN_BANK);
+#endif
+#if defined(XCHPLOT2_AES_FORCE_TEZCAN16)
+static_assert(pos2gpu::match_aes_banks<false> == XCHPLOT2_AES_TEZCAN_BANK);
+#else
+static_assert(pos2gpu::match_aes_banks<false> == 0);
+#endif
+#endif
+
 constexpr int kRounds = 16;
 constexpr int kK      = 18;
 constexpr uint64_t kGxSamples           = 1ULL << 18; // 262 144
