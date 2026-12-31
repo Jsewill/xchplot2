@@ -234,14 +234,16 @@ public:
         }
     }
 
-    // Block until window `slot`'s most recent op has completed.
-    void wait_slot(int slot) {
+    // Direct copies can change the bytes even if the copy fails before
+    // enqueue. Retire the previous read before handing the window out.
+    void wait_slot(int slot, bool overwrite = false) {
         auto const t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(mtx);
         cv_done.wait(lk, [&] { return !parts_left[slot]; });
         blocked_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0).count();
         rethrow_locked();
+        if (overwrite) slot_ticket[slot] = 0;
     }
 
     // Block until the SPECIFIC job `ticket` has completed, and verify that
@@ -258,6 +260,9 @@ public:
                           std::chrono::steady_clock::now() - t0).count();
         rethrow_locked();
         if (slot_ticket[slot] == ticket) return;
+        if (!slot_ticket[slot])
+            throw std::runtime_error(std::string("SpillEngine::") + what +
+                ": a staging copy replaced the requested read");
         throw std::runtime_error(
             std::string("SpillEngine::") + what + ": staging window " +
             std::to_string(slot) + " was refilled before its contents were "
@@ -268,7 +273,7 @@ public:
     }
 
     // Block until every operation enqueued through this point has completed.
-    void drain() {
+    void drain(bool overwrite_first = false) {
         auto const t0 = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lk(mtx);
         uint64_t const target = next_ticket;
@@ -276,13 +281,14 @@ public:
         blocked_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - t0).count();
         rethrow_locked();
+        if (overwrite_first) slot_ticket[0] = 0;
     }
 
     // File mappings stay CPU-only. Registering their pages for a device copy
     // can stall in filesystem writeback (Level Zero on Btrfs). Reuse an idle
     // staging window, so mapped tables add no pinned allocation of their own.
     void copy_to_mapped(void* mapped, void const* device, size_t bytes) {
-        drain();
+        drain(/*overwrite_first=*/bytes != 0);
         auto* dst = static_cast<uint8_t*>(mapped);
         auto const* src = static_cast<uint8_t const*>(device);
         for (size_t done = 0; done < bytes; ) {
@@ -294,7 +300,7 @@ public:
     }
 
     void copy_from_mapped(void* device, void const* mapped, size_t bytes) {
-        drain();
+        drain(/*overwrite_first=*/bytes != 0);
         auto* dst = static_cast<uint8_t*>(device);
         auto const* src = static_cast<uint8_t const*>(mapped);
         for (size_t done = 0; done < bytes; ) {
@@ -395,7 +401,7 @@ private:
         for (uint64_t done = 0; done < nb; ) {
             uint64_t const c    = std::min<uint64_t>(SpillEngine::kStageBytes, nb - done);
             int const      slot = eng->write_slot;
-            eng->wait_slot(slot);                                       // prior op on this window done
+            eng->wait_slot(slot, /*overwrite=*/true);
             copy(eng->win[slot], src + done, c);
             eng->enqueue(SpillEngine::Op::Write, slot, &file, base + done, c);  // async pwrite
             note_written(base + done, c);

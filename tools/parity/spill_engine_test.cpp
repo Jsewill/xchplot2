@@ -50,6 +50,7 @@ void check(bool ok, char const* what)
 struct MemOps final : pos2gpu::SpillHostOps
 {
     int live = 0, fail_after = -1;
+    bool fail_copy = false;
     unsigned device_copies = 0;
     std::vector<void*> staging;
 
@@ -77,6 +78,7 @@ struct MemOps final : pos2gpu::SpillHostOps
             bytes > pos2gpu::SpillEngine::kStageBytes)
             throw std::runtime_error("device copy bypassed the staging window");
         std::memcpy(dst, src, bytes);
+        if (fail_copy) throw std::runtime_error("simulated device copy failure");
     }
 };
 
@@ -335,6 +337,28 @@ int main()
         try { eng.wait_ticket(1, 0, "test"); }
         catch (std::logic_error const&) { rejected = true; }
         check(rejected, "waiting without submitting a read cannot return stale bytes");
+
+        auto stale_after = [&](int slot, auto overwrite) {
+            auto ticket = eng.enqueue(SpillEngine::Op::Read, slot, &buf.file, 0, sizeof(uint64_t));
+            eng.wait_ticket(slot, ticket, "test");
+            eng.copy_to_mapped(nullptr, nullptr, 0);
+            eng.wait_ticket(slot, ticket, "empty mapped copy");
+            overwrite();
+            try { eng.wait_ticket(slot, ticket, "overwritten window"); }
+            catch (std::runtime_error const&) { return true; }
+            return false;
+        };
+        std::uint64_t mapped = 0, device = 1;
+        check(stale_after(0, [&] { eng.copy_to_mapped(&mapped, &device, sizeof(device)); }),
+              "a device-to-mapped copy retires the previous read ticket");
+        check(stale_after(0, [&] { eng.copy_from_mapped(&device, &mapped, sizeof(device)); }),
+              "a mapped-to-device copy retires the previous read ticket");
+        check(stale_after(eng.write_slot, [&] {
+            e.ops.fail_copy = true;
+            try { buf.write_from_device(&device, 0, 1); }
+            catch (std::runtime_error const&) { e.ops.fail_copy = false; }
+            check(!e.ops.fail_copy, "device copy failed before the write was queued");
+        }), "a failed copy cannot leave the previous read ticket valid");
     }
 
     // ---------------------------------------------------------------
