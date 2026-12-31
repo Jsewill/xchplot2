@@ -4132,13 +4132,17 @@ struct Producer
             {
                 bool const overlaps = pending &&
                     pending->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-                // Hashing a packed transfer unpacks the member while its
-                // consumer holds the device slot, so a fast GPU waits for
-                // the digest. Seal the member first and let the digest
-                // follow on a codec worker. A raw transfer hashes its
-                // input as it arrives and gains nothing. Views stay valid
-                // only while the batch keeps its storage.
-                bool const defer_hash = hash && !borrowed.gpu && backend.gpu->packed_overlap_available() &&
+                // Release a packed transfer before unpacking it for the
+                // digest. Borrowed raw transfers can hash as they arrive,
+                // except that a fresh group's last one has no next GPU
+                // pass to hide that work. From eight members, fresh sizing
+                // and allocation hid enough of it on both tested backends.
+                bool const defer_output = borrowed.gpu
+                    ? first == 0 && count + 1 == wanted && wanted >= 8 &&
+                      GpuCompactOutput::parallel_hash(args, identity.params.get_k(), backend.cpu_threads(args))
+                    : backend.gpu->packed_overlap_available();
+                // The digest may borrow views only while the batch retains its storage.
+                bool const defer_hash = hash && defer_output &&
                     backend.generation_overlap && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap() &&
                     values.capacity() >= wanted;
                 if (!defer_hash && pending_unhashed)
