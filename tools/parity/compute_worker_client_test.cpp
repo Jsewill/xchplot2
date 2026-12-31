@@ -942,7 +942,7 @@ struct StalledPeer
             {
                 for (;;)
                 {
-                    auto channel = listener.accept();
+                    auto channel = pool_test::accept_peer(listener, 250);
                     if (!channel) { std::lock_guard lock(mutex); if (release) return; continue; }
                     (void)channel.receive(); accepted.store(true); ready.notify_all();
                     std::unique_lock lock(mutex); ready.wait(lock, [&] { return release; }); return;
@@ -2006,7 +2006,7 @@ void failed_gpu_generation()
     {
         return std::async(std::launch::async, [&, partial, join]
         {
-            auto channel = peer.accept(5000); require(bool(channel), "GPU fixture did not receive work");
+            auto channel = pool_test::accept_peer(peer, 5000); require(bool(channel), "GPU fixture did not receive work");
             auto frame = channel.receive(); pool::Reader body(frame.payload); auto lease = pool::read_lease(body);
             require(frame.type == pool::Message::Work && control.begin(lease, channel.peer_identity()), "GPU fixture was not assigned its lease");
             if (join)
@@ -2035,7 +2035,7 @@ void failed_gpu_generation()
         auto send = [&] { optional.generate_packed(18, 2, ids, [](auto const&, auto) {}, {}, task); };
         auto drop = std::async(std::launch::async, [&]
         {
-            auto channel = peer.accept(5000); require(bool(channel), "lost transfer fixture did not receive work");
+            auto channel = pool_test::accept_peer(peer, 5000); require(bool(channel), "lost transfer fixture did not receive work");
             auto frame = channel.receive(); pool::Reader body(frame.payload); auto lease = pool::read_lease(body);
             require(frame.type == pool::Message::Work && control.begin(lease, channel.peer_identity()),
                 "lost transfer fixture did not begin");
@@ -2112,7 +2112,7 @@ void independent_receivers()
     {
         for (unsigned count : {1u, 2u, 1u, 1u, 2u, 2u})
         {
-            auto channel = peer.accept(10000); require(bool(channel), "missing independent receiver task");
+            auto channel = pool_test::accept_peer(peer, 10000); require(bool(channel), "missing independent receiver task");
             auto frame = channel.receive(); pool::Reader request(frame.payload);
             auto lease = pool::read_lease(request);
             require(frame.type == pool::Message::Work && lease.task.work_units == count &&
@@ -2340,7 +2340,7 @@ void mixed_broker_slots()
         {
             auto drop = std::async(std::launch::async, [&]
             {
-                auto channel = peer.accept(5000); require(bool(channel), "alternate route did not receive the retry");
+                auto channel = pool_test::accept_peer(peer, 5000); require(bool(channel), "alternate route did not receive the retry");
                 auto frame = channel.receive(); pool::Reader body(frame.payload); auto lease = pool::read_lease(body);
                 require(frame.type == pool::Message::Work && lease.epoch != lost_epoch && authority(lease).begin(lease, channel.peer_identity()),
                     "retry on a different broker did not start");
@@ -2374,7 +2374,7 @@ void mixed_broker_slots()
         WorkerClient retry(multiple);
         auto failure = std::async(std::launch::async, [&]
         {
-            auto channel = peer.accept(5000); require(bool(channel), "GPU did not receive the first attempt");
+            auto channel = pool_test::accept_peer(peer, 5000); require(bool(channel), "GPU did not receive the first attempt");
             auto frame = channel.receive(); pool::Reader body(frame.payload); auto lease = pool::read_lease(body);
             require(frame.type == pool::Message::Work && authority(lease).begin(lease, channel.peer_identity()),
                 "GPU did not begin the first attempt");

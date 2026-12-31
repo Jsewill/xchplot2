@@ -203,9 +203,11 @@ void transport(TlsOptions server_tls, TlsOptions const& client_tls, TlsOptions c
     Listener listener({"127.0.0.1", 0}, server_tls);
     auto echo = std::async(std::launch::async, [&]
     {
-        auto channel = listener.accept(1000); require(bool(channel), "echo connection missing");
+        auto channel = pool_test::accept_peer(listener, 1000); require(bool(channel), "echo connection missing");
         auto frame = channel.receive(); channel.send(frame.type, frame.payload); return channel.peer_identity();
     });
+    // A rejected peer must not consume the fixture's one authenticated request.
+    rejects([&] { (void)Channel::connect(listener.endpoint(), rogue_tls); });
     auto channel = Channel::connect(listener.endpoint(), client_tls, identity);
     uint32_t ingress = UINT32_MAX;
     require(local_address(listener.endpoint(), std::chrono::steady_clock::now() + std::chrono::seconds(1), &ingress) ==
@@ -474,7 +476,7 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     Listener listener({"127.0.0.1", 0}, server_tls);
     auto legacy = std::async(std::launch::async, [&]
     {
-        auto channel = listener.accept(3000);
+        auto channel = pool_test::accept_peer(listener, 3000);
         for (auto operation : {36, 23, 19, 18, 18, 2, 2, 2, 25, 2, 34, 33, 2, 2, 39, 1, 24, 2, 39, 35, 26, 8, 36, 23, 19, 18, 2, 2, 32, 15, 15})
         {
             auto frame = channel.receive(); Reader input(frame.payload); Writer reply;
@@ -554,7 +556,7 @@ void older_generation_hints(TlsOptions const& server_tls, TlsOptions const& clie
     Listener successor({"127.0.0.1", 0}, server_tls);
     auto upgraded = std::async(std::launch::async, [&]
     {
-        auto channel = successor.accept(3000); auto frame = channel.receive(); Reader input(frame.payload); Writer reply;
+        auto channel = pool_test::accept_peer(successor, 3000); auto frame = channel.receive(); Reader input(frame.payload); Writer reply;
         require(frame.type == Message::Control && input.u32() == 8 && input.u8() == 25, "new endpoint skipped finite pricing");
         reply.string("known-worker"); reply.u8(uint8_t(Kind::GenerateGpu)); channel.send(Message::Reply, reply.data());
         frame = channel.receive(); Reader widths(frame.payload);
@@ -3385,12 +3387,12 @@ void control_faults(BrokerOptions options, TlsOptions const& client_tls)
         auto peer = std::async(std::launch::async, [&]
         {
             Writer reply; reply.string(epoch);
-            auto warm = listener.accept(1000);
+            auto warm = pool_test::accept_peer(listener, 1000);
             require(warm && warm.receive().type == Message::Control, "missing initial epoch query");
             warm.send(Message::Reply, reply.data());
             require(warm.receive().type == Message::Control, "missing reused epoch query");
             warm.close();
-            auto fresh = listener.accept(1000);
+            auto fresh = pool_test::accept_peer(listener, 1000);
             require(fresh && fresh.receive().type == Message::Control, "read-only query did not reconnect");
             fresh.send(Message::Reply, reply.data());
         });
@@ -3410,9 +3412,9 @@ void control_faults(BrokerOptions options, TlsOptions const& client_tls)
         std::promise<void> received, release; auto ready = received.get_future(), released = release.get_future();
         auto peer = std::async(std::launch::async, [&]
         {
-            auto stalled = listener.accept(1000); require(stalled && stalled.receive().type == Message::Control, "stalled control request missing");
+            auto stalled = pool_test::accept_peer(listener, 1000); require(stalled && stalled.receive().type == Message::Control, "stalled control request missing");
             received.set_value();
-            auto healthy = listener.accept(1000); require(healthy && healthy.receive().type == Message::Control, "independent control request missing");
+            auto healthy = pool_test::accept_peer(listener, 1000); require(healthy && healthy.receive().type == Message::Control, "independent control request missing");
             Writer response; response.string("independent"); response.string(random_token()); response.string(random_token()); response.u64(1);
             healthy.send(Message::Reply, response.data()); released.wait();
         });
@@ -3433,7 +3435,7 @@ void control_faults(BrokerOptions options, TlsOptions const& client_tls)
             std::vector<Channel> channels;
             for (unsigned i = 0; i < control_channel_limit; ++i)
             {
-                channels.push_back(listener.accept(1000));
+                channels.push_back(pool_test::accept_peer(listener, 1000));
                 require(channels.back() && channels.back().receive().type == Message::Control, "bounded control request missing");
             }
             full.set_value(); released.wait();

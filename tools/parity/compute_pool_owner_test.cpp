@@ -1059,7 +1059,7 @@ void repartition_and_global_admission()
         slow_control.register_worker(slow);
         auto trial = std::async(std::launch::async, [&]
         {
-            auto channel = peer.accept(5000); require(bool(channel), "slow trial did not receive its signed request");
+            auto channel = pool_test::accept_peer(peer, 5000); require(bool(channel), "slow trial did not receive its signed request");
             auto frame = channel.receive(); pool::Reader reader(frame.payload); auto const lease = pool::read_lease(reader);
             require(frame.type == pool::Message::Work && lease.task.work_units == 1 &&
                 slow_control.begin(lease, channel.peer_identity()), "slow trial did not start its singleton");
@@ -1922,7 +1922,7 @@ void packed_singleton_reoffer()
     {
         return std::async(std::launch::async, [&, started]
         {
-            auto channel = fast_peer.accept(10000); require(bool(channel), "measured worker did not receive its packed request");
+            auto channel = pool_test::accept_peer(fast_peer, 10000); require(bool(channel), "measured worker did not receive its packed request");
             auto const [lease, timeout] = begin(channel, fast_control);
             if (started) started->set_value();
             send_prelude(channel);
@@ -1990,7 +1990,7 @@ void packed_singleton_reoffer()
         auto const retry_begun = retry_started.get_future();
         auto slow_transfer = std::async(std::launch::async, [&]
         {
-            auto channel = slow_peer.accept(5000); require(bool(channel), "owner skipped the unmeasured packed route");
+            auto channel = pool_test::accept_peer(slow_peer, 5000); require(bool(channel), "owner skipped the unmeasured packed route");
             auto const [lease, timeout] = begin(channel, slow_control);
             private_ready.store(!cancelled);
             send_prelude(channel);
