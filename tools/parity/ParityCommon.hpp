@@ -61,7 +61,7 @@ struct MatchSectionCheck {
     template<class Rows, class Key>
     bool matches(Rows const& rows, unsigned shift, Key key) const
     {
-        std::array<uint64_t, 4> expected{};
+        decltype(counts) expected{};
         for (auto const& row : rows) ++expected.at(key(row) >> shift);
         if (counts != expected || info.back() != UINT32_MAX) return false;
         for (unsigned i = 0; i < counts.size() * stride; ++i)
