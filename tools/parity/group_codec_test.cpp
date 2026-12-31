@@ -943,6 +943,40 @@ void compact_regions()
     }
 }
 
+void compact_28_codes()
+{
+    // Bracket the symbol divisor, the paired-word cutoff and the longest
+    // encodable delta. Vary the tail and the start of the following chunk.
+    constexpr uint64_t range = 1ull << 34;
+    constexpr unsigned edges[] = {0, 1, 177, 178, 179, 15 * 178 - 1, 15 * 178, 44 * 178 - 1};
+    std::vector<uint64_t> rows;
+    std::array<size_t, 65> starts{};
+    for (size_t chunk = 0; chunk + 1 < starts.size(); ++chunk)
+    {
+        auto const first = chunk * range + (uint64_t(edges[chunk % std::size(edges)]) << 20);
+        auto const last = (chunk + 1) * range - 1;
+        rows.push_back(first);
+        rows.push_back(first + 1);
+        size_t const rest = 6 + chunk % 31;
+        for (size_t i = 1; i <= rest; ++i)
+            rows.push_back(first + 1 + (last - first - 1) * i / rest);
+        if (rest > 16 && chunk % 3 == 0) rows[starts[chunk] + 9] = rows[starts[chunk] + 8];
+        starts[chunk + 1] = rows.size();
+    }
+    CompactMemberBuilder builder(28, rows.size());
+    builder.append(rows);
+    auto const member = builder.finish();
+    ChunkCodec codec(28, 1 << 20);
+    for (size_t chunk = 0; chunk + 1 < starts.size(); ++chunk)
+    {
+        auto const raw = std::span<uint64_t const>(rows).subspan(starts[chunk], starts[chunk + 1] - starts[chunk]);
+        auto const packed = member.view().region(chunk);
+        std::array<FragmentRegion, 3> const reference{raw, raw, raw}, compact{packed, packed, packed};
+        auto const bytes = copy(codec.encode(chunk, {}, 0, reference));
+        require(copy(codec.encode(chunk, {}, 0, compact)) == bytes, "compact k28 code boundary changed group bytes");
+    }
+}
+
 void compact_word_tails()
 {
     // Digest reads can begin partway through a chunk and end on any field.
@@ -2506,6 +2540,7 @@ int main(int argc, char** argv) try
     large_joined_chunks();
     segmented_sha();
     compact_regions();
+    compact_28_codes();
     compact_word_tails();
     compact_received_tiles();
     compact_bound_fallback();

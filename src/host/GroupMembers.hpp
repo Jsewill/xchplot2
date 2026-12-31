@@ -203,25 +203,40 @@ public:
 private:
     friend class MemberView;
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
-    // The recovery digest consumes the original 64-bit rows in order.
+    friend class ChunkCodec;
     // Four 34-bit fields span exactly 17 bytes, preserving the bit offset
     // within the first byte. Eight remaining fields guarantee a safe load.
+    struct Reader28
+    {
+        uint8_t const* bytes;
+        __m256i prefix, shifts;
+
+        __attribute__((target("avx2")))
+        Reader28(FragmentRegion const& region, size_t first, uint64_t offset = 0)
+        {
+            size_t const bit = size_t((region.packed_base_ >> 6) & 63) + first * 34;
+            bytes = reinterpret_cast<uint8_t const*>(region.data_) + (bit >> 3);
+            prefix = _mm256_set1_epi64x((region.packed_base_ & ~uint64_t(8191)) + offset);
+            shifts = _mm256_add_epi64(_mm256_set1_epi64x(bit & 7), _mm256_setr_epi64x(0, 2, 4, 6));
+        }
+        __attribute__((target("avx2")))
+        __m256i next()
+        {
+            auto const block = _mm256_loadu_si256(reinterpret_cast<__m256i const*>(bytes));
+            bytes += 17;
+            auto const words = _mm256_permutevar8x32_epi32(block, _mm256_setr_epi32(0, 1, 1, 2, 2, 3, 3, 4));
+            auto const mask = _mm256_set1_epi64x((1ull << 34) - 1);
+            return _mm256_or_si256(prefix, _mm256_and_si256(mask, _mm256_srlv_epi64(words, shifts)));
+        }
+    };
+
     __attribute__((target("avx2")))
     void copy_compact_28(size_t first, std::span<uint64_t> output) const
     {
-        size_t const bit = size_t((packed_base_ >> 6) & 63) + first * 34;
-        auto const* bytes = reinterpret_cast<uint8_t const*>(data_) + (bit >> 3);
-        auto const prefix = _mm256_set1_epi64x(packed_base_ & ~uint64_t(8191));
-        auto const mask = _mm256_set1_epi64x((1ull << 34) - 1);
-        auto const shifts = _mm256_add_epi64(_mm256_set1_epi64x(bit & 7), _mm256_setr_epi64x(0, 2, 4, 6));
+        Reader28 reader(*this, first);
         size_t i = 0;
-        for (; i + 8 <= output.size(); i += 4, bytes += 17)
-        {
-            auto const block = _mm256_loadu_si256(reinterpret_cast<__m256i const*>(bytes));
-            auto const words = _mm256_permutevar8x32_epi32(block, _mm256_setr_epi32(0, 1, 1, 2, 2, 3, 3, 4));
-            auto const fields = _mm256_and_si256(mask, _mm256_srlv_epi64(words, shifts));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output.data() + i), _mm256_or_si256(prefix, fields));
-        }
+        for (; i + 8 <= output.size(); i += 4)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output.data() + i), reader.next());
         auto* next = output.data() + i;
         visit<34>(first + i, output.size() - i, [&](uint64_t value) { *next++ = value; });
     }
