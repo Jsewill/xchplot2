@@ -4912,6 +4912,16 @@ def check_plot_membership_recovery(run, root, keys):
     assert first != second and first_job.read_bytes() == saved_first
     first_job.unlink()
     assert snapshot(shared) == before
+    # A rebuilt manifest needs the actual publication name even if the
+    # original minute has passed. A rename makes that difference deterministic.
+    moved = first.rename(shared / "another publication.gplot")
+    assert Path(run(*local, "-S", SEED, "--resume").stdout.strip()) == moved
+    restored = first_job.read_bytes()
+    assert restored == saved_first.replace(first.name.encode(), moved.name.encode())
+    moved.rename(first)
+    assert Path(run(*local, "-S", SEED, "--resume").stdout.strip()) == first
+    assert first_job.read_bytes() == restored
+    first_job.unlink()
     saved = second_job.read_bytes()
     local_header = b"# xchplot2 seed-scope local\n"
     assert local_header in saved

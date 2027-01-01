@@ -4122,17 +4122,27 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 job_path = output_directory / ("xchplot2-job-" + pos2gpu::plot_id_hex(entries.front().plot_id)
                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
                     + (group_requested ? "-m" + std::to_string(group_members) : "") + (testnet ? "-testnet" : "") + ".tsv");
+            bool saved_locators;
             auto save_job = [&] {
+                saved_locators = recovered;
                 // A seeded repeat can cross a publication minute or predate the
                 // current naming convention. Retain its original private locators.
-                if (!recovered && have_base_seed && std::filesystem::exists(pos2gpu::private_storage_path(job_path))) {
+                if (!saved_locators && have_base_seed && std::filesystem::exists(pos2gpu::private_storage_path(job_path))) {
                     std::optional<std::string> owner;
                     auto saved = pos2gpu::read_owned_plot_job(job_path, owner);
                     if (std::equal(entries.begin(), entries.end(), saved.begin(), saved.end(), [](auto expected, auto const& previous) {
                         expected.out_name = previous.out_name;
                         return expected == previous;
-                    })) entries = std::move(saved);
+                    })) {
+                        entries = std::move(saved);
+                        saved_locators = true;
+                    }
                 }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                // A rebuilt job should record the verified publication, even
+                // when the predicted timestamp or the filename has changed.
+                if (!saved_locators) pos2gpu::locate_saved_plot_outputs(entries, opts);
+#endif
                 pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner, series && !recovered);
             };
             try { save_job(); }
@@ -4168,7 +4178,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #endif
             pos2gpu::check_plot_cancelled();
 #ifdef XCHPLOT2_GROUP_COMMANDS
-            pos2gpu::locate_saved_plot_outputs(entries, opts);
+            // An intact manifest retains its original locators on disk.
+            if (saved_locators) pos2gpu::locate_saved_plot_outputs(entries, opts);
             if (group_requested) res = pos2gpu::run_group_batch(entries, opts, std::move(parsed_group_options));
             else
 #endif
