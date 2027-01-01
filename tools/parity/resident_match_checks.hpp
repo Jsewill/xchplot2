@@ -1192,6 +1192,12 @@ void check_resident_match()
     host.apply(3, GatherRight{load_right, gathered, values_x, nullptr});
     assert(std::equal(packed_keys, packed_keys + 3, keys));
     assert(std::equal(gathered, gathered + 3, meta) && std::equal(values_x, values_x + 3, xs));
+    uint64_t pairs[3]{}, paired_meta[3]{};
+    host.apply(3, PackRight{load_right, pairs, paired_meta});
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(pairs[i] == ((uint64_t(keys[i]) << 32) | xs[i]));
+        assert(paired_meta[i] == meta[i]);
+    }
     for (auto excess : {1u, extra_per_run + 1}) {
         sizes[0][bin] = stride + excess;
         sizes[1][bin] = stride;

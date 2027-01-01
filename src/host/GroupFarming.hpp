@@ -413,8 +413,6 @@ namespace farming_detail
 inline constexpr uint64_t maximum_files = 262144, maximum_candidates = 1048576;
 inline void farming_require(bool condition, char const* message)
 { if (!condition) throw std::runtime_error(message); }
-inline void resource_require(bool condition, char const* message)
-{ if (!condition) throw FarmingResourceError(message); }
 inline uint64_t ceiling(uint64_t value, uint64_t unit)
 { return value / unit + bool(value % unit); }
 // Cover both ends of a large search and the neighboring layouts where a

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -28,7 +29,8 @@ def rpc(command):
     assert command[0] == "--root-path" and command[2:4] == ["rpc", "full_node"]
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(15)
-        client.connect(str(Path(command[1]) / "sim.sock"))
+        os.chdir(command[1])
+        client.connect("sim.sock")
         client.sendall(json.dumps([command[4], json.loads(command[5])]).encode() + b"\n")
         result = client.makefile("rb").readline()
         sys.stdout.buffer.write(result)
@@ -61,6 +63,7 @@ from chia_rs.sized_ints import uint64
 from clvm_tools_rs import compile as compile_clvm
 
 
+fixtures = runpy.run_path(str(Path(__file__).with_name("group_fixtures.py")))
 ACS = Program.to(1)
 ORIGIN = ACS.get_tree_hash()
 BUYER = bytes32(b"b" * 32)
@@ -1843,7 +1846,8 @@ async def lab_for(exe, full_size=False):
     defaults = DEFAULT_CONSTANTS
     if full_size:
         defaults = defaults.replace(GENESIS_CHALLENGE=TESTNET11, AGG_SIG_ME_ADDITIONAL_DATA=TESTNET11)
-    with tempfile.TemporaryDirectory(prefix="xchplot2-market-") as directory:
+    with tempfile.TemporaryDirectory(prefix="xchplot2-market-") as directory, \
+            fixtures["unix_listener_path"](directory, "sim.sock") as address:
         folder = Path(directory)
         async with sim_and_client(defaults=defaults) as (sim, client):
             sim.pass_time(uint64(int(time.time())))
@@ -1851,7 +1855,7 @@ async def lab_for(exe, full_size=False):
             if full_size:
                 chain.network = "testnet11"
             lab = Lab(folder, exe, chain)
-            server = await asyncio.start_unix_server(chain.handle, path=folder / "sim.sock")
+            server = await asyncio.start_unix_server(chain.handle, path=address)
             async with server:
                 try:
                     yield lab

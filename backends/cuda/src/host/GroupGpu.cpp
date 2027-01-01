@@ -24,7 +24,7 @@ namespace group_grow
 namespace
 {
 constexpr uint64_t runtime_host_bytes = uint64_t(1300) << 20;
-constexpr uint64_t transfer_window_bytes = uint64_t(64) << 20;
+constexpr uint64_t transfer_window_bytes = pos2gpu::GpuFragmentSink::window_bytes;
 static_assert(transfer_window_bytes <= pos2gpu::resident::page_bytes);
 
 pos2gpu::StreamingTier native_tier(std::string_view name)
@@ -209,16 +209,20 @@ bool packed_window_fits(int k, uint64_t capacity, uint64_t window)
     return capacity <= UINT32_MAX && detail::PackedTransferLayout(k, capacity).metadata_words <= window / 2;
 }
 
-enum DeviceMode : unsigned { overlap_output = 1, compact_output = 2 };
-unsigned device_modes(int k, uint64_t capacity, bool pool, uint64_t floor, uint64_t room, bool overlap, bool compact)
+bool output_fits(uint64_t capacity, uint64_t floor, uint64_t room)
 {
-    uint64_t const output = capacity * sizeof(uint64_t);
-    if (!pool || !overlap || room < floor || room - floor < output) return 0;
-    auto const window = payload_words(std::min(capacity, transfer_window_bytes / sizeof(uint64_t)), true);
-    if (compact && packed_window_fits(k, capacity, window) &&
-        (window + 1) / 2 * sizeof(uint64_t) <= room - floor - output)
-        return overlap_output | compact_output;
-    return overlap_output;
+    return room >= floor && capacity <= (room - floor) / sizeof(uint64_t);
+}
+
+void pack_output(int k, std::span<uint64_t const> sorted, std::span<uint64_t> output, void* stream)
+{
+    detail::PackedTransferLayout const layout(k, sorted.size());
+    if (layout.metadata_words + layout.payload_words > output.size())
+        throw std::logic_error("GPU compact output exceeds the admitted device slot");
+    detail::launch_validate_packed_fragments(k, sorted.data(), sorted.size(), output.data(), stream);
+    if (layout.payload_words)
+        detail::launch_pack_fragment_words(k, sorted.data(), sorted.size(), 0, layout.payload_words,
+                                          output.data() + layout.metadata_words, stream);
 }
 } // namespace
 
@@ -228,7 +232,7 @@ struct GpuProducer::Impl
     GpuProducerOptions options;
     uint64_t capacity, device_limit, base_device_floor = 0;
     pos2gpu::resident::Workspace packed_workspace = {};
-    unsigned initial_device_modes = 0;
+    bool initial_output_fits = false;
     bool profile = false, locked_output = false, prepared_borrowed_output = false;
     uint64_t profile_member = 0;
     detail::GroupReplay replay;
@@ -238,8 +242,6 @@ struct GpuProducer::Impl
     std::unique_ptr<pos2gpu::NativeStreamingWorkspace> workspace;
     PinnedU64 output, transfer;
     uint64_t* device_output = nullptr; // Owned by pool.
-    uint64_t* device_packed = nullptr;
-    uint64_t packed_scratch_words = 0;
 
     Impl(int k_, int strength_, GpuProducerOptions options_)
         : k(k_), strength(strength_), options(std::move(options_)), capacity(0), device_limit(options.max_vram_bytes)
@@ -271,17 +273,8 @@ struct GpuProducer::Impl
             {
                 selected = "pool";
                 base_device_floor = pool->required_device_bytes + margin;
-                initial_device_modes = device_modes(k, capacity, true, base_device_floor, room,
-                    options.member_overlap, options.compact_transfer);
+                initial_output_fits = output_fits(capacity, base_device_floor, room);
                 device_output = static_cast<uint64_t*>(pool->d_frags_dedicated);
-                if (device_output && (initial_device_modes & compact_output))
-                {
-                    auto const words = (payload_words(transfer_capacity(), true) + 1) / 2;
-                    auto const status = cudaMalloc(reinterpret_cast<void**>(&device_packed), words * sizeof(uint64_t));
-                    if (status == cudaSuccess) packed_scratch_words = words;
-                    else if (status == cudaErrorMemoryAllocation) (void)cudaGetLastError();
-                    else pos2gpu::check_cuda(status, "allocate CUDA compact output");
-                }
                 return;
             }
         }
@@ -317,8 +310,6 @@ struct GpuProducer::Impl
         cleanup([&] { handoff.finish(); });
         cleanup([] { finish_stream(nullptr); });
         if (pool && pool->copy_stream) cleanup([&] { finish_stream(static_cast<cudaStream_t>(pool->copy_stream)); });
-        if (device_packed) pos2gpu::release_gpu_memory("CUDA compact output", packed_scratch_words * sizeof(uint64_t),
-            &pos2gpu::GpuCleanupCharges::device, [&] { pos2gpu::check_cuda(cudaFree(device_packed), "release CUDA compact output"); });
     }
 
     void check_generation() const { handoff.check_generation(); }
@@ -326,11 +317,24 @@ struct GpuProducer::Impl
 
     uint64_t finish_output(uint64_t member = 0)
     {
-        if (!profile || !handoff.pending()) { handoff.finish(); return 0; }
-        OutputWallTimings wall(true, "output-slot-wait", member);
-        handoff.finish();
+        bool const timed = profile && handoff.pending();
+        OutputWallTimings wall(timed, "output-slot-wait", member);
+        try { handoff.finish(); }
+        catch (...)
+        {
+            // A consumer can fail to bind its device before it waits on DMA.
+            // Drain on the owning thread before the pinned slot can be freed.
+            drain_failed_copy();
+            throw;
+        }
         wall.complete = true;
-        return wall_stamp() - wall.begin;
+        return timed ? wall_stamp() - wall.begin : 0;
+    }
+
+    void drain_failed_copy() const noexcept
+    {
+        if (pool && pool->copy_stream)
+            try { finish_stream(static_cast<cudaStream_t>(pool->copy_stream)); } catch (...) {}
     }
 
     uint64_t transfer_capacity() const
@@ -343,11 +347,13 @@ struct GpuProducer::Impl
         return {transfer_data(), payload_words(transfer_capacity(), device_output != nullptr)};
     }
 
-    void drain_packed(std::span<uint64_t const> fragments, std::span<uint64_t> scratch,
+    // With no dedicated device output the caller lends a retired sort tile
+    // and we pack from sorted as we go. Otherwise the complete payload is
+    // already contiguous after its validation records in the output slot.
+    void drain_packed(uint64_t count, std::span<uint64_t> scratch,
                       std::function<void(PackedFragmentTile const&, uint64_t)> const& consume_packed,
-                      cudaStream_t stream, OutputWallTimings& wall)
+                      cudaStream_t stream, OutputWallTimings& wall, uint64_t const* sorted = nullptr)
     {
-        auto const count = fragments.size();
         if (count > capacity) throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
         try
         {
@@ -355,8 +361,9 @@ struct GpuProducer::Impl
             if (layout.metadata_words > scratch.size() ||
                 layout.metadata_words > payload_window().size() / 2)
                 throw std::logic_error("GPU compact metadata exceeds the admitted transfer window");
-            detail::launch_validate_packed_fragments(k, fragments.data(), count,
-                scratch.data(), stream);
+            if (sorted) detail::launch_validate_packed_fragments(k, sorted, count, scratch.data(), stream);
+            else if (layout.metadata_words + layout.payload_words > scratch.size())
+                throw std::logic_error("GPU compact payload exceeds the admitted device slot");
             TimedCopyEvent metadata{stream, wall, transfer_data(), scratch.data(),
                                     layout.metadata_words * sizeof(uint64_t)};
             metadata.wait_and_throw();
@@ -399,12 +406,16 @@ struct GpuProducer::Impl
             };
             sink.drain_overlapped(layout.payload_words, [&](std::span<uint64_t> tile, uint64_t offset)
             {
-                if (tile.size() > scratch.size())
-                    throw std::logic_error("GPU compact payload exceeds the admitted device tile");
-                detail::launch_pack_fragment_words(k, fragments.data(), count, offset,
-                    tile.size(), scratch.data(), stream);
+                auto* source = scratch.data();
+                if (sorted)
+                {
+                    if (tile.size() > scratch.size())
+                        throw std::logic_error("GPU compact payload exceeds the admitted device tile");
+                    detail::launch_pack_fragment_words(k, sorted, count, offset, tile.size(), source, stream);
+                }
+                else source += layout.metadata_words + offset;
                 AddWallTime const timing(wall.submit_ns, wall.enabled);
-                return TimedCopyEvent{stream, wall, tile.data(), scratch.data(), tile.size_bytes()};
+                return TimedCopyEvent{stream, wall, tile.data(), source, tile.size_bytes()};
             }, [&] { finish_stream(stream); });
         }
         catch (...)
@@ -543,7 +554,7 @@ GpuProducerPreflight GpuProducer::preflight(int k, int strength, GpuProducerOpti
 unsigned GpuProducer::worker_budget_class(int k, int, GpuProducerPreflight const& profile, uint64_t room)
 {
     auto const capacity = pos2gpu::match_phase_capacity(k);
-    return device_modes(k, capacity, profile.tier == "pool", profile.device_bytes, room, true, true);
+    return profile.tier == "pool" && output_fits(capacity, profile.device_bytes, room);
 }
 
 bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const& profile)
@@ -555,9 +566,9 @@ bool GpuProducer::apply_device_budget(uint64_t room, GpuProducerPreflight const&
     if (p.replay.plan != profile.replay) return false;
     if ((p.replay.plan || p.packed_workspace) && (host_borrowed_generation_peak_bytes() > profile.borrowed_host_bytes ||
                                host_tiled_generation_peak_bytes() > profile.tiled_host_bytes)) return false;
-    if (device_modes(p.k, p.capacity, bool(p.pool), p.base_device_floor, room, p.options.member_overlap,
-                     p.options.compact_transfer) != p.initial_device_modes) return false;
-    if (p.pool && p.pool->frags_dedicated_bytes + p.packed_scratch_words * sizeof(uint64_t) > room - p.base_device_floor)
+    if (p.pool && p.options.member_overlap &&
+        output_fits(p.capacity, p.base_device_floor, room) != p.initial_output_fits) return false;
+    if (p.pool && p.pool->frags_dedicated_bytes > room - p.base_device_floor)
         return false;
     if (p.workspace) p.workspace->scratch().device_limit = room;
     p.device_limit = room;
@@ -646,8 +657,7 @@ uint64_t GpuProducer::runtime_host_allowance_bytes() noexcept { return runtime_h
 uint64_t GpuProducer::device_resident_bytes() const
 {
     auto const* pool = impl_->pool.get();
-    return pool ? pool->required_device_bytes + pool->frags_dedicated_bytes +
-        impl_->packed_scratch_words * sizeof(uint64_t) : 0;
+    return pool ? pool->required_device_bytes + pool->frags_dedicated_bytes : 0;
 }
 int GpuProducer::device_id() const { return impl_->options.device_id; }
 std::string const& GpuProducer::tier() const { return impl_->selected; }
@@ -753,23 +763,39 @@ std::shared_future<uint64_t> GpuProducer::generate_borrowed_into_async(std::arra
     OutputWallTimings wall(impl_->profile, "generation-borrowed", impl_->next_profile_member());
     if (impl_->transfer) wall.slot_wait_ns += impl_->finish_output(wall.member);
     impl_->release(impl_->transfer);
-    auto const result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, 0,
+    auto result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, 0,
         [&] { before_copy(); wall.slot_wait_ns += impl_->finish_output(wall.member); });
-    pos2gpu::wait_pipeline_d2h(result);
-    auto const fragments = result.fragments();
-    if (!result.t3_fragments_storage.empty() || fragments.size() > impl_->capacity)
-        throw std::logic_error("GPU producer returned invalid borrowed output");
-    bool const profile_output = impl_->prepared_borrowed_output && impl_->profile;
-    if (profile_output) wall.bytes = fragments.size_bytes();
-    auto pending = impl_->handoff.launch([fragments, consume = std::move(consume), profile = profile_output, member = wall.member]
+    try
     {
-        OutputWallTimings consumer(profile, "output-borrowed", member);
-        { AddWallTime timing(consumer.consume_ns, profile); consume(fragments); }
-        consumer.complete = true;
-        return uint64_t(fragments.size());
-    });
-    wall.complete = true;
-    return pending;
+        if (!result.t3_fragments_storage.empty() || result.external_fragments_count > impl_->capacity)
+            throw std::logic_error("GPU producer returned invalid borrowed output");
+        bool const profile = impl_->prepared_borrowed_output && impl_->profile;
+        if (profile) wall.bytes = result.external_fragments_count * sizeof(uint64_t);
+        auto pending = impl_->handoff.launch([impl = impl_.get(), result = std::move(result),
+                                              consume = std::move(consume), profile, member = wall.member]
+        {
+            OutputWallTimings consumer(profile, "output-borrowed", member);
+            if (result.d2h_done_event)
+            {
+                consumer.observes_copy_wait = true;
+                AddWallTime timing(consumer.transfer_wait_ns, profile);
+                pos2gpu::bind_current_device(impl->options.device_id);
+                pos2gpu::wait_pipeline_d2h(result);
+            }
+            auto const fragments = result.fragments();
+            { AddWallTime timing(consumer.consume_ns, profile); consume(fragments); }
+            consumer.complete = true;
+            return uint64_t(fragments.size());
+        });
+        wall.complete = true;
+        return pending;
+    }
+    catch (...)
+    {
+        // A failed launch leaves nobody to wait on the pinned slot.
+        impl_->drain_failed_copy();
+        throw;
+    }
 }
 uint64_t GpuProducer::generate_into(std::array<uint8_t, 32> const& plot_id,
     std::function<void(std::span<uint64_t const>, uint64_t)> const& consume,
@@ -819,7 +845,7 @@ uint64_t GpuProducer::generate_tiled_output(std::array<uint8_t, 32> const& plot_
         sink.consume_device = [](void* opaque, std::span<uint64_t const> sorted, std::span<uint64_t> scratch)
         {
             auto& context = *static_cast<Context*>(opaque);
-            context.impl.drain_packed(sorted, scratch, context.packed, nullptr, context.wall);
+            context.impl.drain_packed(sorted.size(), scratch, context.packed, nullptr, context.wall, sorted.data());
         };
     }
     else
@@ -857,7 +883,7 @@ bool GpuProducer::compact_transfer_available() const
     return impl_->options.compact_transfer && (impl_->pool || impl_->selected == "plain" || impl_->selected == "compact") &&
         packed_window_fits(impl_->k, impl_->capacity, payload_words(impl_->transfer_capacity(), member_overlap_available()));
 }
-bool GpuProducer::packed_overlap_available() const { return impl_->device_packed != nullptr; }
+bool GpuProducer::packed_overlap_available() const { return member_overlap_available() && compact_transfer_available(); }
 std::shared_future<uint64_t> GpuProducer::generate_packed_into_async(
     std::array<uint8_t, 32> const& plot_id,
     std::function<void(PackedFragmentTile const&, uint64_t)> consume, std::function<void()> before_wait)
@@ -877,27 +903,19 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         throw std::logic_error("GPU producer member overlap is unavailable");
     OutputWallTimings wall(impl_->profile, "generation-device-output", impl_->next_profile_member());
     BorrowedFragments const lease({}, impl_->handoff.borrowed());
-    auto release = [&] { if (before_wait) std::exchange(before_wait, {})(); };
+    detail::DeviceOutputContext context{*impl_, wall, before_wait};
     if (!impl_->transfer)
     {
-        if (impl_->handoff.pending()) release();
+        if (impl_->handoff.pending()) context.release();
         wall.slot_wait_ns += impl_->finish_output(wall.member);
         impl_->prepare_tiled_output();
     }
     pos2gpu::GpuDeviceFragmentOutput output;
     output.pinned_count = impl_->transfer_data() + impl_->payload_window().size();
-    struct Context { Impl& impl; OutputWallTimings& wall; decltype(release)& before_wait; } context{*impl_, wall, release};
     output.context = &context;
-    output.acquire = [](void* opaque, uint64_t count)
-    {
-        auto& context = *static_cast<Context*>(opaque);
-        auto& impl = context.impl;
-        if (count > impl.capacity)
-            throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
-        context.before_wait();
-        context.wall.slot_wait_ns += impl.finish_output(context.wall.member);
-        return std::span<uint64_t>{impl.device_output, impl.capacity};
-    };
+    output.try_release = decltype(context)::try_release;
+    output.acquire = decltype(context)::acquire;
+    if (consume_packed) output.pack = pack_output;
     try
     {
         auto const result = pos2gpu::run_gpu_pipeline(impl_->config(plot_id), *impl_->pool, output);
@@ -912,8 +930,7 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
             auto stream = static_cast<cudaStream_t>(impl->pool->copy_stream);
             if (consume_packed)
             {
-                impl->drain_packed({impl->device_output, count}, {impl->device_packed, impl->packed_scratch_words},
-                                   consume_packed, stream, wall);
+                impl->drain_packed(count, {impl->device_output, impl->capacity}, consume_packed, stream, wall);
                 wall.complete = true;
                 return count;
             }
@@ -947,9 +964,9 @@ std::shared_future<uint64_t> GpuProducer::generate_output_async(
         // both streams and that consumer before exposing the failure or reuse.
         // Preserve the original generation/callback error if cleanup also fails.
         try { finish_stream(nullptr); } catch (...) {}
-        try { release(); } catch (...) {}
+        try { context.release(); } catch (...) {}
         try { impl_->handoff.finish(); } catch (...) {}
-        try { finish_stream(static_cast<cudaStream_t>(impl_->pool->copy_stream)); } catch (...) {}
+        impl_->drain_failed_copy();
         throw;
     }
 }

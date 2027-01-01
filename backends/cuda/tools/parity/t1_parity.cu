@@ -151,7 +151,7 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
     CHECK(cudaMalloc(&d_t1_meta, sizeof(uint64_t) * capacity));
     CHECK(cudaMalloc(&d_t1_mi,   sizeof(uint32_t) * capacity));
     uint64_t* d_t1_count = nullptr;
-    CHECK(cudaMalloc(&d_t1_count, sizeof(uint64_t)));
+    CHECK(cudaMalloc(&d_t1_count, num_sections * sizeof(uint64_t)));
 
     size_t t1_temp_bytes = 0;
     CHECK(pos2gpu::launch_t1_match(plot_id.data(), t1p, d_xs, total,
@@ -200,6 +200,22 @@ bool run_for_id(std::array<uint8_t, 32> const& plot_id, char const* label, int k
     if (gpu_count > 0) {
         CHECK(cudaMemcpy(h_meta.data(), d_t1_meta, sizeof(uint64_t) * gpu_count, cudaMemcpyDeviceToHost));
         CHECK(cudaMemcpy(h_mi.data(),   d_t1_mi,   sizeof(uint32_t) * gpu_count, cudaMemcpyDeviceToHost));
+    }
+    if (skewed && exact) {
+        pos2gpu::parity::MatchSectionCheck sections;
+        CHECK(cudaMemset(d_t1_count, 0, sizeof(sections.counts)));
+        CHECK(cudaMemset(d_t1_mi, 0xff, sizeof(sections.info)));
+        CHECK(pos2gpu::launch_t1_match_range(plot_id.data(), t1p, d_xs, total,
+              d_t1_meta, d_t1_mi, d_t1_count, sections.stride, d_t1_temp, 0,
+              1u << (t1p.num_section_bits + t1p.num_match_key_bits), nullptr, nullptr,
+              false, pos2gpu::MatchOutput::by_section));
+        CHECK(cudaMemcpy(sections.counts.data(), d_t1_count, sizeof(sections.counts), cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(sections.info.data(), d_t1_mi, sizeof(sections.info), cudaMemcpyDeviceToHost));
+        if (!sections.matches(cpu_keys, k - t1p.num_section_bits, [](auto const& pair) { return pair.mi; })) {
+            std::fprintf(stderr, "T1 section count or row boundary mismatch\n");
+            free_all();
+            return false;
+        }
     }
     free_all();
 

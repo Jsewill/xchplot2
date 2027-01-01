@@ -39,7 +39,7 @@ T3MatchParams make_t3_params(int k, int strength)
 namespace {
 
 template<class Offset>
-__global__ __launch_bounds__(256, 4) void match_all_buckets(
+__global__ __launch_bounds__(match_threads<Offset>, 4) void match_all_buckets(
     AesHashKeys keys,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDACC_VER_MAJOR__ >= 12
     const __grid_constant__ FeistelKey feistel,
@@ -68,7 +68,9 @@ __global__ __launch_bounds__(256, 4) void match_all_buckets(
     uint64_t out_capacity,
     uint32_t bucket_begin, uint32_t bucket_end)
 {
-    __shared__ MatchCandidates<uint64_t> pairs;
+    // prepare_match_index admits only 32-bit row counts for exact lookups.
+    using Row = std::conditional_t<exact_match_offsets<Offset>, uint32_t, uint64_t>;
+    __shared__ MatchCandidates<Row> pairs;
     if (threadIdx.x == 0) pairs.count = 0;
     constexpr int banks = match_aes_banks<exact_match_offsets<Offset>>;
     __shared__ uint32_t sT[256 * (banks ? banks : 4)];
@@ -144,8 +146,8 @@ cudaError_t match_t3_rows(
     auto const keys = make_keys(plot_id_bytes);
     return launch_match_batches(params, d_mi_r_slice, section_r_row_start, d_temp_storage,
         bucket_begin, bucket_end, stream,
-        [&](dim3 grid, auto* offsets, auto* index, uint32_t first, uint32_t last) {
-            match_all_buckets<<<grid, 256, 0, stream>>>(
+        [&](dim3 grid, unsigned threads, auto* offsets, auto* index, uint32_t first, uint32_t last) {
+            match_all_buckets<<<grid, threads, 0, stream>>>(
                 keys, feistel, meta_l_index_bias, meta_r_index_bias,
                 d_meta_l_slice, d_xbits_l_slice, section_l_row_start,
                 d_meta_r_slice, d_xbits_r_slice, d_mi_r_slice, section_r_row_start,

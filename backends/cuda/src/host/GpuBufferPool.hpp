@@ -13,8 +13,8 @@
 //                    its writer until the plot has finished publication.
 //
 // The pool gate reserves the configured VRAM margin outside this footprint.
-// Optional D2H overlap needs an additional cap * sizeof(uint64_t). T1/T2/T3
-// matching uses scratch that is idle in the corresponding phase.
+// A dedicated output allows a longer overlap with the following member.
+// At k28 the next Xs generation can also run while D2H reads d_pair_b.
 
 #pragma once
 
@@ -121,7 +121,7 @@ struct GpuBufferPool : GpuPoolSizing {
     // run_gpu_pipeline later without accounting for it here gets caught instead
     // of silently OOMing whichever card was closest to the line.
     size_t   required_device_bytes = 0; // the five base buffers (what the gate checks)
-    size_t   frags_dedicated_bytes = 0; // d_frags_dedicated, or 0 when overlap is off
+    size_t   frags_dedicated_bytes = 0; // d_frags_dedicated, or 0 when using the base buffers
 
     // Device buffers (void* because the same region serves multiple roles;
     // callers reinterpret_cast).
@@ -137,19 +137,17 @@ struct GpuBufferPool : GpuPoolSizing {
     static constexpr int kNumPinnedBuffers = 3;
     uint64_t* h_pinned_t3[kNumPinnedBuffers] = {};
 
-    // Overlap the final D2H with the next plot when the caller enables it
-    // and the additional buffer fits. Otherwise T3 reuses d_pair_b.
+    bool      registered_pinned[kNumPinnedBuffers] = {};
+
+    // The copy stream can read either a dedicated buffer or the sorted pair.
+    // Opaque CUDA handles keep this header usable in ordinary C++ sources.
     void*     d_frags_dedicated = nullptr;
-    bool      overlap_d2h       = false;
-    // Opaque cudaEvent_t / cudaStream_t handles (void* so this header
-    // stays CUDA-free for .cpp consumers). Owned by the pool; valid
-    // only when overlap_d2h is true.
     void*     copy_stream       = nullptr; // cudaStream_t
     void*     e_t3_sorted       = nullptr; // cudaEvent_t
-    void*     e_evacuated       = nullptr; // cudaEvent_t
     void*     e_d2h_done        = nullptr; // cudaEvent_t
 
 private:
+    void free_pinned(int slot, uint64_t* owned);
     void release_allocations(bool partial = false) noexcept;
 };
 

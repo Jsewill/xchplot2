@@ -244,6 +244,10 @@ int direct(std::string const& mode)
         stage.construction = {compute, memory}; LocalPressureSampler sampler(host);
         (void)sampler.sample(profile); std::this_thread::sleep_for(std::chrono::milliseconds(80)); (void)sampler.sample(profile);
         std::vector<uint8_t> held(size_t(8) << 20, 0x5a);
+        // Touch each page observably. An optimizer can elide the allocation
+        // entirely when the only later use is held.size().
+        volatile uint8_t* touch = held.data();
+        for (size_t i = 0; i < held.size(); i += 4096) touch[i] = 0x5a;
         std::atomic<bool> stop{false};
         struct Work
         {
@@ -274,10 +278,19 @@ int direct(std::string const& mode)
             }
         }
         pid_t child = ::fork(); check(child >= 0, "cannot start isolated foreign-load fixture");
-        if (!child) { ::alarm(2); for (;;) std::atomic_signal_fence(std::memory_order_seq_cst); }
+        if (!child)
+        {
+            ::alarm(2);
+            // A signal fence alone need not emit any instructions.
+            volatile unsigned work = 0;
+            for (;;) work = work + 1;
+        }
         struct Child { pid_t pid; ~Child() { ::kill(pid, SIGKILL); int status = 0; while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {} } } cleanup{child};
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         auto foreign = sampler.sample(profile, Clock::now(), 1); auto raw = sampler.sample(profile);
+        siginfo_t exited{};
+        check(::waitid(P_PID, child, &exited, WEXITED | WNOHANG | WNOWAIT) == 0 && !exited.si_pid,
+            "foreign CPU load exited before the pressure sample");
         auto cpu_busy = [](Telemetry const& value)
         { for (auto const& r : value.resources) if (r.resource == "cpu" && r.cpu_busy_known) return r.cpu_busy_permille;
           throw std::runtime_error("foreign-load CPU counters unavailable"); };

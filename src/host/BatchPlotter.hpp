@@ -1,19 +1,11 @@
-// BatchPlotter.hpp — staggered multi-plot pipeline.
-//
-// One producer thread runs the GPU pipeline back-to-back; one consumer
-// thread runs the (already-parallelised) FSE compression + plot file
-// write. A bounded queue of depth 1 between them lets GPU compute for
-// plot N+1 overlap CPU FSE for plot N.
-//
-// Steady-state per-plot wall time = max(GPU_compute, CPU_FSE) instead of
-// (GPU_compute + CPU_FSE). For k=28 strength=2 on the current build that's
-// roughly 3 s vs 7 s — about 2x throughput.
+// Batch device selection, memory limits and per-worker results. Both
+// the benchmark preview and the scheduler use admit_batch_devices.
 
 #pragma once
 #include "host/PlotParameters.hpp"
 #include "host/DashboardAppearance.hpp"
 
-#include "host/BenchStats.hpp"
+#include "host/BatchTiming.hpp"
 #include "host/GpuPlotter.hpp"
 #include "host/PlotFileWriterParallel.hpp"
 #include "host/VramBudget.hpp"
@@ -81,7 +73,7 @@ struct BatchResult {
     // Throughput must be derived from this, never from the merged list above:
     // workers do NOT finish an equal share of a work-queue, so per-worker
     // warmup exclusion and the drain tail are invisible once merged. See
-    // BenchStats.hpp.
+    // tools/xchplot2/bench_stats.hpp.
     std::vector<WorkerTimeline> workers;
     std::vector<PlotStageTimes> stages;  // Per-slice benchmark samples before forming the worker timeline.
     // Which pipeline this slice ran — "pool", a streaming tier name, or "cpu".
@@ -187,7 +179,7 @@ struct BatchOptions {
     bool verbose           = false;
     bool measure_stages    = false;
     // Bench sizes its shared queue from this allowance, including warmup.
-    std::size_t benchmark_plots_per_worker = 0;
+    BenchmarkOutput benchmark_output;
     group_grow::DashboardStart tui = group_grow::DashboardStart::off;
     group_grow::DashboardAppearanceOptions appearance;
     // A command which presents published paths uses the same terminal as its progress renderer.
@@ -373,11 +365,6 @@ BatchResult run_batch(std::vector<BatchEntry> const& entries,
 // have to agree on what a worker is called, or they cannot be read together.
 std::vector<std::string> worker_labels(std::vector<int> const& device_ids);
 
-// Resolve BatchOptions' device selection to the concrete id list
-// run_batch will use (use_all_devices → enumerate, device_ids →
-// as-given, cpu_workers → append that many kCpuDeviceId entries;
-// empty → default selector).
-//
 // Both bench sizing and execution use the same placement policy. Available
 // RAM, affinity and CPU quota are live observations, so execution may narrow
 // the team if another application has taken resources since the preview.

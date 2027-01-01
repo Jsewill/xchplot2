@@ -14,6 +14,7 @@
 #include "host/SpillCoverage.hpp"
 
 #include <cstdio>
+#include <stdexcept>
 
 namespace {
 
@@ -51,6 +52,7 @@ int main()
         check(!c.covered(0, 300),          "a span across the hole is not covered");
         check(!c.covered(50, 100),         "a read straddling into the hole is not covered");
         check(c.covered_to(0) == 100,      "covered_to reports the gap edge");
+        check(c.covered_to(150) == 150,    "a gap has no coverage from the requested offset");
     }
 
     {   // Out-of-order writes that later bridge.
@@ -78,6 +80,17 @@ int main()
         c.note_written(100, 100);
         check(c.interval_count() == 1, "abutting writes merge");
         check(c.covered(0, 200),       "abutted range is covered");
+    }
+
+    {
+        SpillCoverage c;
+        c.note_written(UINT64_MAX - 8, 8);
+        check(c.covered(UINT64_MAX - 8, 8), "coverage reaches the last representable end");
+        check(!c.covered(UINT64_MAX - 8, 9), "a wrapped read cannot appear covered");
+        bool rejected = false;
+        try { c.note_written(UINT64_MAX - 8, 9); }
+        catch (std::overflow_error const&) { rejected = true; }
+        check(rejected && c.covered(UINT64_MAX - 8, 8), "a wrapped write leaves the previous range intact");
     }
 
     {   // Degenerate inputs.

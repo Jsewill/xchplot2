@@ -555,6 +555,22 @@ void packing_io_policy()
         require(!external_detail::packing_io_overlap(nvme, source, false) &&
             !external_detail::packing_io_overlap(source, nvme, false),
             "uncertain or unsuitable shared media admitted concurrent packing");
+
+    auto sata_partition = ssd; sata_partition.filesystem = "other-partition";
+    require(external_detail::packing_io_overlap(ssd, ssd, false) &&
+        external_detail::packing_io_overlap(ssd, sata_partition, false) &&
+        !external_detail::packing_io_overlap(ssd, sata_partition, true),
+        "a shared SSD can overlap packing only without an I/O governor");
+    auto unclassified = ssd; unclassified.nonrotating = false;
+    auto thin = ssd; thin.thin = true;
+    auto zoned_ssd = ssd; zoned_ssd.zoned = true;
+    for (auto const& source : {unclassified, thin, zoned_ssd, ssd_alias, shared, unknown})
+        require(!external_detail::packing_io_overlap(ssd, source, false) &&
+            !external_detail::packing_io_overlap(source, ssd, false),
+            "a partial or uncertain SSD match enabled concurrent packing");
+    require(!external_detail::packing_io_overlap(hdd, hdd, false) &&
+        !external_detail::packing_io_overlap(ssd_alias, ssd_alias, false),
+        "shared rotating or composite storage must serialize packing");
 }
 
 Identity initial_identity(uint8_t k = 18)
@@ -1733,7 +1749,7 @@ void pipeline_barriers(fs::path const& root, ExternalConfig const& ext)
         auto single = ext; single.scratch.resize(1);
         auto const source = storage_device(single.scratch.front().directory), target = storage_device(root);
         bool const read_ahead = (source.rotating && target.rotating &&
-            external_detail::independent_packing_io(target, {&source, 1})) || external_detail::shared_packing_nvme(target, source);
+            external_detail::independent_packing_io(target, {&source, 1})) || external_detail::shared_packing_ssd(target, source);
         for (uint64_t window : {cfg.window_bytes, uint64_t(8 * 1024 * 1024)})
         {
             auto options = cfg; options.window_bytes = window;
@@ -2574,8 +2590,16 @@ void contribution_inputs(fs::path const& root, std::vector<std::vector<uint64_t>
                 for (uint16_t member = 0; member < input->size(); ++member)
                     if (member != 1 || !ahead) input->append_chunk(member, chunk, encoded[member][chunk]);
             }
-            for (uint16_t member = 0; member < input->size(); ++member) input->finish_member(member);
+            auto const syncs = engine.stats().syncs;
+            bool const defer = mode == "overtake";
+            for (uint16_t member = 0; member < input->size(); ++member) input->finish_member(member, 1, defer);
+            if (defer)
+            {
+                require(engine.stats().syncs == syncs, "a competing contribution stream had to wait for a disk sync");
+                rejects([&] { input->finish_member(0); });
+            }
             input->seal(); auto const before = engine.stats();
+            require(before.syncs > syncs, "contributions were sealed before scratch writeback");
             require(engine.append(*input, 0, true).accepted && !engine.can_append(), "interleaved final contribution did not start packing");
             auto const plan = size_t(WorkPhase::plan), encode = size_t(WorkPhase::encode);
             auto const reads = engine.stats().phases[plan].read_bytes - before.phases[plan].read_bytes;
@@ -2587,6 +2611,30 @@ void contribution_inputs(fs::path const& root, std::vector<std::vector<uint64_t>
         ExternalEngine resumed(path.string(), cfg, grant, true); resumed.confirm_identity(); resumed.finish();
         require(contents(path) == reference, "resumed final contributions changed canonical bytes");
     }
+#ifdef GROW_TEST_WRAP_PWRITE
+    {
+        auto const path = root / "contribution-seal-failure";
+        ExternalEngine engine(path.string(), config(), ext, false, initial_identity()); engine.confirm_identity();
+        auto input = engine.prepare_contributions(2, raw.front().size());
+        require(bool(input), "deferred contribution reservation rejected");
+        for (uint16_t member = 0; member < input->size(); ++member)
+        {
+            write_member(*input, member, 0, 17);
+            input->finish_member(member, 1, true);
+        }
+        {
+            std::lock_guard lock(segment_sync_failure.mutex); auto& failure = segment_sync_failure;
+            failure.path = ext.scratch.front().directory + "/"; failure.remaining = 0;
+            failure.after_payload = false; failure.armed = true;
+        }
+        rejects([&] { input->seal(); });
+        require(!segment_sync_failure.armed && !input->sealed(), "failed scratch writeback exposed a sealed contribution");
+        rejects([&] { input->seal(); });
+        input.reset();
+        require(engine.append(Members(raw)).accepted, "failed contribution writeback prevented a fresh attempt");
+        engine.finish(); require(contents(path) == reference, "retry after deferred writeback changed canonical bytes");
+    }
+#endif
     uint64_t ordered_bound = 0;
     for (bool retry : {false, true})
     {

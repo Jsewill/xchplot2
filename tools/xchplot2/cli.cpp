@@ -15,6 +15,7 @@
 #include "host/ComputeDiscovery.hpp"
 #include "host/ComputeWorker.hpp"
 #endif
+#include "bench_stats.hpp"
 #include "doctor.hpp"
 #include "size_options.hpp"
 #include "host/ShellArgument.hpp"
@@ -974,7 +975,7 @@ char const* unmeasured_reason(pos2gpu::Unmeasured why)
 // batch of 4 plots across 4 workers reported three of them as unmeasurable and
 // printed no sizing at all: every worker finished exactly one plot, the window
 // shut at the earliest of those four completions, and the other three landed
-// 0.3 s past it. See RateWindow in BenchStats.hpp.
+// 0.3 s past it. See RateWindow in bench_stats.hpp.
 void print_run_workers(char const* prefix, pos2gpu::BatchResult const& res)
 {
     if (res.workers.size() < 2) return;  // nothing to compare or balance
@@ -1211,7 +1212,7 @@ struct BenchMeasurement {
     pos2gpu::BatchResult result;
     std::map<std::string, BenchFile> files;
     std::vector<std::uint64_t> plot_sizes;
-    pos2gpu::BenchStats stats;   // per-worker + aggregate; see BenchStats.hpp
+    pos2gpu::BenchStats stats;   // per-worker + aggregate; see bench_stats.hpp
     double rate_tib_s = 0.0;
     double s_per_plot = 0.0;
     double gib_per_plot = 0.0;
@@ -1515,6 +1516,26 @@ void print_bench_workers(pos2gpu::BenchStats const& stats,
     if (verbose) print_batch_sizing("[bench]", pos2gpu::pick_batch_sizing(rates, worker_devices), worker_devices);
 }
 
+pos2gpu::BenchmarkOutput benchmark_output(std::string const& directory, int k, bool keep, size_t plots_per_worker)
+{
+    namespace io = group_grow::file_io;
+    // Batch preflight creates missing directories after worker selection.
+    std::error_code error;
+    auto path = std::filesystem::absolute(io::native_path(directory.empty() ? "." : directory), error);
+    while (!error && !std::filesystem::exists(path, error) && path.has_relative_path())
+        path = path.parent_path();
+    if (error || !pos2gpu::TempFile::dir_is_ram_backed(io::path_text(path))) return {plots_per_worker};
+    // Single k28 outputs average about 0.94 GiB. Budget a full 32 bits
+    // per fragment, also covering the smaller supported plot sizes.
+    pos2gpu::BenchmarkOutput output{plots_per_worker, uint64_t{4} << k, keep};
+    auto const space = pos2gpu::TempFile::free_space(io::path_text(path), error);
+    if (!error) {
+        auto const files = space / output.ram_per_file;
+        output.writer_limit = std::max<size_t>(1, files / (keep ? plots_per_worker : 1));
+    }
+    return output;
+}
+
 std::vector<pos2gpu::BatchEntry> build_bench_entries(
     int k, int strength, bool testnet, int count, std::string const& out_dir)
 {
@@ -1602,6 +1623,7 @@ bool run_bench_pass(
     pos2gpu::BatchOptions run_opts = opts;
     run_opts.skip_existing = false;
     run_opts.continue_on_error = false;
+    run_opts.benchmark_output = benchmark_output(out_dir, k, keep_files, opts.benchmark_output.plots_per_worker);
     if (!keep_files) run_opts.temporary_output_writers = workers;
     pass.plot_sizes.reserve(entries.size());
     namespace io = group_grow::file_io;
@@ -2812,11 +2834,11 @@ extern "C" int xchplot2_main(int argc, char* argv[])
         }
         opts.progress = resolve_progress(progress_tri, opts.quiet);
         opts.measure_stages = opts.verbose || json;
-        opts.benchmark_plots_per_worker = std::size_t(warmup) + std::size_t(measured);
         std::cerr << "[bench] " << pos2gpu::plot_format_warning;
 
         std::size_t worker_count;
         try {
+            opts.benchmark_output = benchmark_output(out_dir, k, keep, std::size_t(warmup) + std::size_t(measured));
             if (!opts.pci_device_tiers.empty()) pos2gpu::bind_batch_pci_devices(opts, pos2gpu::list_gpu_devices());
             worker_count = pos2gpu::batch_worker_count(opts, k, strength);
         } catch (std::exception const& e) {
@@ -4100,17 +4122,27 @@ extern "C" int xchplot2_main(int argc, char* argv[])
                 job_path = output_directory / ("xchplot2-job-" + pos2gpu::plot_id_hex(entries.front().plot_id)
                     + "-k" + std::to_string(k) + "-n" + std::to_string(num)
                     + (group_requested ? "-m" + std::to_string(group_members) : "") + (testnet ? "-testnet" : "") + ".tsv");
+            bool saved_locators;
             auto save_job = [&] {
+                saved_locators = recovered;
                 // A seeded repeat can cross a publication minute or predate the
                 // current naming convention. Retain its original private locators.
-                if (!recovered && have_base_seed && std::filesystem::exists(pos2gpu::private_storage_path(job_path))) {
+                if (!saved_locators && have_base_seed && std::filesystem::exists(pos2gpu::private_storage_path(job_path))) {
                     std::optional<std::string> owner;
                     auto saved = pos2gpu::read_owned_plot_job(job_path, owner);
                     if (std::equal(entries.begin(), entries.end(), saved.begin(), saved.end(), [](auto expected, auto const& previous) {
                         expected.out_name = previous.out_name;
                         return expected == previous;
-                    })) entries = std::move(saved);
+                    })) {
+                        entries = std::move(saved);
+                        saved_locators = true;
+                    }
                 }
+#ifdef XCHPLOT2_GROUP_COMMANDS
+                // A rebuilt job should record the verified publication, even
+                // when the predicted timestamp or the filename has changed.
+                if (!saved_locators) pos2gpu::locate_saved_plot_outputs(entries, opts);
+#endif
                 pos2gpu::write_manifest(io::path_text(job_path), entries, seed_owner, series && !recovered);
             };
             try { save_job(); }
@@ -4146,7 +4178,8 @@ extern "C" int xchplot2_main(int argc, char* argv[])
 #endif
             pos2gpu::check_plot_cancelled();
 #ifdef XCHPLOT2_GROUP_COMMANDS
-            pos2gpu::locate_saved_plot_outputs(entries, opts);
+            // An intact manifest retains its original locators on disk.
+            if (saved_locators) pos2gpu::locate_saved_plot_outputs(entries, opts);
             if (group_requested) res = pos2gpu::run_group_batch(entries, opts, std::move(parsed_group_options));
             else
 #endif

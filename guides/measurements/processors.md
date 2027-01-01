@@ -6,6 +6,29 @@ Compare CPU-only runs at the same k, strength, output device and worker count. T
 
 ## Native CPU plotting
 
+### December 30 CPU-only groups
+
+These runs used **six physical cores and 12 threads** on each machine.
+No GPU or remote worker contributed. Compare builds within a row. The
+machines had room for different group sizes, and neither used every core.
+
+| CPU | Members per group | 0.19.0 | Development | Seconds per member, before → after | Throughput gain |
+|---|---:|---:|---:|---:|---:|
+| Ryzen 7 5800X | 10 | 151.28 s | 140.48 s | 15.13 → 14.05 | 7.7% |
+| Ryzen 9 5950X | 6 | 88.76 s | 86.06 s | 14.79 → 14.34 | 3.1% |
+
+Each result is the median of three runs per build, alternating which
+build went first. Each run started a new process without a warmup and
+published one k28 strength-2 group to a Linux RAM drive. The 5800X used the native CUDA
+package with a 23,200 MiB host limit. The 5950X used the SYCL package
+with a 16,900 MiB limit. Both ran the native CPU plotter.
+
+Peak process RAM stayed near 14.08 and 9.77 GiB respectively. The files
+occupied another 9.22 and 5.54 GiB. Every file matched its counterpart
+byte for byte, with full proofs sampled on the first pair per machine.
+Checks ran outside the timer. To repeat the [group test](../verify-and-bench.md#time-a-group-of-ten),
+use `--devices cpu`. The example checksum applies to ten members.
+
 ### December 30 EPYC 7542
 
 On a 32-core EPYC 7542, automatic scheduling ran four CPU workers and
@@ -24,10 +47,11 @@ benchmark measured 13 plots after one warmup per worker. The group is
 one job, timed from process start through publication. Peak resident
 memory excludes the RAM drive.
 
-`bench -d cpu --cpu-workers max` did not complete on this host. It
+`bench -d cpu --cpu-workers max` did not complete on this host in 0.19.0. It
 admitted 64 workers at 214.4 GiB of the 215.4 GiB available while the
-output also went to RAM, and 54 plots failed to allocate. Write to a
-disk or set `--max-host-ram` when using every core with RAM output.
+output also went to RAM, and 54 plots failed to allocate. On 0.19.0,
+write to a disk or reduce `--max-host-ram` to leave room for output.
+Newer builds [include RAM-disk output in worker selection](../verify-and-bench.md#compare-two-runs).
 
 ### CPU plotting with a 3 to 4 GiB allowance
 

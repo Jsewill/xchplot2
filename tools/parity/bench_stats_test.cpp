@@ -11,10 +11,10 @@
 // cold-start plot, and averages in the drain tail where the GPU is idle —
 // reporting 37.83 s/plot for a rig that actually sustains 34.79.
 
-#include "host/BenchStats.hpp"
+#include "../xchplot2/bench_stats.hpp"
 
 // Dependency-free (it is <string> and two constants), so it does not compromise
-// the no-GPU-headers rule BenchStats.hpp keeps for testability.
+// the no-GPU-headers rule bench_stats.hpp keeps for testability.
 #include "gpu/DeviceIds.hpp"
 
 #include <algorithm>

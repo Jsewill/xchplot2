@@ -21,6 +21,13 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#if defined(__linux__)
+#include "host/HostPages.hpp"
+#include <cerrno>
+#include <system_error>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace pos2gpu {
 
@@ -67,6 +74,40 @@ inline void pool_alloc(T*& out, size_t bytes, char const* what)
     if (status != cudaSuccess)
         throw CudaError(status, std::string("cudaMalloc(") + what + ", " + fmt_alloc_bytes(bytes) + ")");
 }
+
+#ifdef __linux__
+void unmap_slot(void* ptr, size_t bytes)
+{
+    if (::munmap(ptr, bytes) != 0)
+        throw std::system_error(errno, std::generic_category(), "unmap CUDA output slot");
+}
+
+// A private mapping is cheaper to pin and retire than cudaMallocHost on
+// Linux. Ask for huge pages only when the DMA slot can fit without compaction.
+uint64_t* try_registered_slot(size_t bytes)
+{
+    auto const page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || bytes % page) return nullptr;
+#ifdef MADV_HUGEPAGE
+    bool const large = large_pages_available(page, bytes);
+#endif
+    void* ptr = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ptr == MAP_FAILED) return nullptr;
+#ifdef MADV_HUGEPAGE
+    if (large) (void)::madvise(ptr, bytes, MADV_HUGEPAGE);
+#endif
+    auto const status = cudaHostRegister(ptr, bytes, cudaHostRegisterDefault);
+    if (status == cudaSuccess) return static_cast<uint64_t*>(ptr);
+    unmap_slot(ptr, bytes);
+    // Some devices and environments support pinned allocations but not
+    // registration. Preserve asynchronous execution and device errors.
+    if (status != cudaErrorMemoryAllocation && status != cudaErrorNotSupported &&
+        status != cudaErrorInvalidValue && status != cudaErrorOperatingSystem)
+        POOL_CHECK(status);
+    (void)cudaGetLastError();
+    return nullptr;
+}
+#endif
 
 inline void pool_alloc_host(void** out, size_t bytes, char const* what)
 {
@@ -194,12 +235,8 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             e.total_bytes = total_b;
             throw e;
         }
-        // Overlap headroom: pool + dedicated frags + the same margin. A card
-        // sitting on the pool's floor takes the aliased path instead — the
-        // overlap is a speed-up bought with spare VRAM, never a requirement.
-        overlap_d2h = allow_overlap &&
-            vram_fits(available, required_device + frags_overlap_bytes, margin);
-        frags_dedicated_bytes = overlap_d2h ? frags_overlap_bytes : 0;
+        if (allow_overlap && vram_fits(available, required_device + frags_overlap_bytes, margin))
+            frags_dedicated_bytes = frags_overlap_bytes;
     }
 
     if (plot_runtime_options().gpu_trace) {
@@ -212,11 +249,9 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             free_b/1e9, total_b/1e9);
         std::fprintf(stderr,
             "[pool] sizes: storage=%.2fGB pair_a=%.2fGB pair_b=%.2fGB "
-            "sort_scratch=%.2fGB pinned=%.2fGB "
-            "overlap_d2h=%s\n",
+            "sort_scratch=%.2fGB pinned=%.2fGB\n",
             storage_bytes/1e9, pair_a_bytes/1e9, pair_b_bytes/1e9,
-            sort_scratch_bytes/1e9, pinned_bytes/1e9,
-            overlap_d2h ? "yes" : "no");
+            sort_scratch_bytes/1e9, pinned_bytes/1e9);
         std::fprintf(stderr,
             "[pool] device: required=%.0f MiB frags=%.0f MiB margin=%.0f MiB "
             "=> declared %.0f MiB\n",
@@ -248,37 +283,37 @@ GpuBufferPool::GpuBufferPool(int k_, int strength_, bool testnet_, uint64_t devi
             throw exhausted;
         }
         for (int i = 0; i < pinned_slots; ++i) ensure_pinned(i);
-        if (overlap_d2h) {
+        if (frags_dedicated_bytes) {
             auto const status = cudaMalloc(&d_frags_dedicated, frags_dedicated_bytes);
             if (status == cudaErrorMemoryAllocation) {
                 // Another tenant consumed the optional headroom after sizing.
                 // The base buffers already admit the complete serial pipeline.
                 (void)cudaGetLastError();
-                overlap_d2h = false;
                 frags_dedicated_bytes = 0;
             } else {
                 POOL_CHECK(status);
             }
         }
-        if (overlap_d2h) {
-            cudaStream_t cs = nullptr;
-            POOL_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
-            copy_stream = cs;
-            for (auto* handle : {&e_t3_sorted, &e_evacuated, &e_d2h_done}) {
-                cudaEvent_t event;
-                POOL_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-                *handle = event;
+        if (d_frags_dedicated || (allow_overlap && k == 28)) {
+            try {
+                for (auto* handle : {&e_t3_sorted, &e_d2h_done}) {
+                    cudaEvent_t event;
+                    POOL_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                    *handle = event;
+                }
+                cudaStream_t cs = nullptr;
+                POOL_CHECK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+                copy_stream = cs;
+            } catch (CudaError const& error) {
+                // A shared-pair copy can always run on the generation stream.
+                if (d_frags_dedicated || error.code != cudaErrorMemoryAllocation) throw;
+                (void)cudaGetLastError();
             }
-            if (plot_runtime_options().gpu_trace) {
-                std::fprintf(stderr,
-                    "[pool] D2H overlap enabled (dedicated frags %.2f GB)\n",
-                    frags_dedicated_bytes / 1e9);
-            }
-        } else if (plot_runtime_options().gpu_trace) {
-            std::fprintf(stderr,
-                "[pool] D2H overlap disabled (%s)\n",
-                !allow_overlap ? "disabled by caller"
-                                 : "insufficient free VRAM headroom");
+        }
+        if (plot_runtime_options().gpu_trace) {
+            char const* mode = !copy_stream ? "serial" :
+                d_frags_dedicated ? "dedicated output" : "shared sorted pair";
+            std::fprintf(stderr, "[pool] D2H transfer: %s\n", mode);
         }
     } catch (...) {
         release_allocations(true);
@@ -290,6 +325,15 @@ uint64_t* GpuBufferPool::ensure_pinned(int slot)
 {
     if (slot < 0 || slot >= kNumPinnedBuffers) throw std::out_of_range("invalid pinned output slot");
     if (!h_pinned_t3[slot]) {
+#ifdef __linux__
+        if (k == 28) {
+            if (auto* ptr = try_registered_slot(pinned_bytes)) {
+                registered_pinned[slot] = true;
+                h_pinned_t3[slot] = ptr;
+                return ptr;
+            }
+        }
+#endif
         void* pinned = nullptr;
         pool_alloc_host(&pinned, pinned_bytes, "h_pinned_t3");
         h_pinned_t3[slot] = static_cast<uint64_t*>(pinned);
@@ -297,11 +341,25 @@ uint64_t* GpuBufferPool::ensure_pinned(int slot)
     return h_pinned_t3[slot];
 }
 
+void GpuBufferPool::free_pinned(int slot, uint64_t* owned)
+{
+#ifdef __linux__
+    if (std::exchange(registered_pinned[slot], false)) {
+        POOL_CHECK(cudaHostUnregister(owned));
+        unmap_slot(owned, pinned_bytes);
+        return;
+    }
+#else
+    (void)slot;
+#endif
+    POOL_CHECK(cudaFreeHost(owned));
+}
+
 void GpuBufferPool::release_pinned(int slot)
 {
     if (slot < 0 || slot >= kNumPinnedBuffers) throw std::out_of_range("invalid pinned output slot");
     if (auto* owned = std::exchange(h_pinned_t3[slot], nullptr))
-        checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { POOL_CHECK(cudaFreeHost(owned)); });
+        checked_gpu_free(pinned_bytes, &GpuCleanupCharges::host, [&] { free_pinned(slot, owned); });
 }
 
 GpuBufferPool::~GpuBufferPool() { release_allocations(); }
@@ -319,16 +377,16 @@ void GpuBufferPool::release_allocations(bool partial) noexcept
     free_device(d_sort_scratch, sort_scratch_bytes);
     free_device(d_counter, sizeof(uint64_t));
     free_device(d_frags_dedicated, frags_dedicated_bytes);
-    for (auto& allocation : h_pinned_t3) {
-        if (auto* owned = std::exchange(allocation, nullptr))
+    for (int slot = 0; slot < kNumPinnedBuffers; ++slot) {
+        if (auto* owned = std::exchange(h_pinned_t3[slot], nullptr))
             release_gpu_memory("CUDA pool pinned output", pinned_bytes, &GpuCleanupCharges::host,
-                [&] { POOL_CHECK(cudaFreeHost(owned)); }, partial);
+                [&] { free_pinned(slot, owned); }, partial);
     }
     auto report = [](cudaError_t error) {
         if (error != cudaSuccess) std::fprintf(stderr, "CUDA pool handle cleanup failed: %s (status %d)\n",
             cuda_error_description(error), static_cast<int>(error));
     };
-    for (auto* handle : {&e_t3_sorted, &e_evacuated, &e_d2h_done})
+    for (auto* handle : {&e_t3_sorted, &e_d2h_done})
         if (auto* event = std::exchange(*handle, nullptr)) report(cudaEventDestroy(static_cast<cudaEvent_t>(event)));
     if (auto* stream = std::exchange(copy_stream, nullptr)) report(cudaStreamDestroy(static_cast<cudaStream_t>(stream)));
 }

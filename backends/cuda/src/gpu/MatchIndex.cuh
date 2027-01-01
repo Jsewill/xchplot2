@@ -14,6 +14,11 @@ namespace pos2gpu {
 
 struct T1MatchParams;
 
+// Share the candidate queue across twelve warps on the compact k28
+// path. Use the same width for launch bounds and the left-row grid.
+template<class Offset>
+inline constexpr unsigned match_threads = std::is_same_v<Offset, uint16_t> ? 384 : 256;
+
 template<class Offset>
 inline constexpr bool exact_match_offsets =
     std::is_same_v<Offset, uint32_t> || std::is_same_v<Offset, uint16_t>;
@@ -131,10 +136,14 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
     if (begin >= end) return cudaSuccess;
     auto* offsets = static_cast<uint64_t*>(storage);
     auto* index = offsets + match_buckets(p) + 1;
-    uint32_t const blocks = (match_left_rows(p) + 255) / 256;
+    auto dispatch = [&]<class Offset>(Offset* rows, uint32_t first, uint32_t last) {
+        constexpr unsigned threads = match_threads<Offset>;
+        unsigned const blocks = (match_left_rows(p) + threads - 1) / threads;
+        unsigned const y = std::min(last - first, 65535u);
+        launch(dim3(blocks, y, (last - first + y - 1) / y), threads, offsets, rows, first, last);
+    };
     if (!p.exact_index) {
-        unsigned const y = std::min(end - begin, 65535u);
-        launch(dim3(blocks, y, (end - begin + y - 1) / y), offsets, index, begin, end);
+        dispatch(index, begin, end);
         return cudaGetLastError();
     }
 
@@ -151,7 +160,7 @@ cudaError_t launch_match_batches(Params const& p, Row const* sorted, uint64_t ro
                     sorted, row_start, offsets, right, count, p.num_match_target_bits, targets);
                 if (auto err = cudaGetLastError(); err != cudaSuccess) return err;
             }
-            launch(dim3(blocks, count), offsets, targets, begin, begin + count);
+            dispatch(targets, begin, begin + count);
             return cudaGetLastError();
         };
 

@@ -233,7 +233,7 @@ bool run_for_id(sycl::queue& q,
 
     auto* d_t1_meta  = sycl_alloc_device<uint64_t>(q, capacity, "d_t1_meta");
     auto* d_t1_mi    = sycl_alloc_device<uint32_t>(q, capacity, "d_t1_mi");
-    auto* d_t1_count = sycl_alloc_device<uint64_t>(q, 1,        "d_t1_count");
+    auto* d_t1_count = sycl_alloc_device<uint64_t>(q, num_sections, "d_t1_count");
 
     // Mirror GpuPipeline.cpp: the streaming pipeline always memsets
     // d_counter to 0 before the real launch_t1_match call. The size-
@@ -289,6 +289,23 @@ bool run_for_id(sycl::queue& q,
     if (gpu_count > 0) {
         q.memcpy(h_meta.data(), d_t1_meta, sizeof(uint64_t) * gpu_count).wait();
         q.memcpy(h_mi.data(),   d_t1_mi,   sizeof(uint32_t) * gpu_count).wait();
+    }
+    if (skewed && exact) {
+        pos2gpu::parity::MatchSectionCheck sections;
+        auto* targets = reinterpret_cast<uint32_t*>(d_t1_temp + t1_temp_bytes);
+        q.memset(d_t1_count, 0, sizeof(sections.counts)).wait_and_throw();
+        q.memset(d_t1_mi, 0xff, sizeof(sections.info)).wait_and_throw();
+        pos2gpu::launch_t1_match_range(plot_id.data(), t1p, d_xs, total,
+              d_t1_meta, d_t1_mi, d_t1_count, sections.stride, d_t1_temp, 0,
+              pos2gpu::match_layout(t1p, 2).num_buckets, q, targets, nullptr,
+              false, pos2gpu::MatchOutput::by_section);
+        q.memcpy(sections.counts.data(), d_t1_count, sizeof(sections.counts)).wait_and_throw();
+        q.memcpy(sections.info.data(), d_t1_mi, sizeof(sections.info)).wait_and_throw();
+        if (!sections.matches(cpu_keys, k - t1p.num_section_bits, [](auto const& pair) { return pair.mi; })) {
+            std::fprintf(stderr, "T1 section count or row boundary mismatch\n");
+            free_all();
+            return false;
+        }
     }
     free_all();
 

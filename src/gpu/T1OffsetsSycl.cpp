@@ -111,7 +111,7 @@ void launch_t1_match_all_buckets(
     uint32_t groups,
     uint32_t bucket_begin,
     uint32_t bucket_end,
-    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets)
+    sycl::queue& q, uint32_t* d_targets, uint32_t const* d_left_xs, bool reuse_targets, MatchOutput output)
 {
     (void)num_buckets;
     if (bucket_end <= bucket_begin) return;
@@ -131,11 +131,12 @@ void launch_t1_match_all_buckets(
             constexpr bool Replicated = Kernel == MatchKernel::Replicated;
             auto store = [=](auto pair, Result128 const& hash) {
                 if (hash.r[3] & test_mask) return;
-                auto const idx = reserve_match_slot(d_out_count, out_capacity);
-                if (idx < out_capacity) {
-                    d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
-                    d_out_mi[idx] = hash.r[0] & info_mask;
-                }
+                auto const info = hash.r[0] & info_mask;
+                auto const idx = reserve_match_row(d_out_count, out_capacity, output, info,
+                                                   num_match_info_bits - num_section_bits);
+                if (idx == UINT64_MAX) return;
+                d_out_meta[idx] = (uint64_t(pair.left) << k) | pair.right;
+                d_out_mi[idx] = info;
             };
             auto left = [=](uint64_t l) {
                 if constexpr (SeparateLeft)
@@ -146,7 +147,7 @@ void launch_t1_match_all_buckets(
                 PairedMatchRange const range{d_offsets, first, num_match_keys, left_group, groups,
                                              num_match_target_bits, target_mask};
                 auto const lookup = paired_match_lookup(index, d_sorted_xs, 0, num_section_bits, fine_bits);
-                submit_fixsliced_matches<1>(h, count, range, lookup, keys, extra_rounds_bits,
+                submit_fixsliced_matches<1>(q, h, count, range, lookup, keys, extra_rounds_bits,
                     left,
                     [=](uint32_t r) { return d_sorted_xs[r].x; },
                     [](uint64_t x) { return x; }, [](uint64_t x) { return x; }, store);

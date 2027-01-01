@@ -598,8 +598,6 @@ public:
     }
     InventoryFileIdentity identity(std::string const& relative, InventoryLimits const& limits) const
     { return inventory_detail::observe_handle(source_.handle, relative, limits).identity; }
-    int close_source() { return file_io::close_file(std::exchange(source_.handle.fd, -1)); }
-    int root_fd() const { return root_handle_.handle.fd; }
     int source_fd() const { return source_.handle.fd; }
     int source_parent_fd() const { return source_.parent.fd; }
     std::string const& source_basename() const { return source_.basename; }

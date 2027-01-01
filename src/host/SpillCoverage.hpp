@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <map>
+#include <stdexcept>
 
 namespace pos2gpu {
 
@@ -33,41 +35,29 @@ public:
     void note_written(std::uint64_t off, std::uint64_t len)
     {
         if (len == 0) return;
-        std::uint64_t end = off + len;
-        auto it = written_.upper_bound(off);
-        if (it != written_.begin()) {
-            auto prev = std::prev(it);
-            if (prev->second >= off) {
-                off = prev->first;
-                end = std::max(end, prev->second);
-                written_.erase(prev);
-            }
+        if (len > UINT64_MAX - off) throw std::overflow_error("Spill write exceeds the byte offset range");
+        // Appends and in-place sorts extend an existing range without allocating.
+        auto next = written_.upper_bound(off);
+        auto range = next != written_.begin() && std::prev(next)->second >= off
+            ? std::prev(next) : written_.emplace_hint(next, off, off + len);
+        range->second = std::max(range->second, off + len);
+        while (next != written_.end() && next->first <= range->second) {
+            range->second = std::max(range->second, next->second);
+            next = written_.erase(next);
         }
-        it = written_.lower_bound(off);
-        while (it != written_.end() && it->first <= end) {
-            end = std::max(end, it->second);
-            it  = written_.erase(it);
-        }
-        written_.emplace(off, end);
     }
 
     // True when [off, off+len) lies entirely inside one written interval.
     [[nodiscard]] bool covered(std::uint64_t off, std::uint64_t len) const
     {
-        if (len == 0) return true;
-        std::uint64_t const end = off + len;
-        auto it = written_.upper_bound(off);
-        if (it != written_.begin()) --it;
-        return it != written_.end() && it->first <= off && it->second >= end;
+        return len <= covered_to(off) - off;
     }
 
     // How far contiguous coverage reaches from `off` — for error messages.
     [[nodiscard]] std::uint64_t covered_to(std::uint64_t off) const
     {
         auto it = written_.upper_bound(off);
-        if (it != written_.begin()) --it;
-        if (it != written_.end() && it->first <= off) return it->second;
-        return off;
+        return it == written_.begin() ? off : std::max(off, std::prev(it)->second);
     }
 
     [[nodiscard]] std::size_t interval_count() const { return written_.size(); }

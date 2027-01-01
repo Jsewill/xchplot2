@@ -1,6 +1,8 @@
 // Shared fixtures for standalone network-compute tests.
 #pragma once
 #include "host/ComputePool.hpp"
+#include <chrono>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -22,6 +24,30 @@ inline std::string utf8_path(fs::path const& path)
 { auto const value = path.u8string(); return {reinterpret_cast<char const*>(value.data()), value.size()}; }
 inline void require(bool value, char const* message)
 { if (!value) throw std::runtime_error(message); }
+
+// A local HTTP probe can reach a new listener before the test client.
+// Like a worker, keep accepting until a peer authenticates. Never retry
+// a failure after accepting the channel or renew the original wait.
+inline group_grow::pool::Channel accept_peer(group_grow::pool::Listener& listener, unsigned timeout_ms)
+{
+    using Clock = std::chrono::steady_clock;
+    auto const until = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::exception_ptr rejection;
+    for (;;)
+    {
+        auto const remaining = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
+        if (remaining.count() <= 0) break;
+        try
+        {
+            auto channel = listener.accept(unsigned(remaining.count()));
+            if (channel) return channel;
+        }
+        catch (std::runtime_error const&) { rejection = std::current_exception(); }
+    }
+    if (rejection) std::rethrow_exception(rejection);
+    return {};
+}
+
 struct Directory
 {
     fs::path path;

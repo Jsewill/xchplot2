@@ -2,6 +2,7 @@
 #pragma once
 
 #include "host/CpuPlotMemory.hpp"
+#include "host/HostPages.hpp"
 #include "host/NumaTopology.hpp"
 #include "host/PlotRuntimeOptions.hpp"
 #include <algorithm>
@@ -14,7 +15,6 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <sstream>
 #include <type_traits>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -139,27 +139,6 @@ private:
     unsigned index_ = 0, count_ = 0, first_pass_ = 0, completed_ = 0, hold_ = 0;
 };
 
-// Free bytes alone do not tell us whether a large-page fault has to compact
-// memory. Count only already contiguous blocks big enough for a PMD mapping.
-inline bool large_pages_available(std::istream& buddy, uint64_t page, uint64_t pmd, uint64_t bytes)
-{
-    if (!bytes || !std::has_single_bit(page) || !std::has_single_bit(pmd) || pmd <= page) return false;
-    std::string line;
-    while (std::getline(buddy, line)) {
-        std::istringstream row(line);
-        std::string node, id, zone, name;
-        if (!(row >> node >> id >> zone >> name) || node != "Node" || zone != "zone" ||
-            (name != "Normal" && name != "Movable")) continue;
-        uint64_t count;
-        for (uint64_t block = page; block && row >> count; block *= 2) {
-            if (block < pmd) continue;
-            if (count > (bytes - 1) / block) return true;
-            bytes -= count * block;
-        }
-    }
-    return false;
-}
-
 inline TablePages table_page_advice(unsigned k)
 {
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE) && defined(PR_GET_THP_DISABLE)
@@ -174,10 +153,7 @@ inline TablePages table_page_advice(unsigned k)
         if (plot_format::k28_layout(k) && modes.find("[madvise]") != modes.npos) {
             // One Xs table is the first large allocation. On a fragmented
             // host even a single trial can stall thousands of page faults.
-            std::ifstream buddy("/proc/buddyinfo");
-            std::ifstream size("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
-            uint64_t pmd;
-            if (size >> pmd && large_pages_available(buddy, page, pmd, uint64_t{sizeof(uint64_t)} << k))
+            if (large_pages_available(page, uint64_t{sizeof(uint64_t)} << k))
                 return TablePages::prefer_large;
         }
 #endif

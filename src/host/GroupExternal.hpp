@@ -238,6 +238,7 @@ public:
                                        MemoryPhase phase, uint16_t batch_members = 1);
     static uint64_t read_buffer_bytes(uint8_t k, Config const& config, ExternalConfig const& external);
     static uint64_t metadata_bytes(uint8_t k, ExternalConfig const& external);
+    static uint64_t staging_overhead_bytes(uint8_t k, ExternalConfig const& external);
     static bool scratch_overlap(uint64_t window, ExternalConfig const& external)
     {
         return external.scratch.size() > 1 && external.scratch.size() <= max_runs &&
@@ -604,16 +605,17 @@ inline bool independent_packing_io(StorageDevice const& target, std::span<Storag
     if (target.drives.empty() && target.remote_endpoint.empty()) return false;
     return std::none_of(sources.begin(), sources.end(), [&](auto const& source) { return storage_may_overlap(source, target); });
 }
-// One in-flight output window can share an NVMe queue with the scratch
+// One in-flight output window can share an SSD queue with the scratch
 // reader. This is still one device for bandwidth, leases and farm protection.
-inline bool shared_packing_nvme(StorageDevice const& target, StorageDevice const& source)
+inline bool shared_packing_ssd(StorageDevice const& target, StorageDevice const& source)
 {
-    return target.nvme && source.nvme && !target.zoned && !source.zoned &&
-        target.drives.size() == 1 && target.drives == source.drives;
+    if (target.drives.size() != 1 || target.drives != source.drives || target.zoned || source.zoned) return false;
+    if (target.nvme || source.nvme) return target.nvme && source.nvme;
+    return target.nonrotating && source.nonrotating && !target.thin && !source.thin;
 }
 inline bool packing_io_overlap(StorageDevice const& target, StorageDevice const& source, bool governed)
 {
-    return independent_packing_io(target, {&source, 1}) || (!governed && shared_packing_nvme(target, source));
+    return independent_packing_io(target, {&source, 1}) || (!governed && shared_packing_ssd(target, source));
 }
 struct Descriptor
 {
@@ -1134,6 +1136,13 @@ inline uint64_t ExternalEngine::metadata_bytes(uint8_t k, ExternalConfig const& 
     // Immutable staging summaries are physically reserved in scratch instead.
     return multiply(2, grow_add(checkpoint_buffer_bytes(external),
         multiply(PlotGroupFile::getChunkCountForK(k), sizeof(uint64_t))));
+}
+inline uint64_t ExternalEngine::staging_overhead_bytes(uint8_t k, ExternalConfig const& external)
+{
+    // Each append can replace its scratch summary and create segment headers
+    // up to the descriptor limit shared by all live runs and summaries.
+    return grow_add(multiply(PlotGroupFile::getChunkCountForK(k), sizeof(Summary)),
+        multiply(descriptor_limit(external), segment_header_bytes));
 }
 inline ExternalEngine::MemoryLayout::MemoryLayout(ExternalConfig const& external)
     : checkpoint_bytes(checkpoint_buffer_bytes(external)),
@@ -2224,9 +2233,17 @@ public:
     }
     template<class T> void value(T const& value)
     { write({reinterpret_cast<uint8_t const*>(&value), sizeof(value)}); }
-    void finish()
+    // A completed network stream can surrender its descriptor and buffer
+    // while other streams are still delivering chunks. The run is private
+    // and must pass finish() before it can enter a checkpoint.
+    void close_stream()
     {
         flush(); file_.reset();
+        std::vector<uint8_t>().swap(buffer_);
+    }
+    void finish()
+    {
+        close_stream();
         uint64_t remaining = run_.bytes;
         for (auto& segment : run_.segments)
         { segment.bytes = std::min(remaining, segment.bytes); remaining -= segment.bytes; }
@@ -2489,7 +2506,7 @@ public:
         claim(member, count);
         auto& entry = members_[member];
         auto const total = PlotGroupFile::getChunkCountForK(engine_->identity_.header.k);
-        require(!entry.failed && !entry.finished && chunk == entry.next && chunk < total &&
+        require(!entry.failed && entry.state == State::receiving && chunk == entry.next && chunk < total &&
             !chunks.empty() && chunks.size() <= total - chunk,
             "contribution input chunks must arrive once in order");
         entry.failed = true;
@@ -2557,14 +2574,19 @@ public:
         entry.next += chunks.size(); entry.failed = false;
         return true;
     }
-    void finish_member(uint16_t member, uint16_t count = 1)
+    void finish_member(uint16_t member, uint16_t count = 1, bool defer_sync = false)
     {
         std::lock_guard lock(mutex_);
         require(engine_ && !sealed_ && member < size(), "invalid contribution member completion");
         auto& entry = members_[member];
-        require(entry.owner == member && entry.count == count && !entry.failed && !entry.finished && entry.writer && entry.next == PlotGroupFile::getChunkCountForK(engine_->identity_.header.k),
+        require(entry.owner == member && entry.count == count && !entry.failed && entry.state == State::receiving &&
+            entry.writer && entry.next == PlotGroupFile::getChunkCountForK(engine_->identity_.header.k),
             "contribution member has missing chunks");
-        entry.failed = true; entry.writer->finish(); entry.writer.reset(); entry.finished = true; entry.failed = false;
+        if (defer_sync)
+        {
+            entry.failed = true; entry.writer->close_stream(); entry.state = State::staged; entry.failed = false;
+        }
+        else entry.sync();
     }
     // Only the controller of these members may restart them, after the prior
     // producer has stopped. Restore their original singleton reservations so
@@ -2591,7 +2613,7 @@ public:
         for (uint16_t i = member; i < member + count; ++i)
         {
             auto& slot = members_[i]; slot.writer.reset();
-            engine_->discard_input(slot.run, !slot.finished);
+            engine_->discard_input(slot.run, !slot.synced());
             slot = {}; slot.owner = i; slot.failed = true;
         }
         for (uint16_t i = member; i < member + count; ++i) reserve_group(i, 1);
@@ -2601,12 +2623,19 @@ public:
         std::lock_guard lock(mutex_);
         require(engine_ && !sealed_ &&
             std::all_of(members_.begin(), members_.end(), [&](auto const& member)
-            { auto const& owner = members_.at(member.owner); return owner.count && owner.finished && !owner.failed; }),
+            { auto const& owner = members_.at(member.owner); return owner.count && owner.state != State::receiving && !owner.failed; }),
             "contribution input is incomplete");
+        for (auto& member : members_)
+            if (member.state == State::staged)
+            {
+                engine_->config_.check_running();
+                member.sync();
+            }
         release_parallel_validator(); validator_.reset(); sealed_ = true; grow_failpoint("external-contribution-input-sealed");
     }
 private:
     friend class ExternalEngine;
+    enum class State { receiving, staged, synced };
     struct MemberRecord
     {
         Run run;
@@ -2614,7 +2643,13 @@ private:
         uint64_t next = 0, symbols = 0, summary_chunks = 0, summary_bytes = 0;
         uint64_t smallest_symbols = UINT64_MAX, largest_symbols = 0, largest_packet = 0;
         uint16_t owner = 0, count = 0;
-        bool finished = false, failed = false;
+        State state = State::receiving;
+        bool failed = false;
+        bool synced() const { return state == State::synced; }
+        void sync()
+        {
+            failed = true; writer->finish(); writer.reset(); state = State::synced; failed = false;
+        }
     };
     ContributionInput(ExternalEngine& engine, uint16_t count, uint64_t bound, uint64_t final_capacity)
         : engine_(&engine), frontier_(engine.members_), fragment_bound_(bound), final_capacity_(final_capacity), members_(count),
@@ -2705,8 +2740,8 @@ private:
         for (uint16_t i = member; i < member + count; ++i)
         {
             auto& slot = members_[i]; slot.writer.reset();
-            engine_->discard_input(slot.run, !slot.finished);
-            slot.next = 0; slot.symbols = 0; slot.finished = false;
+            engine_->discard_input(slot.run, !slot.synced());
+            slot.next = 0; slot.symbols = 0; slot.state = State::receiving;
         }
         entry.run.id = engine_->next_id_; entry.run.first = uint16_t(frontier_ + member); entry.run.count = count;
         uint64_t const bytes = contribution_input_scratch_bytes(engine_->identity_.header.k, count, fragment_bound_) -
@@ -2959,7 +2994,7 @@ inline void ExternalEngine::release_contributions() noexcept
     for (auto& member : input->members_) member.writer.reset();
     try
     {
-        for (auto& member : input->members_) discard_input(member.run, !member.finished);
+        for (auto& member : input->members_) discard_input(member.run, !member.synced());
         discard_input(input->summary_);
     }
     catch (...) { confirmed_ = false; input_cleanup_failed_ = true; }
@@ -3264,7 +3299,7 @@ inline AppendResult ExternalEngine::append(ContributionInput& input, uint16_t pr
     for (uint16_t member = 0; member < count; member += input.members_[member].count)
     {
         auto const& entry = input.members_[member];
-        require(entry.owner == member && entry.count && entry.finished, "invalid sealed contribution batch");
+        require(entry.owner == member && entry.count && entry.synced(), "invalid sealed contribution batch");
         // A remote batch is one canonical run. Preserve its source until
         // acceptance; the caller can regenerate an exact fitting member via
         // the existing ordinary fallback instead of reserving a second run.
@@ -3948,14 +3983,16 @@ inline void ExternalEngine::pack(Members members)
     if (output_overlap)
     {
         auto const target = storage_device(file_io::native_path(path_).parent_path());
+        bool shared_ssd = false;
         for (auto const& root : roots_)
         {
             auto const source = storage_device(file_io::native_path(root.path));
             if (!external_detail::packing_io_overlap(target, source, io_limit() != nullptr)) { output_overlap = false; break; }
+            shared_ssd = shared_ssd || external_detail::shared_packing_ssd(target, source);
             // Refill the single scratch device while the codec and output
             // run. Pay for the queue out of the existing read cache.
             if (roots_.size() == 1 && runs_.size() > 1 && disk_workers_.empty() &&
-                !io_limit() && ((source.rotating && target.rotating) || external_detail::shared_packing_nvme(target, source)))
+                !io_limit() && ((source.rotating && target.rotating) || shared_ssd))
             {
                 auto const queues = scratch_queue_bytes(external_);
                 if (queues <= config_.window_bytes / 2 &&
@@ -3964,7 +4001,7 @@ inline void ExternalEngine::pack(Members members)
             }
         }
 #if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
-        if (output_overlap && target.rotating && !io_limit())
+        if (output_overlap && (target.rotating || (shared_ssd && !target.nvme)) && !io_limit())
         {
             if (page > 0) writeback_window = size_t(config_.window_bytes) / size_t(page) * size_t(page);
         }
@@ -4052,7 +4089,7 @@ inline void ExternalEngine::pack(Members members)
                 {
                     ThreadCpuTimer cpu(output_cpu);
                     auto target_guard = target_lock(); external_detail::write(fd_, offset, writing_window, &output_stats, io_context("final_output", &output_service));
-                    // Keep the output spindle writing while the next chunks
+                    // Keep the destination writing while the next chunks
                     // are packed. The checkpoint still syncs data and index.
                     if (writeback_window && !io_limit() && (offset + writing_window.size()) % writeback_window == 0)
                         file_io::start_writeback(fd_, offset, writing_window.size());

@@ -1282,8 +1282,41 @@ void fitted_broker_budget()
             cpu_task_overhead(26, 2, 1, options.max_task_bytes) + cpu::minimum_worker_bytes(26, 2),
         "CPU replay admission depends on the wrong member shape");
 }
+void cpu_target_batches()
+{
+    namespace tables = pos2gpu::cpu::detail;
+    PlotGroupParams const group(PlotGroupId(std::string(64, 'b')), 28, 2, 0);
+    auto const params = group.get_plot_params_for_index(0);
+    ProofCore proof(params);
+    auto const mask = (1u << params.get_num_match_target_bits(1)) - 1;
+    std::array<tables::Xs, 145> rows{};
+    for (uint32_t i = 0; i < rows.size(); ++i) rows[i] = {i, 997 * i};
+    tables::with_hash_width([&]<unsigned Width> {
+        tables::HashBatch<Width> hashes(params.get_plot_id());
+        std::vector<uint64_t> present;
+        for (bool filtered : {false, true})
+        {
+            if (filtered) present.assign(mask / 64 + 1, 0x5555555555555555ULL);
+            // Cross the four-batch boundary, then mix whole and partial batches.
+            for (auto count : {Width - 1, Width, 4 * Width - 1, 4 * Width, 4 * Width + 1, 145u})
+            {
+                std::vector<std::pair<uint32_t, uint32_t>> expected, got;
+                auto const input = std::span<const tables::Xs>(rows).first(count);
+                for (auto row : input)
+                {
+                    auto const target = proof.matching_target(1, row.x, 1);
+                    if (!filtered || !(target & 1)) expected.emplace_back(row.info, target);
+                }
+                hashes.template targets<1>(input, proof, 1, AES_MATCHING_TARGET_ROUNDS, mask, present,
+                    [&](auto row, uint32_t target) { got.emplace_back(row.info, target); });
+                require(got == expected, "batched CPU target lookup changed row order or membership");
+            }
+        }
+    });
+}
 void cpu_replay()
 {
+    cpu_target_batches();
     worker_gpu::Profiles<bool> visited{};
     for (auto k : pos2gpu::plot_format::sizes)
         for (unsigned strength = pos2gpu::plot_format::min_strength; pos2gpu::supported_plot_strength(k, strength); ++strength)

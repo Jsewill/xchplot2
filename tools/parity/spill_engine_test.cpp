@@ -13,13 +13,6 @@
 // it needed from SYCL are now injected (SpillHostOps), so the protocol is
 // reachable here with no GPU, no AdaptiveCpp and no driver.
 //
-// The single most valuable case is `is_done` under out-of-order completion.
-// Before the worker pool landed, completion was FIFO and the engine tracked a
-// scalar `done_ticket`, testing `done_ticket >= target`. With a pool that
-// predicate means "some LATER job finished", which is exactly the silent
-// corruption above. The watermark cases below fail loudly against that old
-// logic and pass against the current one.
-
 #include "host/SpillEngine.hpp"
 #include <utility>
 #include "host/TempFile.hpp"
@@ -57,6 +50,7 @@ void check(bool ok, char const* what)
 struct MemOps final : pos2gpu::SpillHostOps
 {
     int live = 0, fail_after = -1;
+    bool fail_copy = false;
     unsigned device_copies = 0;
     std::vector<void*> staging;
 
@@ -84,6 +78,7 @@ struct MemOps final : pos2gpu::SpillHostOps
             bytes > pos2gpu::SpillEngine::kStageBytes)
             throw std::runtime_error("device copy bypassed the staging window");
         std::memcpy(dst, src, bytes);
+        if (fail_copy) throw std::runtime_error("simulated device copy failure");
     }
 };
 
@@ -121,32 +116,32 @@ int main()
     using pos2gpu::SpillEngine;
 
     // ---------------------------------------------------------------
-    // 1. Completion watermark under OUT-OF-ORDER arrival.
-    //
-    // These call mark_done/is_done directly because the interleaving they
-    // describe is precisely what a running pool will not reproduce on demand.
-    // Every case here is a regression guard against `done_ticket >= target`.
+    // 1. Window 1 has already finished jobs 2 and 3 while window 0
+    //    is still completing the last part of job 1.
     // ---------------------------------------------------------------
     {
         EngineWithThreads e(2);
         auto& eng = *e;
         std::lock_guard<std::mutex> lk(eng.mtx);   // the bookkeeping wants it held
 
-        eng.mark_done_locked(3);
-        eng.mark_done_locked(2);
+        eng.slot_ticket[0] = 1;
+        eng.parts_left[0] = 1;
+        eng.slot_ticket[1] = eng.next_ticket = 3;
         check(!eng.is_done_locked(1),
               "a later ticket completing does NOT complete an earlier one");
         check(eng.is_done_locked(2), "ticket 2 reads done once it lands");
         check(eng.is_done_locked(3), "ticket 3 reads done once it lands");
-        check(eng.done_upto == 0,
-              "the watermark stays put while a hole is open below it");
+        check(!eng.drained_locked(3), "a drain waits for the oldest unfinished operation");
 
-        eng.mark_done_locked(1);
-        check(eng.done_upto == 3, "filling the hole slides the watermark past all three");
-        check(eng.done_above.empty(), "the out-of-order set drains as the watermark moves");
+        eng.parts_left[0] = 0;
+        check(eng.drained_locked(3), "all three tickets have passed the barrier");
         check(eng.is_done_locked(1) && eng.is_done_locked(2) && eng.is_done_locked(3),
               "all three read done afterwards");
         check(!eng.is_done_locked(4), "an unissued ticket is not done");
+        eng.slot_ticket[0] = ++eng.next_ticket;
+        eng.parts_left[0] = 1;
+        check(eng.drained_locked(3) && !eng.drained_locked(4), "a later submit does not extend a drain");
+        eng.parts_left[0] = 0;
     }
 
     // ---------------------------------------------------------------
@@ -179,6 +174,8 @@ int main()
         // read would make the same mistake twice and still compare equal.
         std::vector<std::uint64_t> raw(n, 0);
         buf.drain();
+        check(e.eng->bytes_read == n * sizeof(std::uint64_t) && e.eng->bytes_written == n * sizeof(std::uint64_t),
+              "spill counters include all parts and the partial tail exactly once");
         buf.file.pread_at(0, raw.data(), n * sizeof(std::uint64_t));
         std::string const rlabel = "bytes on disk are in file order (" +
                                    std::to_string(threads) + " io threads)";
@@ -272,18 +269,40 @@ int main()
         try { buf.read_to_device(dst.data(), n, n); }   // past the written range
         catch (std::exception const&) { threw = true; }
         check(threw, "reading a never-written range throws instead of returning zeros");
+
+        constexpr std::uint64_t wrapped = UINT64_MAX / sizeof(std::uint64_t) + 1;
+        bool invalid = false;
+        try { buf.read_to_device(dst.data(), wrapped, 1); }
+        catch (std::out_of_range const&) { invalid = true; }
+        check(invalid, "a wrapped read offset cannot alias the first entry");
+        invalid = false;
+        try { buf.write_from_host(src.data(), n * 2, 1); }
+        catch (std::out_of_range const&) { invalid = true; }
+        check(invalid, "writes stop at the reserved entry count");
+        invalid = false;
+        try { SpillBuffer huge(*e, sizeof(std::uint64_t), wrapped); }
+        catch (std::overflow_error const&) { invalid = true; }
+        check(invalid, "a wrapped table reservation cannot become an empty file");
+        for (std::uint64_t width : {std::uint64_t{0}, SpillEngine::kStageBytes + 1}) {
+            invalid = false;
+            try { SpillBuffer bad(*e, width, 1); }
+            catch (std::invalid_argument const&) { invalid = true; }
+            check(invalid, "entry width must allow progress in a staging window");
+        }
+        buf.read_to_device(nullptr, wrapped, 0);
+        buf.write_from_host(nullptr, wrapped, 0);
+        check(buf.tile_count_for(UINT64_MAX) == UINT64_MAX / buf.win_entries() + 1,
+              "tile count rounds up without overflowing");
     }
 
     // ---------------------------------------------------------------
     // 5. wait_ticket catches a window refilled before it was consumed.
     //
-    // Pinned to ONE worker so completion order equals enqueue order and the
-    // second job is deterministically the last to touch the window. This is
-    // the check that turns "silently reads another chunk's bytes" into a hard
-    // error, so a test that only sometimes exercises it is worth little.
+    // A previous ticket must become unreadable the moment the second read
+    // is submitted, even if its first I/O is still in flight.
     // ---------------------------------------------------------------
     {
-        EngineWithThreads e(1);
+        EngineWithThreads e(2);
         auto& eng = *e;
         std::uint64_t const n = (kWin * 2) / sizeof(std::uint64_t);
         auto const src = ramp(n, 0x44ull);
@@ -291,12 +310,13 @@ int main()
         buf.write_from_device(src.data(), 0, n);
         buf.drain();
 
-        // Two reads into the SAME window with nothing consumed in between.
+        // Delay the refill to exercise the interval before its completion.
         std::uint64_t const t1 =
             eng.enqueue(SpillEngine::Op::Read, 0, &buf.file, 0, kWin);
+        eng.wait_ticket(0, t1, "test");
+        eng.io_delay_us = 20000;
         std::uint64_t const t2 =
             eng.enqueue(SpillEngine::Op::Read, 0, &buf.file, kWin, kWin);
-        eng.drain();
 
         bool threw = false;
         try { eng.wait_ticket(0, t1, "test"); }
@@ -307,6 +327,38 @@ int main()
         try { eng.wait_ticket(0, t2, "test"); }
         catch (std::exception const&) { ok_for_latest = false; }
         check(ok_for_latest, "wait_ticket accepts the job the window actually holds");
+        check(!std::memcmp(eng.win[0], src.data() + n / 2, kWin), "the latest read owns all window bytes");
+
+        eng.enqueue(SpillEngine::Op::Read, 0, &buf.file, kWin, kWin);
+        auto const last = eng.enqueue(SpillEngine::Op::Read, 0, &buf.file, 0, kWin);
+        eng.wait_ticket(0, last, "test");
+        check(!std::memcmp(eng.win[0], src.data(), kWin), "back-to-back reads serialize on one window");
+        bool rejected = false;
+        try { eng.wait_ticket(1, 0, "test"); }
+        catch (std::logic_error const&) { rejected = true; }
+        check(rejected, "waiting without submitting a read cannot return stale bytes");
+
+        auto stale_after = [&](int slot, auto overwrite) {
+            auto ticket = eng.enqueue(SpillEngine::Op::Read, slot, &buf.file, 0, sizeof(uint64_t));
+            eng.wait_ticket(slot, ticket, "test");
+            eng.copy_to_mapped(nullptr, nullptr, 0);
+            eng.wait_ticket(slot, ticket, "empty mapped copy");
+            overwrite();
+            try { eng.wait_ticket(slot, ticket, "overwritten window"); }
+            catch (std::runtime_error const&) { return true; }
+            return false;
+        };
+        std::uint64_t mapped = 0, device = 1;
+        check(stale_after(0, [&] { eng.copy_to_mapped(&mapped, &device, sizeof(device)); }),
+              "a device-to-mapped copy retires the previous read ticket");
+        check(stale_after(0, [&] { eng.copy_from_mapped(&device, &mapped, sizeof(device)); }),
+              "a mapped-to-device copy retires the previous read ticket");
+        check(stale_after(eng.write_slot, [&] {
+            e.ops.fail_copy = true;
+            try { buf.write_from_device(&device, 0, 1); }
+            catch (std::runtime_error const&) { e.ops.fail_copy = false; }
+            check(!e.ops.fail_copy, "device copy failed before the write was queued");
+        }), "a failed copy cannot leave the previous read ticket valid");
     }
 
     // ---------------------------------------------------------------
@@ -322,10 +374,8 @@ int main()
             buf.write_from_device(src.data(), std::uint64_t(i) * n, n);
         eng.drain();
         std::lock_guard<std::mutex> lk(eng.mtx);
-        check(eng.done_upto == eng.next_ticket,
-              "after drain the watermark covers every ticket issued");
-        check(eng.parts_left.empty(), "after drain no job has parts outstanding");
-        check(eng.done_above.empty(), "after drain nothing is stranded above the watermark");
+        check(eng.drained_locked(eng.next_ticket), "after drain every ticket is complete");
+        check(!eng.queued && !eng.active_io, "after drain no job has parts outstanding");
     }
 
     // ---------------------------------------------------------------
@@ -379,9 +429,11 @@ int main()
         {
             SpillBuffer buf(*e, sizeof(std::uint64_t), n);
             buf.write_from_device(src.data(), 0, n);
-            // No drain: the pwrite is still in flight as ~SpillBuffer runs.
+            // Leave completion to ~SpillBuffer.
         }
-        check(true, "a buffer destroyed with a write in flight drains cleanly");
+        std::lock_guard<std::mutex> lock(e.eng->mtx);
+        check(e.eng->drained_locked(e.eng->next_ticket) && !e.eng->io_error && e.eng->bytes_written == kWin,
+              "destroying a buffer completes its deferred write before the file closes");
     }
 
     // ---------------------------------------------------------------

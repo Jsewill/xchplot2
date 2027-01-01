@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -51,6 +52,13 @@ public:
     }
     std::atomic<bool>& borrowed() noexcept { return borrowed_; }
     bool pending() const { check_thread(); return pending_.valid(); }
+    bool try_finish()
+    {
+        if (!pending()) return true;
+        if (pending_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        finish();
+        return true;
+    }
     void finish()
     {
         check_thread();
@@ -73,6 +81,39 @@ private:
     std::thread::id thread_ = std::this_thread::get_id();
     std::atomic<bool> borrowed_{false};
     std::shared_future<uint64_t> pending_;
+};
+
+// Both backends poll on the generating thread. Only a completed transfer
+// can hand its member to the hash worker before the T3 destination is needed.
+template<class Producer, class Timings>
+struct DeviceOutputContext
+{
+    Producer& producer;
+    Timings& wall;
+    std::function<void()>& before_wait;
+
+    void release() { if (before_wait) std::exchange(before_wait, {})(); }
+
+    static bool try_release(void* opaque)
+    {
+        auto& context = *static_cast<DeviceOutputContext*>(opaque);
+        auto& handoff = context.producer.handoff;
+        if (!handoff.pending()) return true;
+        if (!handoff.try_finish()) return false;
+        context.release();
+        return true;
+    }
+
+    static std::span<uint64_t> acquire(void* opaque, uint64_t count)
+    {
+        auto& context = *static_cast<DeviceOutputContext*>(opaque);
+        auto& impl = context.producer;
+        if (count > impl.capacity)
+            throw std::runtime_error("GPU producer fragment count exceeds the admitted bound");
+        context.release();
+        context.wall.slot_wait_ns += impl.finish_output(context.wall.member);
+        return {impl.device_output, impl.capacity};
+    }
 };
 } // namespace detail
 
@@ -263,8 +304,9 @@ public:
     // Same output ownership and ordering as generate_into_async. The prelude
     // follows completed device validation; payload tiles borrow packed words.
     // A compact receiver may hash the reconstructed fields as tiles arrive.
-    // Release worker CPU leases before waiting on the previous consumer,
-    // including when a failed generation drains outstanding output.
+    // before_wait runs once on the producer thread when it reclaims the
+    // slot or before it waits for the previous consumer, including on error.
+    // Workers release CPU leases here. Local producers can start a ready hash.
     std::shared_future<uint64_t> generate_packed_into_async(std::array<uint8_t, 32> const& plot_id,
         std::function<void(PackedFragmentTile const&, uint64_t total_count)> consume,
         std::function<void()> before_wait = {});

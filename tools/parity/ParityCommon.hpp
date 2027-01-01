@@ -51,6 +51,25 @@ inline std::array<uint8_t, 32> derive_plot_id(uint32_t seed)
     return id;
 }
 
+// An undersized section must count every match but only write its own
+// rows. Check both ownership and the sentinel after the last section.
+struct MatchSectionCheck {
+    static constexpr uint32_t stride = 7;
+    std::array<uint64_t, 4> counts{};
+    std::array<uint32_t, 4 * stride + 1> info{};
+
+    template<class Rows, class Key>
+    bool matches(Rows const& rows, unsigned shift, Key key) const
+    {
+        decltype(counts) expected{};
+        for (auto const& row : rows) ++expected.at(key(row) >> shift);
+        if (counts != expected || info.back() != UINT32_MAX) return false;
+        for (unsigned i = 0; i < counts.size() * stride; ++i)
+            if ((info[i] >> shift) != i / stride) return false;
+        return true;
+    }
+};
+
 // Mismatch counter with pretty-print of the first 5 errors per
 // (seed, label). Keeps test output useful when a regression lands:
 // you see which labelled comparison first diverges and at what

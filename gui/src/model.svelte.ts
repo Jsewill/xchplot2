@@ -194,6 +194,7 @@ class Model {
   private readVersion = 0;
   private lastDevices = '';
   private lastFarm = '';
+  private pendingProgress?: Task;
 
   invitationChanged() {
     if (!api.native && location.hash.startsWith('#pair=')) {
@@ -342,17 +343,21 @@ class Model {
     this.go('overview');
   }
   async fetchProgress(task: Task) {
+    // Other jobs can change the snapshot while this report is unchanged or
+    // still crossing the controller bridge. A newer version may overtake it.
+    const newer = () => this.monitor?.id !== task.id || this.monitor.version < task.version;
+    if (!newer() || (this.pendingProgress?.id === task.id && this.pendingProgress.version === task.version))
+      return;
+    this.pendingProgress = task;
     try {
       const reading = await api.local({ kind: 'progress', id: task.id });
-      if (
-        this.selectedMonitor?.id === task.id &&
-        reading &&
-        (this.monitor?.id !== task.id || this.monitor.version < task.version)
-      ) {
+      if (this.selectedMonitor?.id === task.id && reading && newer()) {
         this.monitor = { id: task.id, version: task.version, ...reading };
       }
     } catch (error) {
-      if (this.selectedMonitor?.id === task.id) this.message(explain(error));
+      if (this.pendingProgress === task && this.selectedMonitor?.id === task.id) this.message(explain(error));
+    } finally {
+      if (this.pendingProgress === task) this.pendingProgress = undefined;
     }
   }
   async refreshStatus(scope: Form) {

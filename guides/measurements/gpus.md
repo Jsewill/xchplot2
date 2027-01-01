@@ -4,6 +4,101 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 30 single plots
+
+| GPU and backend | VRAM limit | 0.19.0 (s/plot) | Development (s/plot) | Throughput gain |
+|---|---:|---:|---:|---:|
+| RTX 3070, native CUDA | 6,000 MiB | 3.514 | 3.240 | 8.5% |
+| RX 6700 XT, SYCL | 8,400 MiB | 3.908 | 3.738 | 4.5% |
+
+Each figure is the median of three ten-plot averages from
+[`bench`](../verify-and-bench.md#benchmark-a-device), interleaving builds
+on the same hosts as the group tests below. Each run used one GPU,
+k28 strength 2, one warmup, an 8,900 MiB host limit and a Linux RAM
+drive. Both builds used the Pool tier with disk spill disabled.
+
+## December 30 RAM-drive groups
+
+### Time to publish ten members
+
+On the RTX 3070, the development build saved **7.56 s per group** over
+0.19.0. On the RX 6700 XT it saved **5.02 s**. The times include
+starting the process, generating ten k28 strength-2 members, assembling
+them and publishing one 9.22 GiB file.
+
+| GPU and backend | VRAM limit | 0.19.0 | Development | Seconds per member | Throughput gain |
+|---|---:|---:|---:|---:|---:|
+| RTX 3070, native CUDA | 6,000 MiB | 44.57 s | 37.01 s | 3.70 | 20.4% |
+| RX 6700 XT, SYCL | 8,450 MiB | 46.08 s | 41.05 s | 4.11 | 12.2% |
+
+Use the [ten-member test](../verify-and-bench.md#time-a-group-of-ten)
+to compare builds on your machine. Each row shows the median of three
+runs per build, interleaved on one host with six cores, 12 threads and
+a Linux RAM drive. The RTX 3070 ran on a Ryzen 7 5800X with automatic
+host RAM sizing. The Radeon ran on a Ryzen 9 5950X with a 23,200 MiB
+host RAM limit. Each Radeon build had a separate two-member warmup
+to populate the GPU compiler cache.
+
+Peak process RAM stayed within 21 MiB of the release on each machine.
+Allow about 13.2 GiB for the process **plus** the RAM drive and system
+headroom. All files matched the reference SHA-256. Full-proof sampling
+passed on the first file from each build on each machine. The checks ran
+outside the timed interval.
+
+### What helped at 6,000 MiB of VRAM?
+
+[MattHintz's experiments in #73](https://github.com/Jsewill/xchplot2/pull/73)
+suggested two ways to spend less time waiting. We tested them separately
+and together on an RTX 3070. Reserving output space while the GPU was
+working saved the most time. It cut the wait between sizing the group
+and starting the payload from **2.51 s to 0.42 s**.
+
+| When to reserve the file | Usual GPU transfer | Reuse an idle GPU column |
+|---|---:|---:|
+| After sizing | 44.28 s | 43.90 s |
+| During generation | 42.17 s | 41.73 s |
+
+These earlier prototypes isolate two changes in the development build.
+Each cell is the median wall time for three fresh processes writing the
+same ten-member k28 strength-2 group to Linux tmpfs. The prototype runs
+used native CUDA, 12 threads on a Ryzen 7 5800X, a 23,200 MiB host RAM
+limit, compact members, one incremental batch, automatic generation
+overlap and I/O overlap enabled. Disk spill was disabled.
+All four peaked at **13.04 GiB of process RAM**. The RAM drive held the
+9.22 GiB file separately. Reserving it earlier ties up that memory sooner.
+
+The plotter checks RAM and free space before reserving a fresh private
+file. On the low-VRAM CUDA path, it can start the next member while
+the previous one transfers to the host. It waits before reusing the
+column being read. Neither change needs a command-line switch.
+
+**Is 6,000 MiB a recommended limit?** Leave `--max-vram` unset unless you
+need to reserve memory for other work. On a shared RTX 4090 we repeated
+the comparison with four members and a 12,700 MiB host RAM limit. With both
+changes enabled, median group time fell from 7.99 to 7.01 s at 6,000 MiB
+and from 7.34 to 6.71 s at 8,000 MiB. At 10,300 MiB there was room for
+a dedicated output buffer. We saw no gain there (6.05 vs 6.20 s).
+These short runs varied with other activity on the machine.
+
+### How much changed after #73?
+
+With the same RTX 3070 and 6,000 MiB cap, we compared the code just
+after [#73](https://github.com/Jsewill/xchplot2/pull/73) with all the
+changes above. Each result is the median time to publish one group in
+three separate runs.
+
+| Ten k28 strength-2 members | After #73 | Development | Throughput gain |
+|---|---:|---:|---:|
+| `plot --group-members 10` with phase timing | 44.11 s | 36.78 s | 19.9% |
+| `batch` with the prototype settings, timing off | 44.20 s | 36.75 s | 20.3% |
+
+With `plot`, the time from starting the append to processing the payload
+fell from 2.96 to 1.11 seconds. That interval includes sizing and the
+remaining recovery hash. Host RAM sizing was automatic for `plot` and
+capped at 23,200 MiB for `batch`. Process memory peaked at 13.04 GiB.
+Each command used its own fixed plot identity. All six files for each
+command matched.
+
 ## December 30 RTX 5090 on an EPYC 7542
 
 On a host with a fast GPU and slower cores, a grouped job spent most
@@ -46,8 +141,10 @@ Each time averages jobs built from the same commit with and without
 the change, run in alternating order with `batch --devices gpu0
 --phase-timing on` on the same synthetic input: four jobs before
 (34.67 to 35.26 s) and three after (28.47 to 28.56 s). All outputs
-were 9,899,041,114 bytes with SHA-256 `842f1abc…a755b4`, the digest
-of the CPU raw-member run in the pull request that preceded this one.
+were 9,899,041,114 bytes with SHA-256 `842f1abc…a755b4`, matching
+the raw-member CPU run in [MattHintz’s group writer change](https://github.com/Jsewill/xchplot2/pull/71).
+[DaOneLuna contributed the hash change and measurements](https://github.com/Jsewill/xchplot2/pull/72).
+[Run the same ten-member input](../verify-and-bench.md#time-a-group-of-ten).
 The phase rows come from one job of each build.
 
 The digest is now the longest stage after generation. It finishes
@@ -58,8 +155,7 @@ transfer, which hashes its input as it arrives, and its time did not
 change (45.66 and 46.12 s before, 45.67 and 45.84 s after).
 
 On a RAM drive, reserving the 10 GiB output took another 4.1 s in
-`fallocate` before the first write. Disk filesystems reserve blocks
-without touching them, so expect this only with RAM output.
+`fallocate` before the first write. Reservation time varies by filesystem.
 
 ## December 26 Tiny with limited RAM and VRAM
 

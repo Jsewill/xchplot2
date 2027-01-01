@@ -8,6 +8,9 @@
 #include "host/GroupScratchBudget.hpp"
 #include "host/GroupFile.hpp"
 #include "host/FileReservation.hpp"
+#ifdef __linux__
+#include "host/HostMemory.hpp"
+#endif
 #include "host/GroupPublication.hpp"
 #include "host/GroupConstructionIdentity.hpp"
 #include "pos2_keygen.h"
@@ -560,6 +563,9 @@ public:
     Result resume(Members members, MemberBatchHash const* hash = nullptr);
     int& publication_handle() { return fd_; }
     void confirm_identity();
+#ifdef __linux__
+    void prepare_ram_output(uint64_t bytes, uint64_t keep_free, uint16_t members);
+#endif
     Stats const& stats() const { return stats_; }
     // Set between operations. Backward rewriting reports the first durably
     // consumed chunk after its codec readers have stopped borrowing that tail.
@@ -701,6 +707,12 @@ private:
     bool created_ = false, finalizing_ = false;
     bool initialization_orphan_ = false, confirmed_ = false;
     uint64_t fresh_header_bytes_ = 0;
+#ifdef __linux__
+    std::future<void> reserving_;
+    uint64_t reserved_prefix_ = 0;
+    uint64_t reserved_prefix();
+    std::atomic<bool> stop_reserving_ = false;
+#endif
     std::vector<uint64_t> old_sizes_;
     std::vector<FragmentBoundaries> member_boundaries_;
     // The encoder alone borrows this source window. Completed codec output
@@ -774,12 +786,24 @@ private:
     void rewrite(Plan const& plan, Members members, Record& record);
     Result finish(Plan const& plan);
     Result create(Plan& plan, Members members, Record& record, uint64_t compact_work = 0);
-    Result apply_prepared(Plan& plan, Members members, uint64_t compact_work = 0);
+    // Sizing can decline a batch or return a moved plan while its last
+    // member is being hashed. Keep the task and its result with append.
+    struct FreshAppend
+    {
+        MemberBatchHash const* prefix;
+        bool local_compact = false;
+        std::array<uint8_t, 32> digest{};
+        std::future<void> ready;
+        explicit FreshAppend(MemberBatchHash const* hash) : prefix(hash) {}
+        ~FreshAppend() { if (ready.valid()) ready.wait(); }
+    };
+    std::optional<Plan> size_fresh(Members members, uint64_t* rejected_minimum, FreshAppend* fresh = nullptr);
+    Result apply_prepared(Plan& plan, Members members, FreshAppend* fresh = nullptr);
     template <typename Receive>
     std::optional<AppendResult> write_fresh_stream(uint16_t members, uint64_t fragment_bound, Receive&& receive);
     struct FreshSpaceLimit { char const* reason = nullptr; uint64_t required = 0, available = 0; };
     bool admit_fresh_space(Plan& plan, uint64_t payload_end, FreshSpaceLimit* limit = nullptr);
-    void initialize_prepared(Plan& plan);
+    void initialize_prepared(Plan& plan, FreshAppend* fresh = nullptr);
     Result finish_fresh(Plan& plan, Record const& record);
     std::unique_ptr<Window> encode_owned(uint64_t first, uint64_t count, uint64_t source_begin,
                                          Members members, uint64_t compact_work = 0);
@@ -998,6 +1022,13 @@ inline Engine::Engine(std::string path, Config config, bool allow_resume,
 }
 inline Engine::~Engine()
 {
+#ifdef __linux__
+    if (reserving_.valid())
+    {
+        stop_reserving_ = true;
+        reserving_.wait();
+    }
+#endif
     if (fd_ >= 0)
     {
 #ifdef __linux__
@@ -1470,6 +1501,52 @@ inline void Engine::confirm_identity()
     confirmed_ = true;
 }
 
+#ifdef __linux__
+// tmpfs faults in the pages during fallocate. Overlap that work with
+// generation, without extending EOF or changing recovery state. The normal
+// admission and checkpoint path remains responsible for the exact extent.
+inline void Engine::prepare_ram_output(uint64_t bytes, uint64_t keep_free, uint16_t members)
+{
+    if (!confirmed_ || !created_ || identity_.pending || identity_.old_members || !config_.private_output ||
+        !config_.io_overlap || config_.remote_encoder || !config_.cpu_scheduler || config_.cpu_scheduler->idle_workers() < 2 ||
+        reserving_.valid() || reserved_prefix_ || bytes > config_.capacity_bytes || bytes < record_alignment_) return;
+    struct statfs fs{};
+    if (::fstatfs(fd_, &fs) || uint32_t(fs.f_type) != TMPFS_MAGIC || !fs.f_bsize ||
+        bytes / fs.f_bsize >= fs.f_bavail) return;
+    bytes -= bytes % record_alignment_;
+    stop_reserving_ = false;
+    reserving_ = config_.cpu_scheduler->submit([this, bytes, keep_free, members]
+    {
+        ConstructionTiming timing;
+        while (reserved_prefix_ < bytes && !stop_reserving_)
+        {
+            if (config_.cancelled && config_.cancelled()) break;
+            auto const step = std::min<uint64_t>(64ull << 20, bytes - reserved_prefix_);
+            auto const room = profile_detail::available_memory();
+            if (room < step || room - step < keep_free) break;
+            if (file_io::allocate_file(fd_, file_io::keep_size,
+                    file_io::Offset(reserved_prefix_), file_io::Offset(step))) break;
+            reserved_prefix_ += step;
+        }
+        timing.finish("reserve_output", identity_.header.group_id, identity_.header.meta_group, path_, 0, members);
+    });
+}
+
+inline uint64_t Engine::reserved_prefix()
+{
+    if (reserving_.valid()) reserving_.get();
+    if (!reserved_prefix_) return 0;
+    check_path();
+    file_io::Stat info{};
+    if (file_io::inspect_fd(fd_, &info) || info.st_nlink != 1 ||
+        uint64_t(info.st_dev) != device_ || uint64_t(info.st_ino) != inode_ ||
+        info.st_size < 0 || uint64_t(info.st_size) > sizeof(Header) + identity_.memo.size() ||
+        info.st_blocks < 0 || uint64_t(info.st_blocks) < reserved_prefix_ / 512)
+        reserved_prefix_ = 0;
+    return reserved_prefix_;
+}
+#endif
+
 inline void Engine::prepare_members(Members members, uint16_t first)
 {
     CodecScheduler::Lease compute(config_.cpu_scheduler.get(), 1, [&] { config_.check_running(); });
@@ -1822,6 +1899,13 @@ inline Plan Engine::plan(Members members, MemberBatchHash const* hash)
 
 inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash const* hash, uint64_t* rejected_minimum)
 {
+    auto result = size_fresh(members, rejected_minimum);
+    if (result) result->members_digest = digest_members(members, hash);
+    return result;
+}
+
+inline std::optional<Plan> Engine::size_fresh(Members members, uint64_t* rejected_minimum, FreshAppend* fresh)
+{
     if (rejected_minimum) *rejected_minimum = 0;
     config_.check_running();
     require(confirmed_, "caller must confirm requested identity and budgets before planning");
@@ -1836,13 +1920,24 @@ inline std::optional<Plan> Engine::plan_fresh(Members members, MemberBatchHash c
     result.new_members = uint16_t(members.size());
     result.header = identity_.header;
     result.header.group_size = result.new_members;
-    result.members_digest = digest_members(members, hash);
     size_t const chunks = old_sizes_.size();
     result.sizes.resize(chunks);
     ConstructionTiming sizing;
+    auto* const scheduler = config_.cpu_scheduler.get();
+    if (fresh && !config_.remote_encoder)
+    {
+        // prepare_members has finished with the digest cache. Only sealed
+        // inputs can share their rows with both readers.
+        fresh->local_compact = true;
+        for (size_t i = 0; fresh->local_compact && i < members.size(); ++i)
+            fresh->local_compact = members[i].compact() && members[i].immutable_id();
+        if (fresh->local_compact && fresh->prefix && fresh->prefix->size() < members.size() &&
+            scheduler && scheduler->can_overlap())
+            fresh->ready = scheduler->submit([this, members, fresh]
+            { fresh->digest = digest_members(members, fresh->prefix); });
+    }
     // The encoder is still idle. Use its admitted task space to measure
     // disjoint chunk ranges and keep admission in original chunk order.
-    auto* const scheduler = config_.cpu_scheduler.get();
     size_t const lanes = scheduler && scheduler->can_overlap()
         ? std::min<size_t>({active_workers_, scheduler->workers(), chunks, max_tasks}) : 1;
     // Bound cancellation latency to at most max_tasks member regions per lane.
@@ -1971,6 +2066,19 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceL
     result.workspace_bytes = result.peak_file_bytes - result.final_bytes;
     if (result.peak_file_bytes > config_.capacity_bytes)
         return decline("file_capacity", result.peak_file_bytes, config_.capacity_bytes);
+    uint64_t allocated = 0;
+#ifdef __linux__
+    allocated = reserved_prefix();
+    // A crash can leave tmpfs pages beyond EOF before the first checkpoint.
+    // Count them for free space only. Reopening loses the contiguous-prefix
+    // guarantee, so preallocate() will reserve the whole range again.
+    if (!created_ && config_.private_output && !identity_.bytes && growth_filesystem(fd_) == TMPFS_MAGIC)
+    {
+        file_io::Stat info{};
+        if (!file_io::inspect_fd(fd_, &info) && info.st_blocks > 0)
+            allocated = std::min<uint64_t>(uint64_t(info.st_blocks), UINT64_MAX / 512) * 512;
+    }
+#endif
     file_io::Space space{};
     require(file_io::space_fd(fd_, &space) == 0 && space.f_frsize, "cannot inspect fresh allocation headroom");
     uint64_t const reserve = cow_filesystem_ ? 2 * record_alignment_ : 0;
@@ -1983,8 +2091,9 @@ inline bool Engine::admit_fresh_space(Plan& result, uint64_t offset, FreshSpaceL
     }
     uint64_t const needed = grow_add(result.peak_file_bytes,
         cow_filesystem_ ? grow_add(config_.checkpoint_bytes, reserve) : 0);
-    uint64_t const blocks = needed / space.f_frsize + (needed % space.f_frsize != 0);
-    if (blocks > space.f_bavail) return decline("filesystem_space", needed, available);
+    uint64_t const additional = needed - std::min(allocated, needed);
+    uint64_t const blocks = additional / space.f_frsize + (additional % space.f_frsize != 0);
+    if (blocks > space.f_bavail) return decline("filesystem_space", additional, available);
     result.accepted = true;
     return true;
 }
@@ -2012,9 +2121,17 @@ inline uint64_t Engine::preallocate(uint64_t end, uint64_t minimum)
 #if defined(__linux__) || defined(_WIN32)
     if (end)
     {
-        int status;
-        do { status = file_io::allocate_file(fd_, file_io::keep_size, 0, file_io::Offset(end)); }
-        while (status && errno == EINTR);
+        uint64_t begin = 0;
+#ifdef __linux__
+        begin = std::min(end, reserved_prefix());
+        reserved_prefix_ = 0;
+#endif
+        int status = 0;
+        if (begin < end)
+        {
+            do { status = file_io::allocate_file(fd_, file_io::keep_size, file_io::Offset(begin), file_io::Offset(end - begin)); }
+            while (status && errno == EINTR);
+        }
         if (status && pos2gpu::unsupported_reservation(errno))
         {
             // Fresh targets have a durable bootstrap. Existing groups can
@@ -2118,13 +2235,20 @@ inline Result Engine::apply(Plan& plan, Members members)
 
 inline AppendResult Engine::append(Members members, MemberBatchHash const* hash, bool reject_window)
 {
+    FreshAppend fresh(hash);
     std::optional<Plan> plan;
     try
     {
         uint64_t minimum = 0;
-        plan = plan_fresh(members, hash, &minimum);
+        plan = size_fresh(members, &minimum, &fresh);
         if (minimum) return {false, false, minimum, minimum, "final output exceeds capacity", {}};
-        if (!plan) plan = this->plan(members, hash);
+        if (!plan)
+        {
+            // Exact planning prepares the members again and consults the
+            // same digest cache. Return its ownership before falling back.
+            if (fresh.ready.valid()) fresh.ready.get();
+            plan = this->plan(members, hash);
+        }
     }
     catch (UnencodableChunkSize const& error)
     {
@@ -2141,32 +2265,30 @@ inline AppendResult Engine::append(Members members, MemberBatchHash const* hash,
     }
     AppendResult result{plan->accepted, plan->fresh_single_pass,
         plan->final_bytes, plan->peak_file_bytes, plan->reason, {}};
-    // plan_fresh already admitted every chunk before any encoder output
+    // size_fresh already admitted every chunk before any encoder output
     // was borrowed. No caller can change the workers or members between
     // phases here. Public apply and resume repeat admission independently.
     if (plan->accepted)
     {
-        // Only a local, immutable, compact batch can materialize each
-        // worker's input row directly from the admitted members.
-        uint64_t work = plan->fresh_single_pass && !config_.remote_encoder ? plan->largest_fresh_work : 0;
-        for (size_t i = 0; work && i < members.size(); ++i)
-            if (!members[i].compact() || !members[i].immutable_id()) work = 0;
-        result.result = apply_prepared(*plan, members, work);
+        if (plan->fresh_single_pass && !fresh.ready.valid())
+            plan->members_digest = digest_members(members, hash);
+        result.result = apply_prepared(*plan, members, plan->fresh_single_pass ? &fresh : nullptr);
     }
     return result;
 }
 
-inline Result Engine::apply_prepared(Plan& plan, Members members, uint64_t compact_work)
+inline Result Engine::apply_prepared(Plan& plan, Members members, FreshAppend* fresh)
 {
     config_.check_running();
     PhaseTimer timing(stats_, WorkPhase::encode, config_.progress);
-    initialize_prepared(plan);
-    if (plan.fresh_single_pass) return create(plan, members, *record_, compact_work);
+    initialize_prepared(plan, fresh);
+    if (plan.fresh_single_pass)
+        return create(plan, members, *record_, fresh && fresh->local_compact ? plan.largest_fresh_work : 0);
     rewrite(plan, members, *record_);
     return finish(plan);
 }
 
-inline void Engine::initialize_prepared(Plan& plan)
+inline void Engine::initialize_prepared(Plan& plan, FreshAppend* fresh)
 {
     auto saved = std::make_unique<Record>();
     std::memcpy(saved->magic.data(), "XCHPLOT2GROWv1\0\0\0", saved->magic.size());
@@ -2189,7 +2311,6 @@ inline void Engine::initialize_prepared(Plan& plan)
         saved->new_frontier = saved->old_frontier;
     }
     std::copy(identity_.memo.begin(), identity_.memo.end(), saved->memo.begin());
-    saved->members_digest = plan.members_digest;
     auto const build = std::string_view(GROW_IDENTITY);
     std::copy_n(build.begin(), std::min(build.size(), saved->build.size()), saved->build.begin());
     if (!identity_.old_members)
@@ -2212,6 +2333,12 @@ inline void Engine::initialize_prepared(Plan& plan)
     try
     {
         require(file_io::resize_file(fd_, file_io::Offset(plan.peak_file_bytes)) == 0, "cannot extend allocated construction file");
+        if (fresh && fresh->ready.valid())
+        {
+            fresh->ready.get();
+            plan.members_digest = fresh->digest;
+        }
+        saved->members_digest = plan.members_digest;
         checkpoint(*saved);
     }
     catch (...)

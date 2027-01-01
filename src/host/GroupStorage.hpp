@@ -1533,14 +1533,6 @@ inline FarmingDestinationDiscovery farming_destination_discovery(std::filesystem
     return farming_destination_discovery(scope, false, false, memory_limit);
 }
 
-inline std::vector<std::filesystem::path> farming_destination_candidates(std::filesystem::path const& under = {})
-{
-    auto result = farming_destination_discovery(under);
-    require(under.empty() || !result.selected.empty(), "no eligible writable data volume is mounted at or below " +
-        file_io::path_text(under) + ". Use --directory-only DIR to target a directory itself or -v for discovery details");
-    return std::move(result.selected);
-}
-
 namespace storage_detail
 {
 inline std::string nvme_subsystem_name(std::span<uint8_t const> field)

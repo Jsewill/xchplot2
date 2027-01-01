@@ -3297,7 +3297,8 @@ struct Producer
             bool hired;
         };
         std::vector<Pending> pending;
-        pending.reserve(size_t(std::min<uint64_t>(args.pool_inflight, input.size())));
+        auto const limit = unsigned(std::min<uint64_t>(args.pool_inflight, input.size()));
+        pending.reserve(limit);
         struct Drain
         {
             std::atomic<bool>& cancelled;
@@ -3334,7 +3335,6 @@ struct Producer
                 }
                 pending.erase(pending.begin() + slot); made_progress = true;
             }
-            auto const limit = unsigned(std::min<uint64_t>(args.pool_inflight, input.size()));
             auto const width = client->independent_contribution_width(k, strength, input.size(), destinations);
             // Start a cold pool with single members. Once a route has delivered,
             // keep its pipeline fed. A newly selected GPU's first lease is split
@@ -3552,8 +3552,11 @@ struct Producer
                                 local(); break;
                             }
                         }
+                        // A slow fsync under the receive lock can time out a
+                        // different worker's socket. Close each stream now
+                        // and sync it at seal once competing receivers retire.
                         with_io(cancel, [&] { for (uint16_t i = 0; i < members; i += per_chunk)
-                            input.finish_member(uint16_t(slot + i), per_chunk); });
+                            input.finish_member(uint16_t(slot + i), per_chunk, limit > 1); });
                         progress_generated(backend.progress, members);
                         return 0;
                     };
@@ -3582,7 +3585,12 @@ struct Producer
             }
             if (!made_progress && !pending.empty()) pending.front().ready.wait_for(std::chrono::milliseconds(10));
         }
-        input.seal();
+        if (limit > 1)
+        {
+            auto io = receive_io(acquire_io, {stopped, std::chrono::steady_clock::now() + std::chrono::milliseconds(args.pool_timeout_ms)});
+            input.seal();
+        }
+        else input.seal();
         other_work.receipt.received(input.size());
         if (trial) client->completed_contribution_trial(trial);
         backend.pool_contribution_members.fetch_add(input.size());
@@ -3854,7 +3862,8 @@ struct Producer
 
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
     std::unique_ptr<GpuCompactOutput> generate_pending(uint16_t index, uint64_t retained,
-        group_grow::MemberBatchHash* hash, bool borrowed_output, bool last, std::future<void>& previous_hash)
+        group_grow::MemberBatchHash* hash, bool borrowed_output, bool last, std::future<void>& previous_hash,
+        std::function<void()> before_wait)
     {
         require_memory(fits(index, retained), "member producer exceeds --max-host-ram");
         auto pending = std::make_unique<GpuCompactOutput>(identity, index, backend.gpu->profile_enabled(),
@@ -3867,7 +3876,8 @@ struct Producer
                 [state](std::span<uint64_t const> fragments) { state->consume(fragments, fragments.size()); }, [] {});
         else if (backend.gpu->packed_overlap_available() && !(last && pending->prefer_host_packing(args)))
             pending->ready = backend.gpu->generate_packed_into_async(plot_id,
-                [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume(tile, total); });
+                [state](group_grow::PackedFragmentTile const& tile, uint64_t total) { state->consume(tile, total); },
+                std::move(before_wait));
         else
             pending->ready = backend.gpu->generate_into_async(plot_id,
                 [state](std::span<uint64_t const> tile, uint64_t total) { state->consume(tile, total); });
@@ -4044,6 +4054,15 @@ struct Producer
                 if (std::exchange(pending_unhashed, false)) hash_member(index);
             }
         };
+        // The producer can reclaim the slot before the next sort. Start
+        // hashing a completed member there, without waiting for a busy slot.
+        // finish_pending below still handles late transfers and raw output.
+        auto hash_if_ready = [&]
+        {
+            if (pending_unhashed && pending &&
+                pending->ready.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                finish_pending();
+        };
 #endif
         while (values.size() < wanted)
         {
@@ -4121,13 +4140,17 @@ struct Producer
             {
                 bool const overlaps = pending &&
                     pending->ready.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
-                // Hashing a packed transfer unpacks the member while its
-                // consumer holds the device slot, so a fast GPU waits for
-                // the digest. Seal the member first and let the digest
-                // follow on a codec worker. A raw transfer hashes its
-                // input as it arrives and gains nothing. Views stay valid
-                // only while the batch keeps its storage.
-                bool const defer_hash = hash && !borrowed.gpu && backend.gpu->packed_overlap_available() &&
+                // Release a packed transfer before unpacking it for the
+                // digest. Borrowed raw transfers can hash as they arrive,
+                // except that a fresh group's last one has no next GPU
+                // pass to hide that work. From eight members, fresh sizing
+                // and allocation hid enough of it on both tested backends.
+                bool const defer_output = borrowed.gpu
+                    ? first == 0 && count + 1 == wanted && wanted >= 8 &&
+                      GpuCompactOutput::parallel_hash(args, identity.params.get_k(), backend.cpu_threads(args))
+                    : backend.gpu->packed_overlap_available();
+                // The digest may borrow views only while the batch retains its storage.
+                bool const defer_hash = hash && defer_output &&
                     backend.generation_overlap && backend.cpu_scheduler && backend.cpu_scheduler->can_overlap() &&
                     values.capacity() >= wanted;
                 if (!defer_hash && pending_unhashed)
@@ -4138,7 +4161,7 @@ struct Producer
                 }
                 std::future<void> none;
                 auto next = generate_pending(index, retained, defer_hash ? nullptr : hash, borrowed.gpu != nullptr,
-                    count + 1 == wanted, defer_hash ? none : digest.ready);
+                    count + 1 == wanted, defer_hash ? none : digest.ready, hash_if_ready);
                 finish_pending();
                 pending = std::move(next);
                 pending_unhashed = defer_hash;
@@ -4173,6 +4196,14 @@ struct Producer
             if (borrow) break;
         }
 #if defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+        // Hand the writer a sealed prefix. Finish any hash already in
+        // progress, but let the remaining suffix overlap file allocation.
+        if (resident_input && first == 0 && pending_unhashed && pending && values.size() + 1 == wanted)
+        {
+            std::lock_guard lock(digest.mutex);
+            digest.queued.clear();
+            pending_unhashed = false;
+        }
         finish_pending();
         digest.finish();
         borrowed.release();
@@ -6604,6 +6635,35 @@ uint64_t canonical_bound(Identity const& identity, uint16_t members)
         sum(sum(bits / 8 + chunks, ans), product(chunks, 18)));
 }
 
+// A RAM-backed destination competes with the generator. Only prepare the
+// part of the first output that fits alongside the entire resident batch.
+// Preserve room for the optional pinned output, even if it is not live yet.
+void prepare_ram_output(Construction& engine, Producer& producer, uint16_t members, uint64_t retained)
+{
+#if defined(__linux__) && defined(GROW_GPU_BACKEND) && GROW_GPU_BACKEND
+    auto const& args = producer.args;
+    auto const& backend = producer.backend;
+    if (!members || producer.fixture || !engine.incremental || !backend.gpu || !args.io_overlap ||
+        args.protected_resources || args.replot || args.resume || args.member_storage != "compact" ||
+        has_compute(args) || !backend.cpu_scheduler || !backend.cpu_scheduler->can_overlap()) return;
+    auto const& identity = producer.identity;
+    auto const output = canonical_bound(identity, members);
+    if (output > engine.config.capacity_bytes) return;
+    auto host = std::max(backend.retained(), backend.generation_peak(identity, args));
+    if (backend.generation_overlap && backend.gpu->tier() == "pool" && !backend.gpu->member_overlap_available())
+        host = std::max(host, backend.gpu->host_borrowed_generation_peak_bytes());
+    auto const batch = product(members, member_storage_bound(args, identity));
+    auto const working = sum(sum(producer.fixed, retained), sum(host, batch));
+    auto const available = available_host_bytes();
+    auto const keep = sum(working, std::max<uint64_t>(512 * mib, pos2gpu::plot_runtime_options().reserve_ram));
+    if (!available || *available <= keep || producer.budget <= working) return;
+    auto const bytes = std::min({output, *available - keep, producer.budget - working});
+    engine.incremental->prepare_ram_output(bytes, keep, members);
+#else
+    (void)engine; (void)producer; (void)members; (void)retained;
+#endif
+}
+
 uint64_t temporary_output_capacity(Arguments const& args, Identity const& identity,
                                    uint16_t maximum, uint64_t capacity)
 {
@@ -6673,7 +6733,7 @@ group_grow::ConstructionModeChoice admitted_construction(Arguments const& args, 
 // the destination. Only the work left to stage spends scratch write credit.
 uint64_t external_staging_writes(Identity const& identity, group_grow::Config const& config,
     group_grow::ExternalConfig const& layout, uint16_t current, uint16_t maximum, uint16_t batch,
-    uint64_t extra, std::span<group_grow::ConstructionRun const> existing = {})
+    uint64_t extra, bool resident_input, std::span<group_grow::ConstructionRun const> existing = {})
 {
     if (current >= maximum) return 0;
     if (!current) existing = {};
@@ -6683,6 +6743,17 @@ uint64_t external_staging_writes(Identity const& identity, group_grow::Config co
     auto const retained = std::min(config.capacity_bytes, product(run, batches));
     uint64_t const expected = sum(product(2, retained), extra);
     auto const inputs = layout.packing_inputs ? layout.packing_inputs : layout.fan_in;
+    if (resident_input && !extra && !current && maximum != UINT16_MAX && batches <= inputs)
+    {
+        // A local batch produces one run. If all fit the final reader set,
+        // balance() never copies them. Space for two sets of live runs is
+        // still reserved separately. Count even the normally resident last
+        // batch, but charge the short first batch only for its own members.
+        auto const first = group_grow::construction_initial_batch(maximum, batch);
+        auto const data = sum(external_run_bound(identity, first), product(batches - 1, run));
+        auto const overhead = group_grow::ExternalEngine::staging_overhead_bytes(uint8_t(identity.params.get_k()), layout);
+        return std::min(expected, sum(data, product(batches, overhead)));
+    }
     if (existing.size() + batches <= inputs) return expected;
     auto const member = static_cast<long double>(run) / batch;
     auto const work = group_grow::construction_external_forecast(uint8_t(identity.params.get_k()), config,
@@ -6736,7 +6807,8 @@ std::optional<group_grow::ExternalConfig> temporary_grant(group_grow::ScratchPoo
             }
         }
         if (!minimum) return {};
-        if (limited && optional_scratch && config.scratch_writes->remaining() < desired)
+        // The reader grant below determines whether staging needs a merge.
+        if (limited && optional_scratch && config.scratch_writes->remaining() < minimum)
         {
             reason = ScratchRefusal::write_limit;
             return {};
@@ -6764,7 +6836,8 @@ std::optional<group_grow::ExternalConfig> temporary_grant(group_grow::ScratchPoo
         if (limited) check_traffic.fits = [&](group_grow::ExternalConfig& layout, uint64_t pending)
         {
             auto const incoming = desired - 2 * retained;
-            auto const expected = external_staging_writes(identity, config, layout, 0, maximum, batch, incoming);
+            auto const expected = external_staging_writes(identity, config, layout, 0, maximum, batch, incoming,
+                !input && !pool_contributions && !pool_packed);
             // Explicit external construction and required streamed input can
             // start with one run's credit once earlier writers have drained.
             auto const left = config.scratch_writes->remaining();
@@ -7215,7 +7288,7 @@ bool prepare_successor(GroupSuccessor& next, Arguments const& args, Backend& bac
     if (auto const& traffic = next.scratch->write_forecast)
     {
         auto const expected = external_staging_writes(next.requested, cfg, *next.scratch, 0,
-            next.maximum, batch, traffic->incoming);
+            next.maximum, batch, traffic->incoming, !receive_task_bytes);
         if (!pool.admit_writes(owner, expected, args.construction == "auto")) return cancel();
     }
     uint64_t const workspace = memory(batch);
@@ -7740,7 +7813,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
                     else if (count < batch)
                     {
                         auto const writes = external_staging_writes(identity, config, *scratch, 0,
-                            maximum, count, scratch->write_forecast->incoming);
+                            maximum, count, scratch->write_forecast->incoming, !has_compute(args));
                         if (!scratch_pool->admit_writes(0, writes, true))
                         {
                             scratch_refusal = ScratchRefusal::write_limit;
@@ -8196,6 +8269,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
                 generation.private_singleton = std::move(terminal_private);
 #endif
+                if (output_device.ram_backed && !metrics.members && incoming.empty() && wanted == maximum)
+                    prepare_ram_output(engine, producer, maximum, prefetched.resident_bytes());
                 metrics.generated_members += producer.fill(incoming, uint16_t(metrics.members), size_t(wanted), prefetched.resident_bytes(),
                     hash.get(), &borrowed, fixture ? "loading fixture member " : "generating " + backend->mode + " member ",
                     {}, !engine.external, std::move(generation));
@@ -8341,7 +8416,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
             }
             if (incoming.size() == 1) break;
             incoming.pop_back();
-            if (hash) hash->truncate(incoming.size());
+            if (hash) hash->truncate(std::min(hash->size(), incoming.size()));
             borrowed.reset(); // A borrowed member is always the final candidate.
         }
         require(appended.has_value(), "empty batch plan");
@@ -25141,7 +25216,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         auto admit_writes = [&](bool optional)
         {
             auto const expected = external_staging_writes(d.requested, cfg, *d.scratch, uint16_t(d.metrics.members),
-                d.maximum, batch, d.scratch->write_forecast->incoming, d.execution_runs);
+                d.maximum, batch, d.scratch->write_forecast->incoming, !input_required && !pooled_generation, d.execution_runs);
             return scratch_pool->admit_writes(d.scratch_owner, expected, optional);
         };
         // Reader buffers and current RAM pressure can shrink the batch
@@ -26969,7 +27044,7 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                     // existing ones. Include it before admitting another lane.
                     auto& traffic = *d.scratch->write_forecast;
                     traffic.revise(external_staging_writes(d.requested, d.engine->config, *d.scratch,
-                        uint16_t(d.metrics.members), d.maximum, 1, traffic.incoming, d.execution_runs));
+                        uint16_t(d.metrics.members), d.maximum, 1, traffic.incoming, false, d.execution_runs));
                 }
                 // Prepared and compressed inputs can write directly through
                 // the external engine after a new member grant is durable.
@@ -28378,6 +28453,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 task.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
             task.members.reserve(wanted);
             require(task.members.capacity() <= d.batch_cap, "destination batch exceeds admitted metadata capacity");
+            if (devices[d.owner].ram_backed && !first && !writing && !task.select_merged && task.members.empty() && wanted == d.maximum)
+                prepare_ram_output(*d.engine, producer, d.maximum, other_held);
             d.metrics.generated_members += producer.fill(task.members, first, wanted, other_held, task.hash.get(), &task.lease,
                 assignment(d).label() + ": generating " + backend->mode + " member ", [&]
                 {
