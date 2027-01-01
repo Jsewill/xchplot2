@@ -3,6 +3,7 @@
 #include "host/GroupWriter.hpp"
 
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <sys/wait.h>
 #include <thread>
@@ -945,6 +946,21 @@ void compact_regions()
 
 void compact_28_codes()
 {
+    // The smallest vector tail has just 16 output bytes after rounding.
+    // Keep the deltas small so the entire first quad takes the fast path.
+    for (size_t count : {5u, 6u, 7u, 8u, 10u, 11u})
+    {
+        std::vector<uint64_t> input(count);
+        std::iota(input.begin(), input.end(), 1);
+        CompactMemberBuilder builder(28, count);
+        builder.append(input);
+        auto const member = builder.finish();
+        std::array<FragmentRegion, 1> const raw{std::span<uint64_t const>(input)}, packed{member.view().region(0)};
+        ChunkCodec codec(28, 1 << 20);
+        auto const bytes = copy(codec.encode(0, {}, 0, raw));
+        require(copy(codec.encode(0, {}, 0, packed)) == bytes, "short compact k28 tail changed group bytes");
+    }
+
     // Bracket the symbol divisor, the paired-word cutoff and the longest
     // encodable delta. Vary the tail and the start of the following chunk.
     constexpr uint64_t range = 1ull << 34;

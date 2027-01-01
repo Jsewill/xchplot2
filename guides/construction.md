@@ -154,13 +154,12 @@ an intermediate scratch read and rewrite.
 Partitions and alternate paths to one drive share its bandwidth. Resuming a
 plot uses the scratch locations and capacities saved in its checkpoint.
 
-If scratch and output share a single NVMe drive, xchplot2 can write one
-completed window while it reads and packs the next. Both operations still
-share the drive's bandwidth. This requires a known, non-zoned NVMe device
-and no active I/O limit. When the read cache can hold the queue and at
-least 2 MiB per run, the plotter also reads ahead on that drive. A shared
-HDD keeps reads and writes in order to avoid extra seeks. Use
-`--io-overlap off` to disable overlap.
+If scratch and output share one SSD, xchplot2 can write a completed window
+while it reads and packs the next. Both operations share the drive's
+bandwidth. This requires a known, non-zoned drive and no active I/O limit.
+When the read cache can hold the queue and at least 2 MiB per run, the
+plotter also reads ahead on that drive. A shared HDD keeps reads and writes
+in order to avoid extra seeks. Use `--io-overlap off` to disable overlap.
 
 The packer writes adjacent chunks together and adds their lengths to the
 group index in batches. On Linux, an independent output HDD can start
@@ -168,6 +167,12 @@ writing complete pages while the plotter prepares the next chunks. Each
 packing checkpoint synchronizes the output and index before releasing
 consumed scratch. With `--cache-release on`, xchplot2 also asks Linux to
 drop completed output pages from the cache after the checkpoint is durable.
+
+When scratch and output share one SSD, xchplot2 can leave the start of the
+first scratch batch in the Linux cache for packing. Linux can reclaim those
+pages at any time. To request immediate release after each scratch write
+is durable, pass `--cache-release on` explicitly. Use `--cache-release off`
+to skip early cache release during construction.
 
 ### Budget worker results in flight
 

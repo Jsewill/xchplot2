@@ -500,13 +500,13 @@ struct ConstructionContext
     size_t memo_bytes = 0;
     uint64_t max_ram = 0, window = 0, checkpoint = 0, codec = 0;
     unsigned workers = 0;
-    bool compact = false, io_overlap = false, release_cache = false;
+    bool compact = false, io_overlap = false, release_cache = false, reuse_scratch_cache = false;
     std::vector<std::string> scratch_drives;
     bool operator==(ConstructionContext const&) const = default;
     auto execution_key() const
     {
         return std::tie(drives, scratch_drives, k, strength, collection, memo_bytes, max_ram, window,
-            checkpoint, codec, compact, io_overlap, release_cache);
+            checkpoint, codec, compact, io_overlap, release_cache, reuse_scratch_cache);
     }
 };
 struct SharedConstructionHistory

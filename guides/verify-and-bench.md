@@ -52,6 +52,28 @@ proof checks and cleanup run afterward. If a command fails, inspect the
 printed directory before removing it. Add `--phase-timing on` to the
 `batch` command to see where the time went.
 
+### Compare two builds
+
+From a source checkout with Python 3.11 or later, substitute the two executable
+paths below. Use a trusted build as the baseline.
+
+```bash
+python3 scripts/test/compare-groups.py ./baseline/xchplot2 ./candidate/xchplot2 /dev/shm --devices gpu0
+```
+
+The script runs each build three times, alternating which starts first. It
+reports the median seconds per published member, including startup. After
+timing, the baseline CPU verifier samples every member of each distinct input.
+Every run must match the baseline bytes. The script removes its files between
+runs.
+
+Use `--groups 8` to queue eight different ten-member files in one process.
+Use `--members 80` for a single 80-member file. Either needs about 74 GiB for
+finished files alone. Allow room for scratch and working memory, especially
+on a RAM drive. Use `--max-vram 6000M` to give both builds the same VRAM
+limit. For a fixed ten-member RAM batch, add
+`--construction incremental --batch-members 10`.
+
 ## Verify a plot
 
 For a file you already have, use `xchplot2 verify FILE --full`. [Check a finished plot](check-a-plot.md) · [Verification options and exit codes](../REFERENCE.md#verification)

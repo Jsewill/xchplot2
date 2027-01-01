@@ -25,9 +25,13 @@ inline constexpr std::string_view construction_help =
     "  --temp-capacity-bytes N   temporary capacity per filesystem\n"
     "  --construction auto|incremental|staged|merged|external\n"
     "  --member-storage compact|raw  temporary member storage format\n"
-    "  --window-bytes N          I/O window size in bytes\n"
+    "  --window-bytes N          I/O window size in bytes\n";
+inline constexpr std::string_view construction_io_help =
     "  --checkpoint-bytes SIZE|auto  bytes between recovery checkpoints (default auto)\n"
-    "  --io-overlap on|off --generation-overlap auto|on|off --cache-release on|off\n";
+    "  --io-overlap on|off       overlap encoding and file I/O, default on\n"
+    "  --generation-overlap auto|on|off  overlap GPU/CPU work within admitted budgets, default auto\n"
+    "  --cache-release on|off    request early release of clean file pages (on) or skip it (off)\n"
+    "                           Linux may cache SSD scratch for packing by default\n";
 inline constexpr std::string_view shared_compute_help =
     "  --compute auto|off        use shared compute (auto) or run locally (off)\n"
     "  --compute-local on|off    use this machine for local generation, default on\n"

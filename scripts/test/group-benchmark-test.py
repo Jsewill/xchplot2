@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Host-only checks for growth benchmark loading, exit timing and sampler cleanup."""
+"""Host-only checks for group comparison, exit timing and sampler cleanup."""
 
+from contextlib import redirect_stdout
+import io
+import json
 import os
 from pathlib import Path
 import runpy
@@ -20,6 +23,51 @@ subprocess.run([sys.executable, "-B", script, "--help"], stdout=subprocess.DEVNU
 
 with tempfile.TemporaryDirectory(prefix="xchplot2-benchmark-") as directory:
     root = Path(directory)
+    comparison = script.with_name("compare-groups.py")
+    compare = runpy.run_path(str(comparison))
+    first, second = root / "before", root / "after"
+    for path in first, second:
+        path.touch(mode=0o700)
+    order, verified = [], []
+    fault = None
+
+    def simulate(command, cwd, **kwargs):
+        if command[1] == "batch":
+            order.append(command[0])
+            assert command[command.index("--batch-members") + 1] == "2"
+            assert command[command.index("--construction") + 1] == "incremental"
+            rows = (cwd / command[2]).read_text().splitlines()
+            assert len(rows) == 2
+            for row in rows:
+                fields = row.split()
+                (cwd / fields[-2]).write_text(fields[5])
+            if fault == "bytes" and command[0] == second:
+                (cwd / fields[-2]).write_text("wrong result")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        assert command[0] == first and command[1] == "verify" and "--full" in command
+        assert command[command.index("--devices") + 1] == "cpu"
+        verified.append((cwd / command[2]).read_text())
+        return subprocess.CompletedProcess(command, 0, json.dumps(dict(status="verified", trials=12,
+            members_sampled=2, member_count=2, quality_chains=20, full_proofs_validated=20,
+            min_full_proofs_per_member=0 if fault == "proofs" else 1)), "")
+
+    argv = [str(comparison), str(first), str(second), str(root), "--members", "2", "--groups", "2",
+            "--repeats", "2", "--construction", "incremental", "--batch-members", "2"]
+    with patch.object(sys, "argv", argv), patch.object(subprocess, "run", side_effect=simulate), \
+         patch.object(os, "access", return_value=True), redirect_stdout(io.StringIO()):
+        compare["main"]()
+        assert order == [first, second, second, first]
+        assert len(verified) == len(set(verified)) == 2
+        for fault, expected in [("bytes", "group-1.gplot differs from the baseline"),
+                                ("proofs", "incomplete proof verification")]:
+            try:
+                compare["main"]()
+            except SystemExit as error:
+                assert expected in str(error), error
+            else:
+                raise AssertionError(f"comparison accepted invalid {fault}")
+    assert set(root.iterdir()) == {first, second}
+
     if sys.platform == "linux":
         # Exercise argument validation, which --help exits before reaching.
         command = [sys.executable, "-B", script, "grow", "group", "plotter", "inputs", root / "output"]

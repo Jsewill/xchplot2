@@ -525,7 +525,8 @@ void print_usage(char const* program, std::ostream& out = std::cerr, std::string
         << "  --batch-members N         maximum members generated per construction batch\n"
         << "  --capacity-bytes N        output capacity for a group file\n"
         << "  --leave-free SIZE         space to keep free (--headroom-bytes is an alias)\n"
-        << pos2gpu::scratch_limit_help << pos2gpu::construction_help << pos2gpu::shared_compute_help;
+        << pos2gpu::scratch_limit_help << pos2gpu::construction_help << pos2gpu::construction_io_help
+        << pos2gpu::shared_compute_help;
     if (!all) out << "  --config FILE             load command settings\n";
     if (all) out
         << "  " << prog << " verify <plotfile> [--trials N] [--full] [-d|--devices SPEC]\n"

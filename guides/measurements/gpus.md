@@ -4,6 +4,77 @@ These experiments measure current-format generation and publication. Each sectio
 
 [Benchmark overview and method](../../BENCHMARKS.md) · [Run a benchmark](../verify-and-bench.md#benchmark-a-device)
 
+## December 31 two queued groups on an RTX 3070
+
+One process published two ten-member files in **69.35 s**, down from
+72.59 s with [the earlier group writer](https://github.com/Jsewill/xchplot2/pull/74).
+That gives **4.7% more throughput**. The plotter can reserve the second
+file while it generates the remaining members. It can also publish a
+finished file without waiting for another member from the GPU.
+
+| Native CUDA, 20 members | Three runs (s) | Median (s/member) |
+|---|---|---:|
+| Earlier writer | 72.508, 72.586, 72.633 | 3.63 |
+| Development | 69.225, 69.352, 69.415 | 3.47 |
+
+This [two-build comparison](../verify-and-bench.md#compare-two-builds)
+used a Linux RAM drive, 12 threads on a Ryzen 7 5800X, k28 strength 2,
+6,000 MiB of plotting VRAM and a 23,200 MiB host limit. Each run started
+a new process with no warmup. The two outputs used different inputs.
+Both matched their respective baselines on every run. Verification and
+cleanup ran after timing.
+
+To repeat the comparison, add `--groups 2 --workers 12 --max-vram 6000M
+--max-host-ram 23200M --construction incremental --batch-members 10`.
+The RAM drive needs 18.44 GiB for the files alone.
+
+## December 31 RTX 3070 with scratch and output on one SSD
+
+When the first batch fit in the Linux file cache, the plotter could pack
+it without waiting for a second read from the SSD. For a much larger
+group the time barely changed.
+
+| Members | Early release | Cache reuse | With reuse (s/member) |
+|---|---:|---:|---:|
+| 10 | 84.54 s | 63.18 s | 6.32 |
+| 80 | 682.05 s | 677.57 s | 8.47 |
+
+These tests used native CUDA, k28 strength 2, 12 threads on a Ryzen 7
+5800X, a 6,000 MiB VRAM limit and a shared SATA SSD. Times include
+startup through publication with no warmup. The table shows the median
+for each setting. Each pair of files matched byte for byte.
+
+- **Ten members.** Two runs per build in reverse order on the second
+  pass, with two batches of five, external construction and an 18,400 MiB
+  host limit. Scratch reads took 15.37–16.09 s before and 0.60 s after.
+  Peak process memory was 5.93 GiB in both cases, excluding file cache.
+- **Eighty members.** One run per build with automatic construction and
+  a 36,864 MiB host limit. Both read 45.2 GiB of scratch data. The 0.7%
+  difference is too small to draw a conclusion from a single pair.
+  Full-proof checks sampled all 80 members after timing.
+
+The [cache policy](../construction.md#overlap-scratch-reads-and-output-writes)
+lets Linux reclaim these pages when another application needs memory.
+
+## December 31 RTX 5090 on a Threadripper PRO 9985WX
+
+[MattHintz tested two CUDA lookup table layouts](https://github.com/Jsewill/xchplot2/pull/75)
+on an earlier experimental build. With four groups running together,
+the replicated table increased throughput by **18.0%**. With one group,
+most of the time saved in generation went into waiting for output.
+
+| Groups of ten | Original | Replicated | Replicated (s/member) |
+|---|---:|---:|---:|
+| One | 11.55 s | 11.39 s | 1.14 |
+| Four concurrent | 39.95 s | 33.86 s | 0.85 |
+
+These are elapsed times for a fixed k28 strength-2 input, from the
+first launch through publication on a Linux RAM drive and process exit.
+The four-group figures are means of three runs per layout. The single
+group ran once per layout. No warmup was reported.
+Both builds used the same experimental queue.
+The current queue differs, so the gain on the current build is unknown.
+
 ## December 30 single plots
 
 | GPU and backend | VRAM limit | 0.19.0 (s/plot) | Development (s/plot) | Throughput gain |

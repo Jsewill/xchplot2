@@ -109,6 +109,7 @@ struct Config
     bool automatic_checkpoints = false;
     bool io_overlap = true;
     bool release_cache = false;
+    bool reuse_scratch_cache = false;
     bool private_output = false;
     // Persist an identity before a farm admits another speculative writer.
     bool identify_new_output = false;

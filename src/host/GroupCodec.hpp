@@ -936,16 +936,16 @@ private:
     {
         FragmentRegion::Reader28 reader(region, 0, offset);
         auto prior = _mm256_set1_epi64x(previous);
-        // Carry fewer than eight bits between writes. Eight rows remaining
-        // reserve at least 168 low bits, enough for a full 16-byte store.
+        // Carry fewer than eight bits between writes. Six remaining rows
+        // reserve at least 126 low bits, rounded up to a full 16-byte store.
         std::memcpy(low, &pending, used / 8);
         low += used / 8;
         pending >>= used & ~7u;
         used &= 7;
         size_t i = 0;
-        for (; i + 8 <= region.size(); i += 4)
+        for (; i + FragmentRegion::Reader28::minimum <= region.size(); i += 4)
         {
-            auto const values = reader.next();
+            auto const values = reader.next(region.size() - i);
             auto const left = _mm256_blend_epi32(_mm256_permute4x64_epi64(values, _MM_SHUFFLE(2, 1, 0, 0)), prior, 3);
             auto const delta = _mm256_sub_epi64(values, left);
             auto const upper = _mm256_srli_epi64(delta, 20);
@@ -1006,7 +1006,7 @@ private:
             uint64_t const offset = uint64_t(m) << field_bits;
             size_t cursor = 0;
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
-            if (region.size() >= 8 && __builtin_cpu_supports("avx2"))
+            if (region.size() >= FragmentRegion::Reader28::minimum && __builtin_cpu_supports("avx2"))
                 cursor = encode_quads_28(region, offset, previous, high, low, pending, used);
 #endif
             bool first = cursor == 0;

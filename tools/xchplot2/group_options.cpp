@@ -280,10 +280,7 @@ void reference_help(char const* program)
         "  --construction auto|incremental|staged|merged|external  assembly method, default auto\n"
         "  --compute-output auto|packed|encoded  preferred pooled generation output\n"
         "  --compute-writers auto|N  active pooled HDD destinations, subject to admission\n"
-        "  --checkpoint-bytes SIZE|auto  bytes between recovery checkpoints (default auto)\n"
-        "  --io-overlap on|off        overlap encoding and file I/O, default on\n"
-        "  --generation-overlap auto|on|off  overlap GPU/CPU work within admitted budgets, default auto\n"
-        "  --cache-release on|off     release clean construction file cache, default on\n"
+        << pos2gpu::construction_io_help <<
         "  --fixture-inputs PATH     internal raw-fixture manifest; disables CPU generation\n"
         "  --pool-broker HOST:PORT   shared authenticated network compute broker\n"
         "  --pool-owner-id ID        stable unique storage-owner identity and key namespace\n"

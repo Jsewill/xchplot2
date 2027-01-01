@@ -24,7 +24,7 @@
     "broker-port": {"label":"Broker port","type":"text","section":"Connections and membership","info":"Set the broker TCP port. The usual listener is 18444."},
     "budget": {"label":"Budget","type":"text","section":"Paid work and settlement","hint":"BUDGET","info":"Cap the combined plotting price across all sellers. Allow extra for fees and refundable closing allowances."},
     "ca": {"label":"CA","type":"file","section":"Connections and membership","hint":"FILE","info":"Use the trusted certificate authority for this connection."},
-    "cache-release": {"label":"Cache release","type":"select","section":"Construction and storage","choices":["on","off"],"info":"Request that the system release cached file data when it is no longer needed."},
+    "cache-release": {"label":"Cache release","type":"select","section":"Construction and storage","choices":["on","off"],"info":"By default, Linux can keep SSD scratch data cached until packing reads it. Choose on to request earlier release or off to let Linux manage the cache."},
     "calibrate": {"label":"Calibrate","type":"toggle","section":"Harvester and calibration","info":"Measure quality lookups on specific plots. Save the results as a profile or inspect the JSON."},
     "calibration-memory-bytes": {"label":"Calibration memory bytes","type":"text","section":"Harvester and calibration","hint":"SIZE","info":"Limit each calibration worker’s RAM. The default is 512 MiB."},
     "calibration-samples": {"label":"Calibration samples","type":"text","section":"Harvester and calibration","info":"Choose up to 1,024 quality lookups per plot. The default is 16."},

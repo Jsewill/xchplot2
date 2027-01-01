@@ -149,7 +149,7 @@ public:
     void copy_to(size_t first, std::span<uint64_t> output) const
     {
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
-        if ((packed_base_ & 63) == 34 && output.size() >= 8 && __builtin_cpu_supports("avx2"))
+        if ((packed_base_ & 63) == 34 && output.size() >= Reader28::minimum && __builtin_cpu_supports("avx2"))
         {
             group_tools::require(first <= count_ && output.size() <= count_ - first, "fragment read outside region");
             return copy_compact_28(first, output);
@@ -205,9 +205,10 @@ private:
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__CUDACC__)
     friend class ChunkCodec;
     // Four 34-bit fields span exactly 17 bytes, preserving the bit offset
-    // within the first byte. Eight remaining fields guarantee a safe load.
+    // within the first byte. The shuffle reads only the first five dwords.
     struct Reader28
     {
+        static constexpr size_t minimum = 6;
         uint8_t const* bytes;
         __m256i prefix, shifts;
 
@@ -220,9 +221,13 @@ private:
             shifts = _mm256_add_epi64(_mm256_set1_epi64x(bit & 7), _mm256_setr_epi64x(0, 2, 4, 6));
         }
         __attribute__((target("avx2")))
-        __m256i next()
+        __m256i next(size_t remaining)
         {
-            auto const block = _mm256_loadu_si256(reinterpret_cast<__m256i const*>(bytes));
+            // Six fields cover 24 bytes. Mask the final word until all
+            // 32 bytes of an unaligned load are inside the input slice.
+            auto const block = remaining < 8
+                ? _mm256_maskload_epi64(reinterpret_cast<long long const*>(bytes), _mm256_setr_epi64x(-1, -1, -1, 0))
+                : _mm256_loadu_si256(reinterpret_cast<__m256i const*>(bytes));
             bytes += 17;
             auto const words = _mm256_permutevar8x32_epi32(block, _mm256_setr_epi32(0, 1, 1, 2, 2, 3, 3, 4));
             auto const mask = _mm256_set1_epi64x((1ull << 34) - 1);
@@ -235,8 +240,8 @@ private:
     {
         Reader28 reader(*this, first);
         size_t i = 0;
-        for (; i + 8 <= output.size(); i += 4)
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output.data() + i), reader.next());
+        for (; i + Reader28::minimum <= output.size(); i += 4)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output.data() + i), reader.next(output.size() - i));
         auto* next = output.data() + i;
         visit<34>(first + i, output.size() - i, [&](uint64_t value) { *next++ = value; });
     }

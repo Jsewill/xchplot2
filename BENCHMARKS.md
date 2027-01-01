@@ -2,13 +2,17 @@
 
 <a name="benchmarks"></a>
 
-These timings show seconds per completed k28 plot at strength 2 on Linux
-with output written to RAM.
+These timings show seconds per completed k28 plot at strength 2 on Linux.
+Output goes to a RAM drive unless a test specifies another destination.
 
 Lower is faster. For a farm `fill`, compare **seconds per newly published
 member**. That includes group assembly, transfers and the wait for the
 destination drive. See [timings through group publication](guides/measurements/gpus.md#time-to-publish-a-plot-group)
 and [multi-group fills](guides/measurements/gpus.md#december-15-grouped-plotting).
+
+**Sharing an SSD between scratch and output?** On one RTX 3070 system,
+cache reuse helped a group of ten much more than a group of 80.
+[Compare the two group sizes on a SATA SSD](guides/measurements/gpus.md#december-31-rtx-3070-with-scratch-and-output-on-one-ssd).
 
 **Publishing a group of ten?** Compared with 0.19.0, the development
 build cut time per member from **4.46 to 3.70 s** on an RTX 3070 and
@@ -28,6 +32,14 @@ and about 1 GiB of host RAM, a change to Tiny reduced time per plot by
 [two single-plot comparisons on an RTX 4090](guides/measurements/gpus.md#december-26-tiny-with-limited-ram-and-vram).
 
 ## Single-GPU plotting
+
+### December 31, 2026
+
+With [two ten-member groups queued on an RTX 3070](guides/measurements/gpus.md#december-31-two-queued-groups-on-an-rtx-3070),
+median time per published member fell from **3.63 to 3.47 s**.
+
+On an RTX 5090, a CUDA change helped four simultaneous groups more than
+one group alone. [See MattHintz’s measurements on an earlier experimental build](guides/measurements/gpus.md#december-31-rtx-5090-on-a-threadripper-pro-9985wx).
 
 ### December 30, 2026
 

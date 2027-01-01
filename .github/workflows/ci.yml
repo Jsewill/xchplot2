@@ -104,7 +104,7 @@ jobs:
               - 'scripts/install-deps.sh'
               - 'scripts/test/vram-tiers.sh'
               - 'scripts/test/{release,vram-tiers}.py'
-              - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,group-benchmark,group-benchmark-test,compute-network,compute-network-test}.py'
+              - 'scripts/test/{build-selection,gpu-ci,gpu-ci-test,compare-groups,group-benchmark,group-benchmark-test,compute-network,compute-network-test}.py'
               - 'ci/release/qualification-tools.py'
               - 'contrib/pos2-reference/group-benchmark.py'
             gpu-harness:

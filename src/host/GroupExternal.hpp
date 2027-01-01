@@ -2241,13 +2241,21 @@ public:
         flush(); file_.reset();
         std::vector<uint8_t>().swap(buffer_);
     }
-    void finish()
+    void finish(uint64_t cache_bytes = 0)
     {
         close_stream();
         uint64_t remaining = run_.bytes;
         for (auto& segment : run_.segments)
         { segment.bytes = std::min(remaining, segment.bytes); remaining -= segment.bytes; }
         require(!remaining, "external contribution length exceeds segments");
+        // Decide in read order before the flushes can run in parallel.
+        size_t cached = 0;
+        for (auto const& segment : run_.segments)
+        {
+            if (!segment.bytes || segment.capacity > cache_bytes) break;
+            cache_bytes -= segment.capacity;
+            ++cached;
+        }
         // A peer can fail after another disk has already unlinked an unused
         // tail. Retry cleanup must visit only reservations we still own.
         struct Released
@@ -2282,7 +2290,7 @@ public:
             auto const stamp = engine_.stamp(path);
             require(stamp.file == segment.stamp.file, "external completed segment was replaced");
             segment.stamp = stamp;
-            if (engine_.config_.release_cache) external_detail::evict(file.fd);
+            if (engine_.config_.release_cache && segment.ordinal >= cached) external_detail::evict(file.fd);
             return false;
         });
     }
@@ -3824,7 +3832,17 @@ inline AppendResult ExternalEngine::append_source(Members members, PreparedInput
             }
             else { prepare(*current, current->next); encode(*current); }
         }
-        output.finish(); grow_failpoint("external-contribution-flushed");
+        // Packing reads the first run back from the same SSD that is
+        // writing the plot. Let Linux reclaim these clean pages as needed
+        // instead of forcing a reread. Reader still drops consumed pages.
+        uint64_t cache_bytes = 0;
+#if defined(__linux__)
+        if (config_.reuse_scratch_cache && runs_.empty() && roots_.size() == 1 && !prepared_ && !io_limit() &&
+            external_detail::shared_packing_ssd(storage_device(file_io::native_path(path_).parent_path()),
+                storage_device(file_io::native_path(roots_.front().path))))
+            cache_bytes = std::min(config_.memory_limit_bytes / 2, profile_detail::available_memory() / 4);
+#endif
+        output.finish(cache_bytes); grow_failpoint("external-contribution-flushed");
         contribution_cpu_.add(encoder.cpu_time());
     }
     input_reader.reset();

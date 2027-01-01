@@ -3023,6 +3023,20 @@ void group_prefetch(fs::path const& root, Members input)
     args.member_storage = "compact"; model.generation_overlap = false;
     require(!group_prefetch_enabled(args, model), "next group prefetch ignored the effective overlap policy");
 
+    // Incremental append already committed the file. A prefetch here would
+    // hold publication until the next group returned a member.
+    {
+        auto options = args; options.construction = "incremental";
+        std::unique_ptr<Backend> backend;
+        bool prefetched = false;
+        auto const result = run_group(options, root / "prefetch-incremental", &fixture, requested, 4, 128 * mib,
+            0, backend, nullptr, {}, {}, nullptr,
+            [&](uint64_t, uint16_t, uint64_t, std::function<bool()> const&)
+            { prefetched = true; return wait_bit(ControllerWait::batch_full); });
+        require(result.members == 4 && group_prefetch_enabled(options, *backend) && !prefetched,
+            "incremental finish started new work before publication");
+    }
+
 #ifdef GROW_TEST_WRAP_PWRITE
     // The final writer is held at its first real syscall. Fixture loading uses
     // the normal owning producer on this thread while the old engine packs.
@@ -4654,6 +4668,27 @@ void worker_grants(fs::path const& root, Members input, Config cfg)
 }
 void cache_frontiers(fs::path const& root, Config cfg)
 {
+    grow_controller_test::Arguments options;
+    options.max_ram = 512ull << 20;
+    auto cache = [&] { return grow_controller_test::configuration(options, cfg.capacity_bytes, 0); };
+    auto replay = [&]
+    {
+        std::vector<std::string> command;
+        grow_controller_test::append_replot_arguments(command, options, {}, {}, false);
+        auto const flag = std::find(command.begin(), command.end(), "--cache-release");
+        return flag == command.end() ? std::string{} : command.at(size_t(flag - command.begin()) + 1);
+    };
+    require(cache().release_cache && cache().reuse_scratch_cache, "automatic scratch reuse disabled clean-page release");
+    require(replay().empty(), "replot command made automatic cache release explicit");
+    options.protected_resources = true;
+    require(!cache().reuse_scratch_cache, "protected plotting retained scratch");
+    options.protected_resources = false; options.io_overlap = false;
+    require(!cache().reuse_scratch_cache, "serial plotting retained scratch");
+    options.io_overlap = true; options.specified.insert("--cache-release");
+    require(cache().release_cache && !cache().reuse_scratch_cache && replay() == "on", "explicit cache release was delayed");
+    options.cache_release = false;
+    require(!cache().release_cache && !cache().reuse_scratch_cache && replay() == "off", "cache release ignored off");
+
     cfg.release_cache = true;
     auto const path = root / "cache-frontiers.gplot";
     MergeState arena(path.string(), cfg, false, identity()); arena.confirm();
@@ -4744,10 +4779,11 @@ void construction_histories()
     require(second && second != first && histories.find(unobserved, false) == second &&
         histories.execution(unobserved) == first && histories.find(context, false) == first,
         "inserting a second grant changed the original normalized construction context");
-    std::array<ConstructionContext, 8> incompatible{phase, phase, phase, phase, phase, phase, phase, phase};
+    std::array<ConstructionContext, 9> incompatible{phase, phase, phase, phase, phase, phase, phase, phase, phase};
     incompatible[0].scratch_drives = {"8:64"}; incompatible[1].drives.clear();
     incompatible[2].k = 20; incompatible[3].max_ram /= 2; incompatible[4].io_overlap = false;
     incompatible[5].window /= 2; incompatible[6].checkpoint /= 2; incompatible[7].codec /= 2;
+    incompatible[8].reuse_scratch_cache = true;
     for (auto const& candidate : incompatible)
         require(!histories.reuse_external(demand, candidate), "incompatible external phase context reused CPU evidence");
 
@@ -7704,6 +7740,10 @@ void cached_publications(fs::path const& root)
     Arguments args; args.max_ram = 1024; group_grow::Identity plot; plot.header.k = 18; plot.header.strength = 2;
     ExternalConfig external; external.scratch.push_back({"unused fixture path", 50});
     auto const key = publication_cache_key("host/boot/dest/scratch", args, plot, 3, 1, 3, 1, 3, external);
+    args.specified.insert("--cache-release");
+    require(publication_cache_key("host/boot/dest/scratch", args, plot, 3, 1, 3, 1, 3, external) != key,
+        "publication timings crossed a scratch cache policy change");
+    args.specified.erase("--cache-release");
     auto const at = uint64_t(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
     {

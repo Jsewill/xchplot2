@@ -5010,6 +5010,7 @@ group_grow::Config configuration(Arguments const& args, uint64_t capacity, uint6
     config.automatic_checkpoints = !args.checkpoint_set;
     config.io_overlap = args.io_overlap;
     config.release_cache = args.cache_release;
+    config.reuse_scratch_cache = args.reuse_scratch_cache();
     config.private_output = !args.migration_stage;
     config.cancelled = args.cancelled;
     require(caller_fixed < args.max_ram, "caller metadata exceeds --max-host-ram");
@@ -5030,7 +5031,7 @@ std::shared_ptr<group_grow::SharedConstructionHistory> construction_history(
     group_grow::ConstructionContext context{std::move(drives), identity.header.k, identity.header.strength, identity.header.meta_group,
         identity.memo.size(), args.max_ram, args.window, args.checkpoint_bytes,
         construction_codec_budget(args, args.max_ram), workers, args.member_storage == "compact",
-        args.io_overlap, args.cache_release};
+        args.io_overlap, args.cache_release, args.reuse_scratch_cache()};
     if (scratch) for (size_t i = 0; i < scratch->scratch.size(); ++i)
     {
         auto const source = scratch_devices.empty() ?
@@ -5081,6 +5082,7 @@ std::string publication_cache_key(std::string const& topology, Arguments const& 
         << ' ' << members << ' ' << args.max_ram << ' ' << ram_workers << ' ' << ram_batch << ' ' << scratch_workers << ' ' << scratch_batch
         << ' ' << args.batch << ' ' << args.window << ' ' << args.window_set << ' ' << args.checkpoint_bytes << ' ' << args.checkpoint_set
         << ' ' << args.generation_overlap << ' ' << args.generation_overlap_auto << ' ' << args.io_overlap << ' ' << args.cache_release
+        << ' ' << args.reuse_scratch_cache()
         << ' ' << args.member_storage << ' ' << args.directory_farm << ' ' << args.capacity << ' ' << args.headroom
         << ' ' << args.temporary_capacity << ' ' << scratch.segment_bytes
         << ' ' << scratch.fan_in << ' ' << scratch.packing_inputs << ' ' << scratch.striped << '\n';
@@ -5227,7 +5229,7 @@ struct TerminalWave : group_grow::TerminalPublication
         scope << '\n' << GROW_IDENTITY << ' ' << route->path << ' ' << std::quoted(route->host) << ' ' << std::quoted(route->gpu) << ' ' << unsigned(r.kind) << ' ' << resource.cpu_threads
             << ' ' << resource.slots << ' ' << resource.host_bytes << ' ' << resource.gpu_bytes << ' ' << args.workers << ' '
             << args.pool_writers << ' ' << args.pool_inflight << ' ' << args.max_ram << ' ' << receive << ' ' << args.cache_release
-            << ' ' << args.io_overlap << ' ' << args.generation_overlap << ' ' << (backend.generated_members != 0);
+            << ' ' << args.reuse_scratch_cache() << ' ' << args.io_overlap << ' ' << args.generation_overlap << ' ' << (backend.generated_members != 0);
         key = stream_state::digest(scope.str()); retries = backend.pool_retries.load(); fallback = backend.pool_local_fallbacks.load();
         failures = client->stats().failed_tasks;
         if (args.disk_io && !args.disk_io->scoped())
@@ -6636,7 +6638,8 @@ uint64_t canonical_bound(Identity const& identity, uint16_t members)
 }
 
 // A RAM-backed destination competes with the generator. Only prepare the
-// part of the first output that fits alongside the entire resident batch.
+// part of a fresh output that fits alongside the entire resident batch.
+// That batch includes any prefix prefetched while writing the previous file.
 // Preserve room for the optional pinned output, even if it is not live yet.
 void prepare_ram_output(Construction& engine, Producer& producer, uint16_t members, uint64_t retained)
 {
@@ -8269,7 +8272,7 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
 #if defined(GROW_POOL_NETWORK) && GROW_POOL_NETWORK
                 generation.private_singleton = std::move(terminal_private);
 #endif
-                if (output_device.ram_backed && !metrics.members && incoming.empty() && wanted == maximum)
+                if (output_device.ram_backed && !metrics.members && incoming.size() < wanted && wanted == maximum)
                     prepare_ram_output(engine, producer, maximum, prefetched.resident_bytes());
                 metrics.generated_members += producer.fill(incoming, uint16_t(metrics.members), size_t(wanted), prefetched.resident_bytes(),
                     hash.get(), &borrowed, fixture ? "loading fixture member " : "generating " + backend->mode + " member ",
@@ -8496,7 +8499,8 @@ Metrics run_group(Arguments const& args, fs::path const& target, Fixtures const*
         metrics.controller_waits.add(successor->metrics.controller_waits);
         metrics.peak_modeled_bytes = std::max(metrics.peak_modeled_bytes, successor->metrics.peak_modeled_bytes);
     }
-    else if (prefetch_next && metrics.members == maximum && group_prefetch_enabled(args, *backend) && metrics.stop_reason != "capacity")
+    else if (engine.is_staging() && prefetch_next && metrics.members == maximum &&
+             group_prefetch_enabled(args, *backend) && metrics.stop_reason != "capacity")
     {
         auto pending = std::async(std::launch::async, finish);
         // Device generation stays on the constructing thread; get also joins
@@ -16064,6 +16068,9 @@ void append_farming_compute(std::vector<std::string>& command, Arguments const& 
     }
     if (args.specified.contains("--tier") || args.tier != "auto") command.insert(command.end(), {"--tier", args.tier});
     if (args.specified.contains("--construction") || args.construction != "auto") command.insert(command.end(), {"--construction", args.construction});
+    // An omitted choice lets the packer reuse clean SSD scratch pages.
+    if (args.specified.contains("--cache-release") || !args.cache_release)
+        command.insert(command.end(), {"--cache-release", args.cache_release ? "on" : "off"});
     for (auto const& [key, value] : args.compute_settings) command.insert(command.end(), {key, value});
 }
 void append_farming_layout(std::vector<std::string>& command, Arguments const& args)
@@ -16090,8 +16097,7 @@ void append_replot_arguments(std::vector<std::string>& command, Arguments const&
         "--headroom-bytes", std::to_string(args.headroom), "--batch-members", std::to_string(args.batch), "--destination-temp", args.destination_temp,
         "--window-bytes", std::to_string(args.window), "--checkpoint-bytes", args.checkpoint_set ? std::to_string(args.checkpoint_bytes) : "auto",
         "--member-storage", args.member_storage,
-        "--io-overlap", args.io_overlap ? "on" : "off", "--generation-overlap", args.generation_overlap_auto ? "auto" : args.generation_overlap ? "on" : "off",
-        "--cache-release", args.cache_release ? "on" : "off"});
+        "--io-overlap", args.io_overlap ? "on" : "off", "--generation-overlap", args.generation_overlap_auto ? "auto" : args.generation_overlap ? "on" : "off"});
     auto limit = [&](char const* option, uint64_t value, uint64_t omitted)
     { if (value != omitted) command.insert(command.end(), {option, std::to_string(value)}); };
     limit("--workers", args.workers, 0);
@@ -21157,6 +21163,7 @@ void forecast_farming_fill(FarmingRun& run, Arguments const& args)
     scope << '\n' << GROW_IDENTITY << ' ' << run.state.format() << ' ' << std::quoted(profile_detail::host_name()) << ' '
         << profile_detail::logical_cpus()
         << ' ' << args.batch << ' ' << args.window << ' ' << args.checkpoint_bytes << ' ' << args.cache_release
+        << ' ' << args.reuse_scratch_cache()
         << ' ' << args.generation_overlap << ' ' << args.generation_overlap_auto << ' ' << args.io_overlap << ' ' << args.member_storage
         << ' ' << args.backend << ' ' << (args.device_pci.empty() ? std::to_string(args.device) : args.device_pci) << ' ' << args.tier << ' ' << std::quoted(args.devices)
         << ' ' << std::quoted(args.pool_directory) << ' ' << std::quoted(args.pool_broker) << ' ' << forecast.conditional_pool
@@ -21413,8 +21420,6 @@ std::string farming_start_command(Arguments const& args, fs::path const& saved)
         command.insert(command.end(), {"--generation-overlap", args.generation_overlap_auto ? "auto" : args.generation_overlap ? "on" : "off"});
     if (args.specified.contains("--io-overlap") || !args.io_overlap)
         command.insert(command.end(), {"--io-overlap", args.io_overlap ? "on" : "off"});
-    if (args.specified.contains("--cache-release") || !args.cache_release)
-        command.insert(command.end(), {"--cache-release", args.cache_release ? "on" : "off"});
     // Execution settings can change when a saved preview is opened. Carry
     // the selected paths so a [fill] default cannot replace this scratch.
     if (!args.temporary_from_policy)
@@ -23063,8 +23068,10 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
         bool finish_with_members = false;
         bool writing_full_batch = false;
         std::atomic<bool> resident_packing{false};
+        // Incremental output was packed by append. Starting a generation
+        // during its bookkeeping-only finish would postpone publication.
         bool packing() const
-        { return work == Work::finish || resident_packing.load(std::memory_order_acquire); }
+        { return (work == Work::finish && staging) || resident_packing.load(std::memory_order_acquire); }
         Producer::FillStop fill_stop = Producer::FillStop::requested;
         std::vector<group_grow::Member> members;
         std::unique_ptr<group_grow::ExternalEngine::PreparedInput> prepared_input;
@@ -28453,7 +28460,8 @@ int multiple_destinations(Arguments const& args, Keys const* keys, FarmingRun* f
                 task.hash = std::make_unique<group_grow::MemberBatchHash>(d.batch_cap);
             task.members.reserve(wanted);
             require(task.members.capacity() <= d.batch_cap, "destination batch exceeds admitted metadata capacity");
-            if (devices[d.owner].ram_backed && !first && !writing && !task.select_merged && task.members.empty() && wanted == d.maximum)
+            if (devices[d.owner].ram_backed && !first && !writing && !task.select_merged &&
+                task.members.size() < wanted && wanted == d.maximum)
                 prepare_ram_output(*d.engine, producer, d.maximum, other_held);
             d.metrics.generated_members += producer.fill(task.members, first, wanted, other_held, task.hash.get(), &task.lease,
                 assignment(d).label() + ": generating " + backend->mode + " member ", [&]

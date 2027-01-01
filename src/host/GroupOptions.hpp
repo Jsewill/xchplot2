@@ -235,6 +235,10 @@ struct GroupOptions : GroupComputeOptions
     bool replot_proof_worker = false, replot_structure_worker = false, replot_content_check = false;
     uint64_t replot_proof_cpus = 0, replot_proof_solves = 1;
     bool protected_resources = false;
+    bool reuse_scratch_cache() const
+    {
+        return cache_release && io_overlap && !protected_resources && !specified.contains("--cache-release");
+    }
     std::shared_ptr<group_grow::DiskIoGovernor> disk_io;
     std::vector<std::pair<std::filesystem::path, std::filesystem::path>> harvester_logs;
     uint64_t protected_gpu_bytes = 0;

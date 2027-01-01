@@ -197,7 +197,7 @@ void command_help_all(std::string_view command, std::string_view program)
         "  --leave-free SIZE         filesystem space to leave free; --headroom-bytes is an alias\n"
         "  -t, --temp-dir DIR        temporary plotting storage; repeat for more devices\n"
         "  --temp-dirs DIR...        supply several temporary directories with one flag\n"
-        << pos2gpu::scratch_limit_help << pos2gpu::construction_help;
+        << pos2gpu::scratch_limit_help << pos2gpu::construction_help << pos2gpu::construction_io_help;
     if (command != "grow") std::cout <<
         "  --harvester local|FILE|off  select a reader or profile, or turn off automatic local lookup monitoring\n"
         << chia_path_help <<
