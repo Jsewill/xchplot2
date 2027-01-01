@@ -6,7 +6,7 @@
 //   ttable4   → XCHPLOT2_AES_FORCE_TTABLE4
 //   tezcan16  → XCHPLOT2_AES_FORCE_TEZCAN16
 //   auto      → tezcan16 on sm_86 and for Xs and exact matching on sm_89,
-//               ttable4 otherwise.
+//               and for exact matching on sm_120. Use ttable4 otherwise.
 //
 // Xs opts in for the entire translation unit. Matching selects the
 // shared-memory layout separately for its two kernel instantiations.
@@ -44,8 +44,8 @@
 #endif
 
 // A full target directory removes the random binary-search loads. With
-// that traffic gone Ada benefits from trading shared memory for fewer
-// AES bank conflicts. Keep smaller tables for Ada prefix searches.
+// that traffic gone, the replicated layout improves exact matching on
+// sm_89 and sm_120. Keep the smaller tables for prefix searches.
 namespace pos2gpu {
 template<bool Exact>
 constexpr int match_aes_banks =
@@ -53,7 +53,7 @@ constexpr int match_aes_banks =
     XCHPLOT2_AES_TEZCAN_BANK;
 #elif !defined(XCHPLOT2_AES_FORCE_TTABLE4) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
     XCHPLOT2_AES_TEZCAN_BANK;
-#elif !defined(XCHPLOT2_AES_FORCE_TTABLE4) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#elif !defined(XCHPLOT2_AES_FORCE_TTABLE4) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
     Exact ? XCHPLOT2_AES_TEZCAN_BANK : 0;
 #else
     0;
